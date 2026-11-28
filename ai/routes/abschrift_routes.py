@@ -417,14 +417,55 @@ async def abschrift_peaks(request_id: str, request: Request,
 # ── Vorschläge (Projekt 32, A3; Vertrag Abschnitt 2) ─────────────────────────
 
 KIND_V = "vorschlaege"
-GEBAUT = ("wiederholung", "pause")          # A4/A5 folgen: aeh, fuellwort, wiederholung_inhalt, abschweifung
+GEBAUT = ("wiederholung", "pause", "aeh", "fuellwort")   # A5 folgt: wiederholung_inhalt, abschweifung
+JEV_KENNUNG = "radio-schnitt"
+
+
+async def _jev_urteile(kandidaten: list) -> tuple[dict, int]:
+    """Index → P(„nur Füllstoff“). Jede gescheiterte Gruppe fehlt einfach
+    (kein Vorschlag statt eines falschen). Gibt (urteile, fehlgeschlagene Gruppen)."""
+    from ai.services import jev_service as js
+    from ai.services import vorschlaege as vs
+    urteile, fehler = {}, 0
+    if not kandidaten:
+        return urteile, 0
+    try:
+        from ai.services import verarbeitung as _v
+        _v.urteil_pruefen()          # #4135: Kunden-Mandant nie über den Schlüssel des Betreibers
+        if not js.schluessel():
+            raise RuntimeError("kein jev-schluessel")
+    except Exception as e:
+        logger.warning("vorschlaege jev nicht verfuegbar: %s", type(e).__name__)
+        return {}, len(vs.jev_anfragen(kandidaten))
+    for body in vs.jev_anfragen(kandidaten):
+        try:
+            js.budget_pruefen(JEV_KENNUNG)
+            code, data, _hdr = await js.aufrufen({**body, "model": js.default_model()})
+        except Exception as e:
+            fehler += 1
+            logger.warning("vorschlaege jev fehler: %s", type(e).__name__)
+            continue
+        if code != 200:
+            js.buchen(JEV_KENNUNG, None, 0, 0, 0.0, fehler=True)
+            fehler += 1
+            continue
+        usage = (data or {}).get("usage") or {}
+        js.buchen(JEV_KENNUNG, data.get("model"), usage.get("input_tokens", 0), usage.get("output_tokens", 0),
+                  js.kosten(usage.get("input_tokens", 0)))
+        for schl, a in ((data or {}).get("answers") or {}).items():
+            try:
+                urteile[int(schl[1:])] = float(a["noul"])
+            except (KeyError, ValueError, TypeError):
+                continue
+    return urteile, fehler
 
 
 class VorschlaegeAnfrage(BaseModel):
     request_id: str
     abschrift_storage_id: int = Field(..., ge=1)
     abschrift_fp: str = Field(..., pattern=r"^sha256:[0-9a-f]{64}$")
-    filter: dict = Field(default_factory=lambda: {"wiederholung": True, "pause": {"ab_ms": 800, "ziel_ms": 400}})
+    filter: dict = Field(default_factory=lambda: {"wiederholung": True, "pause": {"ab_ms": 800, "ziel_ms": 400},
+                                                  "aeh": True, "fuellwort": True})
     vorgaben: Optional[str] = Field(None, max_length=4000)
 
 
@@ -482,7 +523,18 @@ async def vorschlaege_starten(req: VorschlaegeAnfrage, request: Request,
         return JSONResponse(status_code=200, content={**_antwort(d), "wiederholt": True})
     try:
         peaks = _peaks_pfad(a_rid).read_bytes()
-        liste = vs.erzeugen(abschrift, peaks, req.abschrift_storage_id, req.filter or {})
+        f = req.filter or {}
+        kandidaten, urteile, jev_fehler = None, {}, 0
+        if f.get("fuellwort"):
+            zusatz = f["fuellwort"].get("liste") if isinstance(f["fuellwort"], dict) else None
+            kandidaten = vs.fuellwort_kandidaten(abschrift["woerter"], vs.fuellwortliste("de", zusatz),
+                                                 abschrift.get("unsicher") or [])
+            urteile, jev_fehler = await _jev_urteile(kandidaten)
+        liste = vs.erzeugen(abschrift, peaks, req.abschrift_storage_id, f,
+                            fuellwort_urteile=urteile, fuellwort_kandidaten_liste=kandidaten)
+        if kandidaten is not None:
+            liste["fuellwort_pruefung"] = {"kandidaten": len(kandidaten), "eingeordnet": len(urteile),
+                                           "jev_gruppen_fehlgeschlagen": jev_fehler}
         liste["filter"] = req.filter
         liste["nicht_gebaut"] = sorted(k for k, v in (req.filter or {}).items() if v and k not in GEBAUT)
         daten, fp = vs.datei_bytes(liste)
