@@ -126,6 +126,28 @@ def woerter_zusammenfuehren(teile: list[dict]) -> list[dict]:
     return out
 
 
+def ausrichtung_anwenden(woerter: list[dict], neu: list) -> tuple[list[dict], int]:
+    """A9: Zeiten des Aligners (tools/radio_ausrichten.py) übernehmen, `None` behält whisper.
+    Danach wieder streng monoton; ein gestauchtes Wort trägt `sicher: False`.
+    → (Wörter, Zahl der übernommenen)"""
+    if len(neu) != len(woerter):
+        raise ValueError("ausrichtung_laenge")
+    out, letztes_ende, n = [], 0, 0
+    for w, a in zip(woerter, neu):
+        s, e = w["start_ms"], w["ende_ms"]
+        sicher = w.get("sicher", True)
+        if isinstance(a, dict) and isinstance(a.get("start_ms"), int) and isinstance(a.get("ende_ms"), int) \
+                and a["ende_ms"] > a["start_ms"]:
+            s, e, sicher, n = a["start_ms"], a["ende_ms"], True, n + 1
+        if s < letztes_ende:
+            s, sicher = letztes_ende, False
+        if e <= s:
+            e, sicher = s, False
+        out.append({**w, "start_ms": s, "ende_ms": e, "sicher": sicher})
+        letztes_ende = e
+    return out, n
+
+
 # ── Sprecher ─────────────────────────────────────────────────────────────────
 
 SPLITTER_ANTEIL = 0.02        # unter 2 % der Stücklänge …

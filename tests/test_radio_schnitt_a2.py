@@ -20,6 +20,12 @@ from ai.services import abschrift_lang as al
 from ai.routes import abschrift_routes as ar
 
 
+@pytest.fixture(autouse=True)
+def _ohne_aligner(monkeypatch):
+    """Der echte Aligner (TON_PYTHON, 1,2 GB) läuft in keinem Test; A9-Tests ersetzen ihn gezielt."""
+    monkeypatch.setenv("ABSCHRIFT_AUSRICHTEN", "0")
+
+
 # ── Fingerprint ──────────────────────────────────────────────────────────────
 
 def test_fingerprint_testvektor():
@@ -447,3 +453,96 @@ def test_wort_fenster_kurz_und_alle_mit_vorgabe(tmp_path, monkeypatch):
     assert stand["max"] == 2 and len(diar) == 1
     assert [(x["wort"], x["start_ms"]) for x in d["result"]["woerter"]] == [(t, int(s * 1000)) for t, s in gesprochen]
     assert d["result"]["herkunft"]["wort_fenster"] == {"ms": 30_000, "ueberlapp_ms": 4_000, "anzahl": 3}
+
+
+
+# ── A9: Wortzeiten aufs Signal ───────────────────────────────────────────────
+
+def test_ausrichtung_anwenden_behaelt_whisper_bei_none_und_bleibt_monoton():
+    w = [{"i": 0, "wort": "Und", "start_ms": 1000, "ende_ms": 1400, "sicher": True},
+         {"i": 1, "wort": "äh", "start_ms": 1400, "ende_ms": 1800, "sicher": True},
+         {"i": 2, "wort": "40.", "start_ms": 1800, "ende_ms": 1800, "sicher": False},
+         {"i": 3, "wort": "ja", "start_ms": 1900, "ende_ms": 2200, "sicher": True}]
+    neu = [{"i": 0, "start_ms": 1010, "ende_ms": 1200}, {"i": 1, "start_ms": 1430, "ende_ms": 1560}, None,
+           {"i": 3, "start_ms": 1700, "ende_ms": 1950}]
+    out, n = al.ausrichtung_anwenden(w, neu)
+    assert n == 3
+    assert [(x["start_ms"], x["ende_ms"], x["sicher"]) for x in out] == [
+        (1010, 1200, True), (1430, 1560, True), (1800, 1800, False), (1800, 1950, False)]
+    with pytest.raises(ValueError):
+        al.ausrichtung_anwenden(w, neu[:2])
+
+
+def test_ausrichten_gruppen_trennen_an_der_groessten_luecke():
+    import sys
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+    import radio_ausrichten as ra
+    # 20 Wörter je 1 s, große Lücke nach Wort 12 (bei 13–16 s)
+    w = [{"wort": f"w{i}", "start_ms": i * 1000 + (3000 if i > 12 else 0), "ende_ms": i * 1000 + 800 + (3000 if i > 12 else 0)}
+         for i in range(40)]
+    g = ra.gruppen(w, gruppe_ms=20_000)
+    assert [i for gr in g for i in gr] == list(range(40))           # jedes Wort genau einmal, in Reihenfolge
+    assert g[0][-1] == 12                                            # Schnitt an der großen Lücke
+    assert all(w[gr[-1]]["ende_ms"] - w[gr[0]]["start_ms"] <= 20_000 for gr in g)
+    von, bis = ra.ausschnitt(w, g[1], 60_000)
+    assert von == (w[12]["ende_ms"] + w[13]["start_ms"]) // 2 or von == w[13]["start_ms"] - ra.RAND_MS
+    assert von >= w[12]["ende_ms"] and bis <= w[g[1][-1] + 1]["start_ms"]
+    assert ra.plausibel(w[0], 50, 700) and not ra.plausibel(w[0], 2000, 2500) and not ra.plausibel(w[0], 300, 300)
+
+
+def test_lauf_mit_aligner_und_ohne(tmp_path, monkeypatch):
+    """Die Abschrift übernimmt die Aligner-Zeiten und nennt sie in herkunft.ausrichtung;
+    scheitert der Aligner, bleiben die whisper-Zeiten und der Grund steht dort."""
+    from ai.services import narrate_jobs as nj
+    monkeypatch.setenv("NARRATE_JOBS_DIR", str(tmp_path / "jobs"))
+    quelle = tmp_path / "q.wav"
+    _ton_wav(quelle)
+
+    async def holen(url, ziel):
+        ziel.write_bytes(quelle.read_bytes())
+        return quelle.stat().st_size, "abc"
+
+    async def woerter(mp3, sprache, vorgabe, minuten):
+        return [_w("Und", 0.40, 0.80), _w("äh", 0.80, 1.20), _w("ja", 1.20, 1.60)]
+
+    async def diarize(mp3, sprache, namen, refs, minuten):
+        return [{"speaker": "A", "start": 0.0, "end": 2.0}]
+
+    async def speichern(rid, erg, peaks):
+        erg["abschrift_storage_id"] = 7
+    for k, v in {"_quelle_holen": holen, "_whisper_woerter": woerter, "_diarize": diarize,
+                 "_speichern": speichern, "_referenzen_aus": lambda mp3, segs, **kw: ([], [])}.items():
+        monkeypatch.setattr(ar, k, v)
+    gesehen = {}
+
+    async def ausrichten_gut(q, ws, dauer_ms):
+        gesehen["pfad"], gesehen["n"] = q, len(ws)
+        neu, n = al.ausrichtung_anwenden(ws, [None, {"start_ms": 870, "ende_ms": 1010}, None])
+        return neu, {"modell": "x", "ausgerichtet": n, "behalten": 2}
+
+    async def ausrichten_kaputt(q, ws, dauer_ms):
+        return ws, {"nicht_gelaufen": "rechenfehler"}
+    for rid, fn, aeh, info in (("rs-a9-mit", ausrichten_gut, (870, 1010), {"modell": "x", "ausgerichtet": 1, "behalten": 2}),
+                               ("rs-a9-ohne", ausrichten_kaputt, (800, 1200), {"nicht_gelaufen": "rechenfehler"})):
+        monkeypatch.setattr(ar, "_ausrichten", fn)
+        nj.reservieren(rid, "h", kind=ar.KIND)
+        asyncio.run(ar._lauf(rid, ar.AbschriftAnfrage(request_id=rid, quelle_storage_id=1, confirm_api_billing=True),
+                             "https://s/1"))
+        d = nj.lesen(rid)
+        assert d["state"] == "done", d.get("error")
+        w = d["result"]["woerter"]
+        assert (w[1]["start_ms"], w[1]["ende_ms"]) == aeh
+        assert d["result"]["herkunft"]["ausrichtung"] == info
+    assert gesehen["n"] == 3 and Path(gesehen["pfad"]).name
+
+
+def test_ausrichten_faellt_zurueck_ohne_ton(monkeypatch):
+    w = [{"i": 0, "wort": "ja", "start_ms": 0, "ende_ms": 300, "sicher": True}]
+    monkeypatch.setenv("ABSCHRIFT_AUSRICHTEN", "1")
+    monkeypatch.setenv("TON_MODUS", "aus")
+    assert asyncio.run(ar._ausrichten(Path("/x"), w, 1000)) == (w, {"nicht_gelaufen": "ton_aus"})
+    monkeypatch.setenv("TON_MODUS", "bei_bedarf")
+    monkeypatch.setattr(ar, "TON_PYTHON", "/gibt/es/nicht")
+    assert asyncio.run(ar._ausrichten(Path("/x"), w, 1000))[1] == {"nicht_gelaufen": "ton_nicht_eingerichtet"}
+    monkeypatch.setenv("ABSCHRIFT_AUSRICHTEN", "0")
+    assert asyncio.run(ar._ausrichten(Path("/x"), w, 1000))[1] == {"nicht_gelaufen": "abgeschaltet"}

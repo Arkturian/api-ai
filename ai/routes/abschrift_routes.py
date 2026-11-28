@@ -318,6 +318,8 @@ async def _lauf(rid: str, req: AbschriftAnfrage, url: str) -> None:
                 logger.warning("abschrift rohdaten rid=%s nicht geschrieben", rid)
 
             woerter = al.woerter_zusammenfuehren(teile_w)
+            nj.stufe(rid, "ausrichten")
+            woerter, ausrichtung = await _ausrichten(quelle, woerter, dauer_ms)
             segmente = al.segmente_aus_diarize(teile_d)
             namen_map = {s.name: s.name for s in (req.sprecher_namen or [])}
             woerter, sprecher, unsicher = al.sprecher_zuordnen(woerter, segmente, namen_map)
@@ -332,7 +334,8 @@ async def _lauf(rid: str, req: AbschriftAnfrage, url: str) -> None:
                           "fuelllaute_vorgabe": req.fuelllaute_vorgabe,
                           "stuecke": [{"von_ms": a, "bis_ms": b} for a, b in grenzen],
                           "wort_fenster": {"ms": al.WORT_FENSTER_MS, "ueberlapp_ms": al.WORT_UEBERLAPP_MS,
-                                           "anzahl": len(fenster)}},
+                                           "anzahl": len(fenster)},
+                          "ausrichtung": ausrichtung},
             )
             ergebnis["abschrift_storage_id"] = None
             await _speichern(rid, ergebnis, peaks)
@@ -1518,24 +1521,25 @@ def ton_modelle_dir() -> Path:
     return Path(os.getenv("TON_MODELLE", "/var/lib/api-ai/ton-modelle"))
 
 
-def _ton_fehlend() -> list[str]:
+def _ton_fehlend(gewichte: Optional[dict] = None) -> list[str]:
     d = ton_modelle_dir()
-    return [rel for rel, (_u, sha) in TON_GEWICHTE.items()
+    return [rel for rel, (_u, sha) in (gewichte or TON_GEWICHTE).items()
             if not (d / rel).exists() or _sha_datei(d / rel) != sha]
 
 
-async def _ton_gewichte_sichern() -> None:
+async def _ton_gewichte_sichern(gewichte: Optional[dict] = None) -> None:
     """bei_bedarf: fehlende Gewichte aus fester Quelle holen, Prüfsumme vor dem Ablegen."""
     import httpx
+    gewichte = gewichte or TON_GEWICHTE
     async with _TON_LADEN:
-        fehlend = await asyncio.to_thread(_ton_fehlend)
+        fehlend = await asyncio.to_thread(_ton_fehlend, gewichte)
         if not fehlend:
             return
         if ton_modus() != "bei_bedarf":
             raise HTTPException(status_code=503, detail={"error": "ton_modelle_fehlen", "fehlend": fehlend,
                                                          "modus": ton_modus()})
         for rel in fehlend:
-            url, sha = TON_GEWICHTE[rel]
+            url, sha = gewichte[rel]
             ziel = ton_modelle_dir() / rel
             ziel.parent.mkdir(parents=True, exist_ok=True)
             tmp = ziel.with_suffix(ziel.suffix + ".teil")
@@ -1554,6 +1558,67 @@ async def _ton_gewichte_sichern() -> None:
                 raise HTTPException(status_code=503, detail={"error": "ton_modell_pruefsumme", "modell": rel})
             tmp.replace(ziel)
             logger.info("ton: modell geladen %s", rel)
+
+
+# A9: Forced Aligner für die Wortzeiten der Abschrift (1,2 GB, nur bei Bedarf geladen).
+_ALIGNER_REV = "4b8a02957378d0f2da2ef74091156b032c485a89"
+_ALIGNER_URL = f"https://huggingface.co/jonatasgrosman/wav2vec2-large-xlsr-53-german/resolve/{_ALIGNER_REV}/"
+ALIGNER_GEWICHTE = {f"aligner/wav2vec2-large-xlsr-53-german/{n}": (_ALIGNER_URL + n, sha) for n, sha in (
+    ("config.json", "42175a918795a7343c58dbcad995603912a0d85c729cc4d7b8eb089a7a569183"),
+    ("preprocessor_config.json", "ca5999a45e98bb76ea87a461ba28a23ad32a5bb9f733b8e0f6546ff38b6c612d"),
+    ("special_tokens_map.json", "bb7068de1150661a10b55f9e4b12a0e77af8bf91f5e45e1b58afaf1d0e17f675"),
+    ("vocab.json", "31d0914432f4492a24ce83abfd767421844afe5cef20346a48c6c877dee28378"),
+    ("pytorch_model.bin", "bff6d75ab89d8ca9cd103df9beb9c10f547501cf5a34aeabea1c8d736c1b81cb"),
+)}
+_AUSRICHTEN_SKRIPT = Path(__file__).resolve().parents[2] / "tools" / "radio_ausrichten.py"
+
+
+def ausrichten_an() -> bool:
+    return os.getenv("ABSCHRIFT_AUSRICHTEN", "1").strip() not in ("0", "aus", "false")
+
+
+async def _ausrichten(quelle: Path, woerter: list, dauer_ms: int) -> tuple[list, dict]:
+    """Wortzeiten aufs Signal legen (A9). Scheitert es, bleiben die whisper-Zeiten und
+    `herkunft.ausrichtung` nennt den Grund: die bezahlte Abschrift geht nie verloren."""
+    if not ausrichten_an():
+        return woerter, {"nicht_gelaufen": "abgeschaltet"}
+    if ton_modus() == "aus":
+        return woerter, {"nicht_gelaufen": "ton_aus"}
+    if not (Path(TON_PYTHON).exists() and _AUSRICHTEN_SKRIPT.exists()):
+        return woerter, {"nicht_gelaufen": "ton_nicht_eingerichtet"}
+    if not woerter:
+        return woerter, {"nicht_gelaufen": "keine_woerter"}
+    try:
+        await _ton_gewichte_sichern(ALIGNER_GEWICHTE)
+    except HTTPException as e:
+        return woerter, {"nicht_gelaufen": (e.detail or {}).get("error", "modell_fehlt")}
+    with tempfile.TemporaryDirectory(prefix="ausr-") as d:
+        ein = Path(d) / "woerter.json"
+        ein.write_text(json.dumps([{"wort": w["wort"], "start_ms": w["start_ms"], "ende_ms": w["ende_ms"]}
+                                   for w in woerter], ensure_ascii=False), encoding="utf-8")
+        proc = await asyncio.create_subprocess_exec(
+            "nice", "-n", "10", TON_PYTHON, "-I", str(_AUSRICHTEN_SKRIPT), "--ein", str(quelle),
+            "--woerter", str(ein), "--modelle", str(ton_modelle_dir()),
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+            env={**os.environ, "TON_GERAET": os.getenv("TON_GERAET", "cpu"), "OMP_NUM_THREADS": "4"})
+        try:
+            out, _err = await asyncio.wait_for(proc.communicate(), timeout=max(900.0, dauer_ms / 1000))
+        except asyncio.TimeoutError:
+            proc.kill()
+            await proc.wait()
+            return woerter, {"nicht_gelaufen": "zeitueberschreitung"}
+    if proc.returncode != 0:
+        logger.warning("ausrichten rc=%s", proc.returncode)
+        return woerter, {"nicht_gelaufen": "rechenfehler"}
+    try:
+        erg = json.loads(out.decode("utf-8").strip().splitlines()[-1])
+        neu, n = al.ausrichtung_anwenden(woerter, erg["woerter"])
+    except Exception:
+        logger.exception("ausrichten ergebnis")
+        return woerter, {"nicht_gelaufen": "ergebnis_unlesbar"}
+    return neu, {"modell": "jonatasgrosman/wav2vec2-large-xlsr-53-german", "revision": _ALIGNER_REV,
+                 "ausgerichtet": n, "behalten": len(woerter) - n, "abweichend": erg.get("abweichend"),
+                 "sekunden": erg.get("sekunden")}
 
 
 class TonAnfrage(BaseModel):
