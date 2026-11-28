@@ -104,3 +104,17 @@ def test_kuerzen_behaelt_ziel_und_ueberlappung(tmp_path):
                 "bis": {"modus": "fest", "punkt": s(1700)}})
     rc, b, _ = _lauf(tmp_path, auf)
     assert rc == 4 and b["error"] == "ueberlappung"
+
+
+def test_teilschnitt_mitten_im_wort_wird_abgelehnt(tmp_path):
+    """Hoaxilla 28.11.: Stille nur mitten im „ähm“ (kurze Delle) → Schnitt erfasste 39 % des Worts
+    und nahm den Anfang von „ja“ mit. Unter 70 % Abdeckung: kein Schnitt, Eintrag bleibt offen."""
+    # „Und“ 0–500, „ähm“ 500–900 mit Delle 650–720, „ja“ 900–1300, alles ohne Pause
+    _ton(tmp_path / "t.wav", [(0, 650, -20), (650, 720, None), (720, 1300, -20), (1300, 1600, None)])
+    auf = [{"eintrag_id": "e-t", "art": "raus", "wort": [s(500), s(900)], "abdeckung_min": 0.7,
+            "von": {"modus": "suche", "lo": s(500), "hi": s(700), "nominal": s(500), "aussen": -1},
+            "bis": {"modus": "suche", "lo": s(700), "hi": s(900), "nominal": s(900), "aussen": 1}}]
+    rc, b, _ = _lauf(tmp_path, auf, ziel_lufs=None, blende_ms=5)
+    assert rc == 4 and b["eintraege"][0]["grund"] == "kein_stiller_schnitt" and b["eintraege"][0]["abdeckung"] < 0.7
+    auf[0].pop("abdeckung_min")                    # ohne Mindestabdeckung wäre es geschnitten worden
+    assert _lauf(tmp_path, auf, ziel_lufs=None, blende_ms=5)[0] == 0

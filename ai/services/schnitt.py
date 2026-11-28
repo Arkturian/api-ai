@@ -6,8 +6,9 @@ Grenzen in Aufträge in Samples der Quelle für tools/radio_schnitt.py. Alle
 Fehler kommen gesammelt als 422 vor dem Rechnen; nichts wird still verschoben.
 
 Grenzen:
-- Wortrand `{word_index, expected_word}`: Suche um den Wortrand ±200 ms, höchstens
-  bis zur Mitte der Nachbarwörter (whisper-Zeiten sind ungenau; Story 28.11.).
+- Wortrand `{word_index, expected_word}`: Suche um den Wortrand ±200 ms (whisper-Zeiten
+  sind ungenau; Story 28.11.), nach innen höchstens bis zur Mitte des entfernten Worts,
+  nach außen nie ins behaltene Nachbarwort (Wort ohne Länge: 80 ms Schutz).
 - Lückenpunkt mit `hand: true`: exakt. Mit `hand: false`: höchstens 50 ms zur
   nächsten stillen Stelle.
 - `kuerzen` ohne Hand-Grenze: längste Stille in der Lücke (±200 ms), behält `ziel_ms`.
@@ -21,6 +22,8 @@ from fastapi import HTTPException
 
 SUCHE_MS = 200
 NAECHSTE_MS = 50
+ABDECKUNG_MIN = 0.7   # Anteil der Wortzeit, den ein Schnitt mindestens erfassen muss
+NULLWORT_MS = 80      # whisper gibt manchen Wörtern keine Länge (start = ende)
 
 
 class Pruefung:
@@ -38,6 +41,17 @@ class Pruefung:
     def _mitte(self, i: int) -> int:
         w = self.woerter[i]
         return self.s((w["start_ms"] + w["ende_ms"]) / 2)
+
+    def _ende_geschuetzt(self, i: int) -> int:
+        """Ende des behaltenen Worts davor; ein Wort ohne Länge schützt NULLWORT_MS."""
+        w = self.woerter[i]
+        ende = w["ende_ms"] if w["ende_ms"] > w["start_ms"] else w["start_ms"] + NULLWORT_MS
+        return self.s(ende)
+
+    def _start_geschuetzt(self, i: int) -> int:
+        w = self.woerter[i]
+        start = w["start_ms"] if w["ende_ms"] > w["start_ms"] else w["start_ms"] - NULLWORT_MS
+        return self.s(start)
 
     def _f(self, eid: str, code: str, **mehr) -> None:
         self.fehler.append({"eintrag_id": eid, "grund": code, **mehr})
@@ -102,16 +116,19 @@ class Pruefung:
             w = self._wort(eid, g)
             if w is None:
                 return None
+            # Nach innen (ins entfernte Wort) bis zu dessen Mitte; nach außen nie ins
+            # behaltene Nachbarwort (Hoaxilla 28.11.: „bis zur Mitte des Nachbarworts“
+            # schnitt „ihr“ an und nahm ein „Und“ ohne Länge ganz weg, 3 von 6 Nähten).
             i, such = w["i"], self.s(SUCHE_MS)
             if seite == "von":
                 nominal = self.s(w["start_ms"])
-                lo = max(nominal - such, self._mitte(i - 1) if i > 0 else 0)
+                lo = max(nominal - such, self._ende_geschuetzt(i - 1) if i > 0 else 0)
                 hi = min(nominal + such, self._mitte(i))
-                return {"modus": "suche", "lo": lo, "hi": hi, "nominal": nominal, "aussen": -1}
+                return {"modus": "suche", "lo": min(lo, nominal), "hi": hi, "nominal": nominal, "aussen": -1}
             nominal = self.s(w["ende_ms"])
             lo = max(nominal - such, self._mitte(i))
-            hi = min(nominal + such, self._mitte(i + 1) if i + 1 < len(self.woerter) else self.samples)
-            return {"modus": "suche", "lo": lo, "hi": hi, "nominal": nominal, "aussen": 1}
+            hi = min(nominal + such, self._start_geschuetzt(i + 1) if i + 1 < len(self.woerter) else self.samples)
+            return {"modus": "suche", "lo": lo, "hi": max(hi, nominal), "nominal": nominal, "aussen": 1}
         return self._lueckenpunkt(eid, g)
 
     # ── Einträge ────────────────────────────────────────────────────────────
@@ -129,7 +146,15 @@ class Pruefung:
             von, bis = self._grenze(eid, e.get("von"), "von"), self._grenze(eid, e.get("bis"), "bis")
             if von is None or bis is None:
                 return None
-            return {"eintrag_id": eid, "art": "raus", "von": von, "bis": bis}
+            auftrag = {"eintrag_id": eid, "art": "raus", "von": von, "bis": bis}
+            gv, gb = e.get("von") or {}, e.get("bis") or {}
+            if "word_index" in gv and "word_index" in gb and not (gv.get("hand") or gb.get("hand")):
+                # Mindestabdeckung (Hoaxilla 28.11.): ein Teilschnitt mitten im „ähm“
+                # nahm den Anfang von „ja“ mit und ließ einen Rest „äh“ hörbar.
+                a0, b0 = self.woerter[gv["word_index"]], self.woerter[gb["word_index"]]
+                auftrag["wort"] = [self.s(a0["start_ms"]), self.s(b0["ende_ms"])]
+                auftrag["abdeckung_min"] = ABDECKUNG_MIN
+            return auftrag
         # kuerzen: eigener Pausen-Vorschlag oder Ersatzschnitt eines zusammengelegten Eintrags
         quelle = v if v.get("art") == "kuerzen" else (v.get("ohne_enthaltene") or {})
         if quelle.get("art") != "kuerzen":

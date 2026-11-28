@@ -42,15 +42,25 @@ def _wr(i):
 def test_wortrand_wird_suchfenster_200ms_bis_wortmitte():
     a = sn.pruefen([{"eintrag_id": "e-w", "art_wirksam": "raus", "von": _wr(1), "bis": _wr(1)}], ABSCHRIFT, VORSCHLAEGE)
     von, bis = a[0]["von"], a[0]["bis"]
-    assert von == {"modus": "suche", "lo": 400, "hi": 700, "nominal": 600, "aussen": -1}   # 600−200, Mitte(„wir“)=700
-    assert bis == {"modus": "suche", "lo": 700, "hi": 1000, "nominal": 800, "aussen": 1}   # Mitte, 1000 = Mitte(Wort 2)
+    assert von == {"modus": "suche", "lo": 400, "hi": 700, "nominal": 600, "aussen": -1}   # 600−200 (Heute endet 400), Mitte(„wir“)=700
+    assert bis == {"modus": "suche", "lo": 700, "hi": 900, "nominal": 800, "aussen": 1}    # Mitte, 900 = Start des nächsten Worts
 
 
-def test_suchfenster_endet_an_der_mitte_der_nachbarwoerter():
-    eng = dict(ABSCHRIFT, woerter=[_w(0, "so", 0, 100), _w(1, "ja", 150, 400), _w(2, "gut", 450, 600)])
+def test_suchfenster_nie_ins_behaltene_nachbarwort():
+    """Hoaxilla 28.11.: bis zur Wortmitte schnitt „ihr“ an; ein „Und“ ohne Länge fiel ganz weg."""
+    eng = dict(ABSCHRIFT, woerter=[_w(0, "so", 0, 100), _w(1, "ja", 150, 400), _w(2, "gut", 450, 600),
+                                   _w(3, "Und", 1000, 1000), _w(4, "ähm", 1120, 1380), _w(5, "ihr", 1400, 1480)])
     a = sn.Pruefung(eng, VORSCHLAEGE)
-    assert a._grenze("e", {"word_index": 1, "expected_word": "ja"}, "von")["lo"] == 50        # Mitte von „so“
-    assert a._grenze("e", {"word_index": 1, "expected_word": "ja"}, "bis")["hi"] == 525       # Mitte von „gut“
+    assert a._grenze("e", {"word_index": 1, "expected_word": "ja"}, "von")["lo"] == 100       # Ende von „so“
+    assert a._grenze("e", {"word_index": 1, "expected_word": "ja"}, "bis")["hi"] == 450       # Start von „gut“
+    g = a._grenze("e", {"word_index": 4, "expected_word": "ähm"}, "von")
+    assert g["lo"] == 1080 and g["hi"] == 1250                                                # Und ohne Länge: 80 ms Schutz
+    assert a._grenze("e", {"word_index": 4, "expected_word": "ähm"}, "bis")["hi"] == 1400
+
+
+def test_wortschnitt_traegt_mindestabdeckung():
+    a = sn.pruefen([{"eintrag_id": "e-w", "art_wirksam": "raus", "von": _wr(1), "bis": _wr(2)}], ABSCHRIFT, VORSCHLAEGE)
+    assert a[0]["wort"] == [600, 1100] and a[0]["abdeckung_min"] == 0.7
 
 
 def test_kuerzen_ohne_und_mit_hand():

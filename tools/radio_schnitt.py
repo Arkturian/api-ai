@@ -204,6 +204,15 @@ def main() -> int:
             if punkte[1]["sample"] <= punkte[0]["sample"]:
                 fehler.append({"eintrag_id": eid, "grund": "kein_stiller_schnitt", "schwelle_db": schwelle})
                 continue
+            if a.get("wort") and a.get("abdeckung_min"):
+                w0, w1 = int(a["wort"][0]), int(a["wort"][1])
+                ueber = max(0, min(w1, punkte[1]["sample"]) - max(w0, punkte[0]["sample"]))
+                deck = ueber / max(1, w1 - w0)
+                if deck < float(a["abdeckung_min"]):
+                    fehler.append({"eintrag_id": eid, "grund": "kein_stiller_schnitt", "schwelle_db": schwelle,
+                                   "abdeckung": round(deck, 2), "abdeckung_min": a["abdeckung_min"],
+                                   "hinweis": "Stille nur mitten im Wort: ein Schnitt dort ließe Reste hörbar"})
+                    continue
             schnitte.append({"eintrag_id": eid, "start": punkte[0]["sample"], "ende": punkte[1]["sample"],
                              "punkte": punkte})
 
