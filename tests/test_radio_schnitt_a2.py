@@ -339,3 +339,55 @@ def test_lauf_gibt_referenznamen_an_die_folgestuecke(tmp_path, monkeypatch):
     assert gesehen == [[], ["A"]]
     roh = _json.loads(ar._roh_pfad(rid).read_text())["sprecher"]
     assert "bekannt" not in roh[0] and roh[1]["bekannt"] == ["A"]
+
+
+def test_lauf_ruft_parallel(tmp_path, monkeypatch):
+    """Drei Stücke: alle Wort-Durchläufe und die Sprecher von Stück 1 gleichzeitig,
+    danach die Sprecher von Stück 2 und 3 gleichzeitig, mit den Referenzen."""
+    from ai.services import narrate_jobs as nj
+    monkeypatch.setenv("NARRATE_JOBS_DIR", str(tmp_path / "jobs"))
+    quelle = tmp_path / "q.wav"
+    _ton_wav(quelle)
+
+    async def holen(url, ziel):
+        ziel.write_bytes(quelle.read_bytes())
+        return quelle.stat().st_size, "abc"
+    stand = {"jetzt": 0, "max": 0, "diarize_rest_max": 0, "diarize_rest": 0}
+
+    async def zaehlen(dauer=0.1):
+        stand["jetzt"] += 1
+        stand["max"] = max(stand["max"], stand["jetzt"])
+        await asyncio.sleep(dauer)
+        stand["jetzt"] -= 1
+
+    async def woerter(mp3, sprache, vorgabe, minuten):
+        await zaehlen()
+        return [_w("Hallo", 0.1, 0.4)]
+    namen_gesehen = []
+
+    async def diarize(mp3, sprache, namen, refs, minuten):
+        namen_gesehen.append(list(namen))
+        if namen:
+            stand["diarize_rest"] += 1
+            stand["diarize_rest_max"] = max(stand["diarize_rest_max"], stand["diarize_rest"])
+        await zaehlen()
+        if namen:
+            stand["diarize_rest"] -= 1
+        return [{"speaker": "A", "start": 0.0, "end": 0.5}]
+
+    async def speichern(rid, erg, peaks):
+        erg["abschrift_storage_id"] = 7
+    monkeypatch.setattr(al, "stuecke", lambda dauer: [(0, 1200), (1000, 2200), (2000, 3000)])
+    monkeypatch.setattr(ar, "_quelle_holen", holen)
+    monkeypatch.setattr(ar, "_whisper_woerter", woerter)
+    monkeypatch.setattr(ar, "_diarize", diarize)
+    monkeypatch.setattr(ar, "_referenzen_aus", lambda mp3, segs, **kw: (["A"], ["data:x"]))
+    monkeypatch.setattr(ar, "_speichern", speichern)
+    rid = "rs-lauf-0003"
+    nj.reservieren(rid, "h", kind=ar.KIND)
+    asyncio.run(ar._lauf(rid, ar.AbschriftAnfrage(request_id=rid, quelle_storage_id=1, confirm_api_billing=True),
+                         "https://s/1"))
+    assert nj.lesen(rid)["state"] == "done", nj.lesen(rid).get("error")
+    assert stand["max"] >= 4                       # 3× Wörter + Sprecher Stück 1
+    assert stand["diarize_rest_max"] == 2          # Sprecher Stück 2 und 3 zugleich
+    assert namen_gesehen[0] == [] and namen_gesehen[1:] == [["A"], ["A"]]

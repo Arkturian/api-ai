@@ -259,21 +259,42 @@ async def _lauf(rid: str, req: AbschriftAnfrage, url: str) -> None:
                 namen, refs = _referenzen_aus(mp3_ganz, segs)
                 del mp3_ganz
             nj.stufe(rid, "anbieter")
-            for k, (von, bis) in enumerate(al.stuecke(dauer_ms)):
-                mp3 = await asyncio.to_thread(_stueck_mp3, quelle, von, bis)
-                minuten = (bis - von) / 60_000
-                vorgabe = al.FUELL_VORGABE if req.fuelllaute_vorgabe else None
-                words = await _whisper_woerter(mp3, req.sprache, vorgabe, minuten)
-                segs = await _diarize(mp3, req.sprache, namen, refs, minuten)
-                teil = {"von_ms": von, "bis_ms": bis, "segments": segs}
-                if namen:
-                    teil["bekannt"] = list(namen)       # Etiketten = Namen der Referenzen
-                if k == 0 and not namen:
+            # Parallel (Hoaxilla 28.11.: 40 min brauchten nacheinander über 25 min, fast
+            # nur Warten auf den Sprecher-Aufruf): alle Wort-Durchläufe und die Sprecher
+            # von Stück 1 zugleich; danach die übrigen Sprecher zugleich, mit den
+            # Referenzen aus Stück 1. Gleiche Aufrufe, gleiche Kosten.
+            grenzen = al.stuecke(dauer_ms)
+            mp3s = [await asyncio.to_thread(_stueck_mp3, quelle, von, bis) for von, bis in grenzen]
+            vorgabe = al.FUELL_VORGABE if req.fuelllaute_vorgabe else None
+
+            async def puls(aufgabe):
+                erg = await aufgabe
+                nj.stufe(rid, "anbieter")          # hält updated_at frisch
+                return erg
+            minuten = [(bis - von) / 60_000 for von, bis in grenzen]
+            woerter_auf = [asyncio.ensure_future(puls(_whisper_woerter(m, req.sprache, vorgabe, mi)))
+                           for m, mi in zip(mp3s, minuten)]
+            try:
+                erste = list(namen)
+                segs0 = await puls(_diarize(mp3s[0], req.sprache, erste, refs, minuten[0]))
+                if not namen:
                     namen, refs = _referenzen_aus(
-                        mp3, segs, min_gesamt_ms=int(max(20_000, (bis - von) * al.SPLITTER_ANTEIL)))
+                        mp3s[0], segs0, min_gesamt_ms=int(max(20_000, (grenzen[0][1] - grenzen[0][0]) * al.SPLITTER_ANTEIL)))
+                rest = await asyncio.gather(*[puls(_diarize(m, req.sprache, namen, refs, mi))
+                                              for m, mi in zip(mp3s[1:], minuten[1:])])
+                alle_w = await asyncio.gather(*woerter_auf)
+            except BaseException:
+                for f in woerter_auf:
+                    f.cancel()
+                raise
+            for k, ((von, bis), words, segs) in enumerate(zip(grenzen, alle_w, [segs0, *rest])):
+                teil = {"von_ms": von, "bis_ms": bis, "segments": segs}
+                bekannt = erste if k == 0 else namen
+                if bekannt:
+                    teil["bekannt"] = list(bekannt)     # Etiketten = Namen der Referenzen
                 teile_w.append({"von_ms": von, "bis_ms": bis, "words": words})
                 teile_d.append(teil)
-                nj.stufe(rid, "anbieter")          # hält updated_at frisch
+            del mp3s
             nj.stufe(rid, "speichern")
             # Rohantworten behalten: ohne sie ließ sich die Sprecherzuordnung
             # des Langtests (28.11.) nicht mehr nachvollziehen.
