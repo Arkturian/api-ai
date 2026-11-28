@@ -38,6 +38,8 @@ import numpy as np
 
 VERSATZ_MAX = 1
 UEBERGANG_S = 0.05
+UEBERGANG_ENTRAUSCHEN_S = 0.2     # Übergang Sprache ↔ Musik/Atmo beim Entrauschen
+SPRECHPAUSE_S = 4.0               # kürzere Lücken zwischen Sprache werden mit entrauscht
 MAX_GAIN_DB = 12.0
 # Feste Filter: die Anfrage wählt nur an/aus, nie den Filtertext (sonst ffmpeg-Einschleusung).
 KOMPRESSOR = "acompressor=threshold=-20dB:ratio=2.5:attack=10:release=150:makeup=1"
@@ -170,17 +172,32 @@ def spitze_db(x: np.ndarray) -> float:
 
 # ── Hüllkurven je Sprecher ───────────────────────────────────────────────────
 
-def huelle(segmente: list[dict], werte: dict, n: int, sr: int, sonst: float) -> np.ndarray:
-    """Stückweise konstanter Wert je Sprecher, `sonst` außerhalb, 50-ms-Übergänge."""
+def huelle(segmente: list[dict], werte: dict, n: int, sr: int, sonst: float,
+           uebergang_s: float = None) -> np.ndarray:
+    """Stückweise konstanter Wert je Sprecher, `sonst` außerhalb, weiche Übergänge (Vorgabe 50 ms)."""
     h = np.full(n, sonst, dtype=np.float32)
     for s in segmente:
         a, b = int(s["von_ms"] * sr / 1000), int(s["bis_ms"] * sr / 1000)
         if s["sprecher"] in werte and b > a:
             h[max(0, a):min(n, b)] = werte[s["sprecher"]]
-    lang = max(1, int(UEBERGANG_S * sr))
+    lang = max(1, int((UEBERGANG_S if uebergang_s is None else uebergang_s) * sr))
     kern = np.ones(lang, dtype=np.float64) / lang
     glatt = np.convolve(np.pad(h.astype(np.float64), (lang // 2, lang - 1 - lang // 2), mode="edge"), kern, "valid")
     return glatt.astype(np.float32)
+
+
+def sprachbereiche(segmente: list[dict], pause_s: float = None) -> list[dict]:
+    """Segmente, deren Lücke höchstens `pause_s` ist, werden überbrückt (die Lücke erbt den
+    Sprecher davor). Für die Entrauschmaske, nicht für die Lautheit je Sprecher."""
+    pause_ms = (SPRECHPAUSE_S if pause_s is None else pause_s) * 1000
+    out: list[dict] = []
+    for sg in sorted(segmente, key=lambda s: s["von_ms"]):
+        if out and sg["von_ms"] - out[-1]["bis_ms"] <= pause_ms:
+            out[-1]["bis_ms"] = max(out[-1]["bis_ms"], sg["von_ms"])
+            out.append(dict(sg))
+        else:
+            out.append(dict(sg))
+    return out
 
 
 def sprecher_gain(xk: np.ndarray, sr: int, segmente: list[dict]) -> tuple[dict, dict]:
@@ -279,15 +296,29 @@ def main() -> int:
 
     en = e.get("entrauschen", {"an": True})
     if en and en.get("an", True):
-        nass = entrauschen(x, sr, arg.modell, en.get("atten_lim_db"))
         staerke = {k: float(max(0.0, min(1.0, v))) for k, v in (en.get("staerke") or {}).items()}
         vorgabe = float(max(0.0, min(1.0, en.get("staerke_vorgabe", 1.0))))
-        h = huelle(segmente, staerke, n, sr, vorgabe) if staerke else None
-        x = (nass if h is None else x * (1 - h) + nass * h).astype(np.float32)
-        del nass
-        bericht["stufen"].append({"stufe": "entrauschen", "werkzeug": "DeepFilterNet3",
-                                  "atten_lim_db": en.get("atten_lim_db"), "staerke_vorgabe": vorgabe,
-                                  "staerke": staerke})
+        nur_sprache = bool(en.get("nur_sprache", True))
+        stufe = {"stufe": "entrauschen", "werkzeug": "DeepFilterNet3", "atten_lim_db": en.get("atten_lim_db"),
+                 "staerke_vorgabe": vorgabe, "staerke": staerke, "nur_sprache": nur_sprache}
+        if nur_sprache and not segmente:
+            stufe["uebersprungen"] = "keine_sprachsegmente"     # nichts Bekanntes zu entrauschen
+        else:
+            nass = entrauschen(x, sr, arg.modell, en.get("atten_lim_db"))
+            if nur_sprache:
+                # #4289: DeepFilterNet hält Musik für Störung (Hoaxilla-Intro 0–24 s: −20 → −59 dBFS).
+                # Nur in Sprechersegmenten der Abschrift, außerhalb bleibt der Ton trocken.
+                # Sprechpausen bis SPRECHPAUSE_S zählen mit (sonst bleibt dort das Rauschen stehen);
+                # Musikbetten und Jingles sind länger und bleiben trocken.
+                werte = {sg["sprecher"]: staerke.get(sg["sprecher"], vorgabe) for sg in segmente}
+                h = huelle(sprachbereiche(segmente), werte, n, sr, 0.0, UEBERGANG_ENTRAUSCHEN_S)
+                stufe["sprachanteil"] = round(float((h > 0.5).mean()), 3)
+                stufe["uebergang_s"] = UEBERGANG_ENTRAUSCHEN_S
+            else:
+                h = huelle(segmente, staerke, n, sr, vorgabe) if staerke else None
+            x = (nass if h is None else x * (1 - h) + nass * h).astype(np.float32)
+            del nass
+        bericht["stufen"].append(stufe)
 
     hand = {k: float(v) for k, v in (e.get("lautstaerke_db") or {}).items()}
     if (e.get("lautheit_je_sprecher", True) or hand) and segmente:

@@ -785,6 +785,8 @@ class Entrauschen(BaseModel):
     atten_lim_db: Optional[float] = Field(None, ge=0, le=100)
     staerke_vorgabe: float = Field(1.0, ge=0, le=1)
     staerke: dict[str, float] = Field(default_factory=dict)
+    # #4289: nur in Sprechersegmenten der Abschrift; Musik, Jingles, Atmo bleiben trocken
+    nur_sprache: bool = True
 
 
 class FassungEinstellungen(BaseModel):

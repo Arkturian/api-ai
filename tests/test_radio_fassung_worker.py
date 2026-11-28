@@ -48,3 +48,41 @@ def test_huelle_je_sprecher():
                   {"S1": 2.0, "S2": 0.5}, 3 * 1000, 1000, 1.0)
     assert h[500] == pytest.approx(2.0) and h[1500] == pytest.approx(0.5) and h[2500] == pytest.approx(1.0)
     assert 0.5 < h[1000] < 2.0          # Übergang statt Sprung
+
+
+def test_entrauschen_nur_in_sprache(tmp_path, monkeypatch):
+    """#4289: DeepFilterNet löschte das Musik-Intro aus (−20 → −59 dBFS). Mit nur_sprache wirkt es nur
+    in den Sprechersegmenten; außerhalb bleibt der Ton (bis auf die Gesamtverstärkung) unverändert."""
+    import json as _json
+    import soundfile as sf
+    sr = 16000
+    x = (0.1 * np.random.default_rng(7).standard_normal(sr * 6)).astype(np.float32)   # aperiodisch („Musik“)
+    ein = tmp_path / "ein.wav"
+    sf.write(str(ein), np.vstack([x, x]).T, sr, subtype="FLOAT")
+    seg = tmp_path / "seg.json"
+    seg.write_text(_json.dumps([{"sprecher": "S1", "von_ms": 3000, "bis_ms": 6000}]))
+    monkeypatch.setattr(rf, "entrauschen", lambda x, sr, modell, lim: 0.1 * x)      # „nass“ = 20 dB leiser
+    aus = tmp_path / "aus.wav"
+    einst = {"lautheit_je_sprecher": False, "kompressor": False, "deesser": False, "ziel_lufs": -23}
+    monkeypatch.setattr(sys, "argv", ["rf", "--ein", str(ein), "--segmente", str(seg), "--aus", str(aus),
+                                      "--einstellungen", _json.dumps(einst)])
+    try:
+        rf.main()
+    except SystemExit:
+        pass
+    y, _ = sf.read(str(aus), always_2d=True)
+    y = y.mean(axis=1)
+    musik = np.sqrt(np.mean(y[: int(2.5 * sr)] ** 2))
+    sprache = np.sqrt(np.mean(y[int(3.5 * sr):] ** 2))
+    assert 0.08 < sprache / musik < 0.12                     # nur der Sprachbereich ist „entrauscht“
+    # Form der Musik unverändert: Korrelation mit dem Original
+    assert np.corrcoef(y[: int(2.5 * sr)], x[: int(2.5 * sr)])[0, 1] > 0.999
+
+
+def test_sprachbereiche_ueberbruecken_kurze_pausen():
+    seg = [{"sprecher": "S1", "von_ms": 0, "bis_ms": 1000}, {"sprecher": "S2", "von_ms": 3000, "bis_ms": 4000},
+           {"sprecher": "S1", "von_ms": 20000, "bis_ms": 21000}]
+    b = rf.sprachbereiche(seg, pause_s=4.0)
+    assert [(x["von_ms"], x["bis_ms"]) for x in b] == [(0, 3000), (3000, 4000), (20000, 21000)]
+    h = rf.huelle(b, {"S1": 1.0, "S2": 1.0}, 22000, 1000, 0.0, 0.0)
+    assert h[2000] == 1.0 and h[10000] == 0.0                # Sprechpause entrauscht, langes Bett nicht
