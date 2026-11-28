@@ -289,12 +289,16 @@ def main() -> int:
                                   "atten_lim_db": en.get("atten_lim_db"), "staerke_vorgabe": vorgabe,
                                   "staerke": staerke})
 
-    if e.get("lautheit_je_sprecher", True) and segmente:
-        laut, gain = sprecher_gain(k_gewichtet(x, sr), sr, segmente)
-        if gain:
-            faktor = {k: 10 ** (v / 20) for k, v in gain.items()}
+    hand = {k: float(v) for k, v in (e.get("lautstaerke_db") or {}).items()}
+    if (e.get("lautheit_je_sprecher", True) or hand) and segmente:
+        laut, gain = (sprecher_gain(k_gewichtet(x, sr), sr, segmente) if e.get("lautheit_je_sprecher", True)
+                      else ({}, {}))
+        gesamt = {k: round(gain.get(k, 0.0) + hand.get(k, 0.0), 2) for k in set(gain) | set(hand)}
+        if gesamt:
+            faktor = {k: 10 ** (v / 20) for k, v in gesamt.items()}
             x = (x * huelle(segmente, faktor, n, sr, 1.0)).astype(np.float32)
         bericht["stufen"].append({"stufe": "lautheit_je_sprecher", "lufs_vorher": laut, "gain_db": gain,
+                                  "lautstaerke_db": hand, "gesamt_db": gesamt,
                                   "uebergang_s": UEBERGANG_S, "max_gain_db": MAX_GAIN_DB})
 
     kette = []

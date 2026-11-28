@@ -21,6 +21,7 @@ import io
 import json
 import logging
 import os
+import re
 import subprocess
 import tempfile
 from pathlib import Path
@@ -28,7 +29,7 @@ from typing import List, Optional
 
 from fastapi import APIRouter, Header, HTTPException, Request
 from fastapi.responses import JSONResponse, Response
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from ai.services import abschrift_lang as al
 
@@ -794,6 +795,16 @@ class FassungEinstellungen(BaseModel):
     deesser: bool = True
     ziel_lufs: float = Field(-23.0, ge=-31, le=-14)
     max_peak_db: float = Field(-1.0, ge=-6, le=0)
+    # Sabrinas Korrektur je Sprecher (Story-Codex S4), zusätzlich zum Ausgleich
+    lautstaerke_db: dict[str, float] = Field(default_factory=dict)
+
+    @field_validator("lautstaerke_db")
+    @classmethod
+    def _lautstaerke(cls, v):
+        for k, db in v.items():
+            if not re.fullmatch(r"S\d{1,3}", k) or not -12 <= db <= 12:
+                raise ValueError("lautstaerke_db: Schlüssel S1 …, Werte −12 bis +12 dB")
+        return v
 
 
 class FassungAnfrage(BaseModel):
@@ -1017,10 +1028,323 @@ async def fassung_peaks(request_id: str, request: Request,
 async def fassung_datei(request_id: str, request: Request,
                         authorization: Optional[str] = Header(None),
                         x_api_key: Optional[str] = Header(None, alias="X-API-KEY")):
-    from fastapi.responses import FileResponse
     _aufrufer(request, authorization, x_api_key)
     d = _fassung_job(request_id)
     p = _fassung_pfad(request_id)
     if d.get("state") != "done" or not p.exists():
         raise HTTPException(status_code=404, detail={"error": "keine_fassung", "request_id": request_id})
-    return FileResponse(p, media_type="audio/wav", filename=f"fassung_{request_id}.wav")
+    return datei_mit_range(request, p, "audio/wav", f"fassung_{request_id}.wav")
+
+
+def datei_mit_range(request: Request, pfad: Path, media_type: str, name: str):
+    """Datei mit Byte-Range (RFC 9110): 206 mit Content-Range, 416 außerhalb,
+    sonst 200. Starlette 0.27 kann das in FileResponse noch nicht (Story-Codex 28.11.)."""
+    from fastapi.responses import FileResponse, StreamingResponse
+    groesse = pfad.stat().st_size
+    kopf = {"Accept-Ranges": "bytes", "Content-Disposition": f'inline; filename="{name}"'}
+    roh = (request.headers.get("range") or "").strip()
+    if not roh:
+        return FileResponse(pfad, media_type=media_type, headers=kopf)
+    import re
+    m = re.fullmatch(r"bytes=(\d*)-(\d*)", roh)
+    if not m or (m.group(1) == "" and m.group(2) == ""):
+        return Response(status_code=416, headers={**kopf, "Content-Range": f"bytes */{groesse}"})
+    if m.group(1) == "":                       # letzte n Bytes
+        n = int(m.group(2))
+        if n == 0:
+            return Response(status_code=416, headers={**kopf, "Content-Range": f"bytes */{groesse}"})
+        start, ende = max(0, groesse - n), groesse - 1
+    else:
+        start = int(m.group(1))
+        ende = min(int(m.group(2)), groesse - 1) if m.group(2) else groesse - 1
+    if start >= groesse or ende < start:
+        return Response(status_code=416, headers={**kopf, "Content-Range": f"bytes */{groesse}"})
+
+    def stuecke():
+        with pfad.open("rb") as f:
+            f.seek(start)
+            rest = ende - start + 1
+            while rest > 0:
+                b = f.read(min(1 << 16, rest))
+                if not b:
+                    break
+                rest -= len(b)
+                yield b
+    return StreamingResponse(stuecke(), status_code=206, media_type=media_type,
+                             headers={**kopf, "Content-Range": f"bytes {start}-{ende}/{groesse}",
+                                      "Content-Length": str(ende - start + 1)})
+
+
+# ── Schnitt (Projekt 32, A7; Vertrag Abschnitt 5) ────────────────────────────
+#
+# Alle Ankerfehler kommen synchron als 422, bevor ein Job entsteht. Was nur am Ton
+# prüfbar ist (Stille an jeder Schnittstelle, Überlappung nach dem Einrasten), endet
+# den Job mit 422 und `eintraege`; ein Export entsteht nur, wenn jede Schnittstelle besteht.
+
+KIND_S = "schnitt"
+_SCHNITT_SKRIPT = Path(__file__).resolve().parents[2] / "tools" / "radio_schnitt.py"
+
+
+class SchnittAnfrage(BaseModel):
+    request_id: str
+    quelle_storage_id: int = Field(..., ge=1)
+    quelle_sha256: str = Field(..., pattern=r"^[0-9a-f]{64}$")
+    abschrift_storage_id: int = Field(..., ge=1)
+    abschrift_fp: str = Field(..., pattern=r"^sha256:[0-9a-f]{64}$")
+    vorschlaege_storage_id: int = Field(..., ge=1)
+    vorschlaege_fp: str = Field(..., pattern=r"^sha256:[0-9a-f]{64}$")
+    ton: Optional[str] = Field(None, max_length=128)
+    quelle_url: Optional[str] = None
+    blende_ms: int = Field(20, ge=1, le=200)
+    schwelle_db: float = Field(-40.0, ge=-80, le=-20)
+    ziel_lufs: Optional[float] = Field(-23.0, ge=-31, le=-14)
+    max_peak_db: float = Field(-1.0, ge=-6, le=0)
+    format: str = "wav"
+    eintraege: List[dict] = Field(default_factory=list, max_length=5000)
+
+
+def _vorschlaege_finden(storage_id: int) -> tuple[str, dict, bytes]:
+    from ai.services import narrate_jobs as nj
+    for p in sorted(nj.jobs_dir().glob("*.json")):
+        if p.name.endswith((".vorschlaege.json", ".semantik.json", ".roh.json", ".segmente.json")):
+            continue
+        try:
+            d = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        r = d.get("result") or {}
+        if d.get("kind") == KIND_V and d.get("state") == "done" and r.get("vorschlaege_storage_id") == storage_id:
+            daten = _vorschlaege_pfad(d["request_id"]).read_bytes()
+            return d["request_id"], json.loads(daten), daten
+    raise HTTPException(status_code=422, detail={"error": "vorschlaege_unbekannt", "vorschlaege_storage_id": storage_id})
+
+
+def _ton_finden(ton: str, req: SchnittAnfrage) -> Optional[Path]:
+    """None = Original (wird geladen); sonst der Pfad der Fassung auf diesem Dienst."""
+    if ton == "original":
+        return None
+    from ai.services import narrate_jobs as nj
+    d = nj.lesen(ton) if nj.request_id_ok(ton) else None
+    r = (d or {}).get("result") or {}
+    if not d or d.get("kind") != KIND_F or d.get("state") != "done" or not _fassung_pfad(ton).exists():
+        raise HTTPException(status_code=422, detail={"error": "ton_unbekannt", "ton": ton,
+                                                     "hinweis": "\"original\" oder die request_id einer fertigen Fassung"})
+    if r.get("abschrift_storage_id") != req.abschrift_storage_id or r.get("abschrift_fp") != req.abschrift_fp:
+        raise HTTPException(status_code=422, detail={"error": "fassung_andere_abschrift", "ton": ton})
+    if (r.get("quelle") or {}).get("sha256_geladen") != req.quelle_sha256:
+        raise HTTPException(status_code=409, detail={"error": "quelle_geaendert", "ton": ton})
+    return _fassung_pfad(ton)
+
+
+def _schnitt_pfad(rid: str) -> Path:
+    from ai.services import narrate_jobs as nj
+    return nj.jobs_dir() / f"{rid}.schnitt.wav"
+
+
+def _schnitt_peaks_pfad(rid: str) -> Path:
+    from ai.services import narrate_jobs as nj
+    return nj.jobs_dir() / f"{rid}.schnitt.peaks.bin"
+
+
+async def _schnitt_rechnen(ton: Path, auftraege: list, aus: Path, einstellungen: dict, frist_s: float,
+                           puls=None) -> tuple[int, dict, str]:
+    datei = aus.with_suffix(".auftraege.json")
+    datei.write_text(json.dumps(auftraege), encoding="utf-8")
+    proc = await asyncio.create_subprocess_exec(
+        "nice", "-n", "10", FASSUNG_PYTHON, "-I", str(_SCHNITT_SKRIPT), "--ton", str(ton), "--auftraege", str(datei),
+        "--aus", str(aus), "--einstellungen", json.dumps(einstellungen),
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+    arbeit = asyncio.ensure_future(proc.communicate())
+    ende = asyncio.get_running_loop().time() + frist_s
+    try:
+        while True:
+            rest = ende - asyncio.get_running_loop().time()
+            if rest <= 0:
+                raise asyncio.TimeoutError
+            done, _ = await asyncio.wait({arbeit}, timeout=min(60.0, rest))
+            if done:
+                out, err = arbeit.result()
+                break
+            if puls:
+                puls()
+    except asyncio.TimeoutError:
+        proc.kill()
+        await proc.wait()
+        raise HTTPException(status_code=504, detail={"error": "schnitt_zeitueberschreitung", "frist_s": int(frist_s)})
+    try:
+        bericht = json.loads(out.decode("utf-8").strip().splitlines()[-1])
+    except Exception:
+        bericht = {}
+    return proc.returncode, bericht, err.decode("utf-8", "replace")[-600:]
+
+
+async def _schnitt_lauf(rid: str, req: SchnittAnfrage, abschrift: dict, auftraege: list, ton_pfad: Optional[Path],
+                        url: str) -> None:
+    from ai.services import narrate_jobs as nj
+    try:
+        async with _FASSUNG_SPERRE:
+            with tempfile.TemporaryDirectory(prefix="schnitt-") as d:
+                if ton_pfad is None:
+                    nj.stufe(rid, "laden")
+                    ton_pfad = Path(d) / "quelle"
+                    _n, sha = await _quelle_holen(url, ton_pfad)
+                    if sha != req.quelle_sha256:
+                        raise HTTPException(status_code=409, detail={"error": "quelle_geaendert",
+                                                                     "erwartet": req.quelle_sha256, "gefunden": sha})
+                nj.stufe(rid, "rechnen")
+                aus = Path(d) / "schnitt.wav"
+                einst = {"schwelle_db": req.schwelle_db, "blende_ms": req.blende_ms, "ziel_lufs": req.ziel_lufs,
+                         "max_peak_db": req.max_peak_db}
+                dauer_s = float((abschrift.get("quelle") or {}).get("dauer_s") or 3600)
+                rc, bericht, fehler = await _schnitt_rechnen(ton_pfad, auftraege, aus, einst,
+                                                             frist_s=max(900.0, dauer_s), puls=lambda: nj.stufe(rid, "rechnen"))
+                if rc == 4:
+                    raise HTTPException(status_code=422, detail=bericht)
+                if rc != 0 or not aus.exists():
+                    logger.warning("schnitt rid=%s rechnen rc=%s: %s", rid, rc, fehler)
+                    raise HTTPException(status_code=500, detail={"error": "schnitt_fehlgeschlagen", "rc": rc,
+                                                                 "bericht": bericht})
+                q = abschrift["quelle"]
+                entfernt = bericht.get("entfernt") or {}
+                soll = int(q["samples"]) - sum(b - a for a, b in entfernt.values())
+                if bericht.get("samples_quelle") != q["samples"] or bericht.get("samples") != soll:
+                    raise HTTPException(status_code=500, detail={"error": "schnitt_laenge_falsch", "soll": soll,
+                                                                 "bericht": bericht})
+                nj.stufe(rid, "speichern")
+                ziel = _schnitt_pfad(rid)
+                ziel.write_bytes(aus.read_bytes())
+                pcm = await asyncio.to_thread(_pcm_mono, ziel, q["sample_rate"])
+                peaks, werte = await asyncio.to_thread(al.peaks, pcm, q["sample_rate"])
+                del pcm
+                _schnitt_peaks_pfad(rid).write_bytes(peaks)
+                sid, sfehler = None, None
+                try:
+                    from ai.clients.storage_client import save_file_and_record
+                    o = await save_file_and_record(data=ziel.read_bytes(), original_filename=f"schnitt_{rid}.wav",
+                                                   context="radio-schnitt", is_public=False, private=True, analyze=False)
+                    sid = o.id
+                except Exception as e:
+                    sfehler = type(e).__name__
+        ergebnis = {
+            "vertrag": al.VERTRAG, "storage_id": sid, "sha256": _sha_datei(ziel), "ton": req.ton,
+            "quelle_sha256": req.quelle_sha256, "abschrift_fp": req.abschrift_fp, "vorschlaege_fp": req.vorschlaege_fp,
+            "samples": bericht["samples"], "samples_quelle": bericht["samples_quelle"], "sample_rate": bericht["sample_rate"],
+            "kanaele": bericht["kanaele"], "dauer_s": bericht["dauer_s"], "lufs": bericht.get("lufs"),
+            "lufs_ffmpeg": (bericht.get("ffmpeg") or {}).get("lufs"), "begrenzer": bericht.get("begrenzer"),
+            "angewandt": [a["eintrag_id"] for a in auftraege], "entfernt": entfernt, "messung": bericht.get("messung"),
+            "einstellungen": {"schwelle_db": req.schwelle_db, "blende_ms": req.blende_ms, "ziel_lufs": req.ziel_lufs,
+                              "max_peak_db": req.max_peak_db, "suche_ms": 200, "naechste_ms": 50},
+            "peaks": {"je_sekunde": al.PEAKS_JE_SEKUNDE, "werte": werte, "format": "int8-minmax-mono",
+                      "abruf": f"/ai/audio/schnitt/{rid}/peaks"},
+            "abruf": f"/ai/audio/schnitt/{rid}/datei",
+        }
+        if sfehler:
+            ergebnis["storage_fehler"] = sfehler
+        nj.abschliessen(rid, ergebnis)
+        logger.info("schnitt fertig rid=%s eintraege=%d", rid, len(auftraege))
+    except HTTPException as e:
+        nj.scheitern(rid, e.status_code, e.detail)
+        logger.warning("schnitt gescheitert rid=%s status=%s", rid, e.status_code)
+    except Exception as e:
+        nj.scheitern(rid, 500, {"error": "schnitt_fehlgeschlagen", "grund": type(e).__name__})
+        logger.exception("schnitt fehlgeschlagen rid=%s", rid)
+
+
+@router.post("/audio/schnitt", status_code=202)
+async def schnitt_starten(req: SchnittAnfrage, request: Request,
+                          authorization: Optional[str] = Header(None),
+                          x_api_key: Optional[str] = Header(None, alias="X-API-KEY")):
+    from ai.services import narrate_jobs as nj
+    from ai.services import schnitt as sn
+    wer = _aufrufer(request, authorization, x_api_key)
+    rid = req.request_id
+    if not nj.request_id_ok(rid):
+        raise HTTPException(status_code=422, detail={"error": "invalid_request_id"})
+    if not req.ton:
+        raise HTTPException(status_code=422, detail={"error": "ton_fehlt",
+                                                     "hinweis": "ton ist Pflicht: \"original\" oder eine Fassung"})
+    if req.format != "wav":
+        raise HTTPException(status_code=422, detail={"error": "format_ungueltig", "erlaubt": ["wav"]})
+    if not (Path(FASSUNG_PYTHON).exists() and _SCHNITT_SKRIPT.exists()):
+        raise HTTPException(status_code=503, detail={"error": "schnitt_nicht_eingerichtet"})
+    h = al.anfrage_hash(req.model_dump())
+    alt = nj.lesen(rid)
+    if alt:
+        if alt.get("kind") != KIND_S:
+            raise HTTPException(status_code=409, detail={"error": "request_id_gehoert_anderer_route", "request_id": rid})
+        if alt.get("payload_hash") != h:
+            raise HTTPException(status_code=409, detail={"error": "request_id_konflikt", "job_id": rid})
+        if alt.get("state") != "failed":
+            return JSONResponse(status_code=200, content={**_antwort(alt), "wiederholt": True})
+    _a, abschrift = _abschrift_finden(req.abschrift_storage_id)
+    if abschrift.get("abschrift_fp") != req.abschrift_fp:
+        raise HTTPException(status_code=422, detail={"error": "anker_veraltet", "grund": "abschrift_fp",
+                                                     "erwartet": req.abschrift_fp, "gefunden": abschrift.get("abschrift_fp")})
+    q = abschrift.get("quelle") or {}
+    if q.get("storage_id") != req.quelle_storage_id or q.get("sha256") != req.quelle_sha256:
+        raise HTTPException(status_code=409, detail={"error": "quelle_geaendert", "erwartet": req.quelle_sha256,
+                                                     "gefunden": q.get("sha256")})
+    _v, vorschlaege, vbytes = _vorschlaege_finden(req.vorschlaege_storage_id)
+    fp = "sha256:" + hashlib.sha256(vbytes).hexdigest()
+    if fp != req.vorschlaege_fp or vorschlaege.get("abschrift_fp") != req.abschrift_fp:
+        raise HTTPException(status_code=422, detail={"error": "vorschlaege_veraltet", "erwartet": req.vorschlaege_fp,
+                                                     "gefunden": fp})
+    ton_pfad = _ton_finden(req.ton, req)
+    auftraege = sn.pruefen(req.eintraege, abschrift, vorschlaege)          # 422 mit allen Fehlern
+    try:
+        gewonnen = nj.reservieren(rid, h, kind=KIND_S, extra={"aufrufer": wer[:64]}) or \
+            nj.uebernehmen(rid, h, KIND_S, lambda a: a.get("state") == "failed" and a.get("payload_hash") == h)
+    except nj.ClaimConflict:
+        gewonnen = None
+    if not gewonnen:
+        d = nj.lesen(rid) or {"request_id": rid, "state": "running"}
+        return JSONResponse(status_code=200, content={**_antwort(d), "wiederholt": True})
+    url = req.quelle_url
+    if not url:
+        base = os.getenv("STORAGE_API_URL", "https://api-storage.arkturian.com").rstrip("/")
+        url = f"{base}/storage/media/{int(req.quelle_storage_id)}?variant=full"
+    task = asyncio.create_task(_schnitt_lauf(rid, req, abschrift, auftraege, ton_pfad, url))
+    _LAEUFE.add(task)
+    task.add_done_callback(_LAEUFE.discard)
+    logger.info("schnitt gestartet rid=%s aufrufer=%s eintraege=%d ton=%s", rid, wer[:64], len(auftraege), req.ton)
+    return {**_antwort(nj.lesen(rid) or gewonnen), "wiederholt": False}
+
+
+def _schnitt_job(request_id: str) -> dict:
+    from ai.services import narrate_jobs as nj
+    d = nj.lesen(request_id) if nj.request_id_ok(request_id) else None
+    if not d or d.get("kind") != KIND_S:
+        raise HTTPException(status_code=404, detail={"error": "unbekannte_request_id", "request_id": request_id})
+    return d
+
+
+@router.get("/audio/schnitt/{request_id}")
+async def schnitt_status(request_id: str, request: Request,
+                         authorization: Optional[str] = Header(None),
+                         x_api_key: Optional[str] = Header(None, alias="X-API-KEY")):
+    _aufrufer(request, authorization, x_api_key)
+    return _antwort(_schnitt_job(request_id))
+
+
+@router.get("/audio/schnitt/{request_id}/peaks")
+async def schnitt_peaks(request_id: str, request: Request,
+                        authorization: Optional[str] = Header(None),
+                        x_api_key: Optional[str] = Header(None, alias="X-API-KEY")):
+    _aufrufer(request, authorization, x_api_key)
+    d = _schnitt_job(request_id)
+    p = _schnitt_peaks_pfad(request_id)
+    if d.get("state") != "done" or not p.exists():
+        raise HTTPException(status_code=404, detail={"error": "keine_peaks", "request_id": request_id})
+    return Response(content=p.read_bytes(), media_type="application/octet-stream")
+
+
+@router.get("/audio/schnitt/{request_id}/datei")
+async def schnitt_datei(request_id: str, request: Request,
+                        authorization: Optional[str] = Header(None),
+                        x_api_key: Optional[str] = Header(None, alias="X-API-KEY")):
+    _aufrufer(request, authorization, x_api_key)
+    d = _schnitt_job(request_id)
+    p = _schnitt_pfad(request_id)
+    if d.get("state") != "done" or not p.exists():
+        raise HTTPException(status_code=404, detail={"error": "kein_schnitt", "request_id": request_id})
+    return datei_mit_range(request, p, "audio/wav", f"schnitt_{request_id}.wav")
