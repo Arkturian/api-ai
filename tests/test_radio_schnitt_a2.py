@@ -208,7 +208,7 @@ def test_lauf_ende_zu_ende(tmp_path, monkeypatch):
     monkeypatch.setattr(ar, "_quelle_holen", holen)
     monkeypatch.setattr(ar, "_whisper_woerter", woerter)
     monkeypatch.setattr(ar, "_diarize", diarize)
-    monkeypatch.setattr(ar, "_referenzen_aus", lambda mp3, segs: ([], []))
+    monkeypatch.setattr(ar, "_referenzen_aus", lambda mp3, segs, **kw: ([], []))
     monkeypatch.setattr(ar, "_speichern", speichern)
     rid = "rs-lauf-0001"
     nj.reservieren(rid, "h", kind=ar.KIND)
@@ -252,3 +252,90 @@ def test_sprechername_ueber_praefix():
     w = al.woerter_zusammenfuehren([{"von_ms": 0, "bis_ms": 10_000, "words": [_w("Hallo", 1.0, 1.5)]}])
     _, sprecher, _ = al.sprecher_zuordnen(w, seg, {"Sabrina": "Sabrina"})
     assert sprecher == [{"id": "S1", "name": "Sabrina"}]
+
+
+# ── #4278: Splitter und bekannte Sprecher (Hoaxilla 28.11.: 17 statt ~2–5) ──
+
+def test_splitter_gehen_an_den_naechsten_echten_sprecher():
+    teile = [{"von_ms": 0, "bis_ms": 600_000, "segments": [
+        {"speaker": "A", "start": 0.0, "end": 200.0},
+        {"speaker": "K", "start": 200.0, "end": 201.0},          # 1 s Splitter, näher an A
+        {"speaker": "D", "start": 205.0, "end": 400.0},
+        {"speaker": "@", "start": 399.0, "end": 402.5}]}]      # 3,5 s Splitter in D hinein
+    seg = al.segmente_aus_diarize(teile)
+    assert [s["sprecher"] for s in seg] == ["0:A", "0:A", "0:D", "0:D"]
+
+
+def test_echter_kurzer_gast_bleibt():
+    # 20-s-Stück: 2 % sind 0,4 s, ein 3-s-Gast ist kein Splitter
+    seg = al.segmente_aus_diarize([{"von_ms": 0, "bis_ms": 20_000, "segments": [
+        {"speaker": "A", "start": 0.0, "end": 15.0}, {"speaker": "B", "start": 15.0, "end": 18.0}]}])
+    assert {s["sprecher"] for s in seg} == {"0:A", "0:B"}
+
+
+def test_bekannte_etiketten_gelten_direkt():
+    # Stück 1 lief mit Referenzen A, D; Überlappung sagt nichts (nur A spricht dort),
+    # trotzdem ist das „D“ von Stück 1 das „D“ von Stück 0.
+    teile = [{"von_ms": 0, "bis_ms": 100_000, "segments": [
+                 {"speaker": "D", "start": 0.0, "end": 40.0}, {"speaker": "A", "start": 40.0, "end": 100.0}]},
+             {"von_ms": 70_000, "bis_ms": 170_000, "bekannt": ["A", "D"], "segments": [
+                 {"speaker": "A", "start": 0.0, "end": 40.0}, {"speaker": "D", "start": 40.0, "end": 100.0}]}]
+    seg = al.segmente_aus_diarize(teile)
+    assert {s["sprecher"] for s in seg} == {"0:A", "0:D"}
+    assert seg[-1]["sprecher"] == "0:D"
+
+
+def test_referenzen_nach_sprechzeit_ohne_splitter(monkeypatch):
+    import ai.routes.audio_ai_routes as aar
+    monkeypatch.setattr(aar, "_ausschnitt_wav", lambda mp3, a, b: b"wav")
+    segs = [{"speaker": "J", "start": 0.0, "end": 4.0},            # Splitter, erstes Auftreten
+            {"speaker": "A", "start": 5.0, "end": 60.0},
+            {"speaker": "D", "start": 60.0, "end": 90.0}, {"speaker": "D", "start": 95.0, "end": 200.0}]
+    namen, refs = ar._referenzen_aus(b"mp3", segs, min_gesamt_ms=20_000)
+    assert namen == ["D", "A"] and len(refs) == 2
+    assert ar._referenzen_aus(b"mp3", segs)[0] == ["D", "A", "J"]       # benannte Wege ohne Mindestzeit
+
+
+def test_splitter_vor_einem_sprecher_geht_nach_vorn():
+    seg = al.segmente_aus_diarize([{"von_ms": 0, "bis_ms": 600_000, "segments": [
+        {"speaker": "A", "start": 0.0, "end": 200.0},
+        {"speaker": "K", "start": 300.0, "end": 301.0},          # 99 s nach A, 1 s vor D
+        {"speaker": "D", "start": 302.0, "end": 500.0}]}])
+    assert [s["sprecher"] for s in seg] == ["0:A", "0:D", "0:D"]
+
+
+def test_lauf_gibt_referenznamen_an_die_folgestuecke(tmp_path, monkeypatch):
+    import json as _json
+    from ai.services import narrate_jobs as nj
+    monkeypatch.setenv("NARRATE_JOBS_DIR", str(tmp_path / "jobs"))
+    quelle = tmp_path / "q.wav"
+    _ton_wav(quelle)
+
+    async def holen(url, ziel):
+        ziel.write_bytes(quelle.read_bytes())
+        return quelle.stat().st_size, "abc"
+
+    async def woerter(mp3, sprache, vorgabe, minuten):
+        return [_w("Hallo", 0.1, 0.4)]
+    gesehen = []
+
+    async def diarize(mp3, sprache, namen, refs, minuten):
+        gesehen.append(list(namen))
+        return [{"speaker": "A", "start": 0.0, "end": 1.0}]
+
+    async def speichern(rid, erg, peaks):
+        erg["abschrift_storage_id"] = 7
+    monkeypatch.setattr(al, "stuecke", lambda dauer: [(0, 2000), (1500, 3000)])
+    monkeypatch.setattr(ar, "_quelle_holen", holen)
+    monkeypatch.setattr(ar, "_whisper_woerter", woerter)
+    monkeypatch.setattr(ar, "_diarize", diarize)
+    monkeypatch.setattr(ar, "_referenzen_aus", lambda mp3, segs, **kw: (["A"], ["data:x"]))
+    monkeypatch.setattr(ar, "_speichern", speichern)
+    rid = "rs-lauf-0002"
+    nj.reservieren(rid, "h", kind=ar.KIND)
+    asyncio.run(ar._lauf(rid, ar.AbschriftAnfrage(request_id=rid, quelle_storage_id=1, confirm_api_billing=True),
+                         "https://s/1"))
+    assert nj.lesen(rid)["state"] == "done"
+    assert gesehen == [[], ["A"]]
+    roh = _json.loads(ar._roh_pfad(rid).read_text())["sprecher"]
+    assert "bekannt" not in roh[0] and roh[1]["bekannt"] == ["A"]

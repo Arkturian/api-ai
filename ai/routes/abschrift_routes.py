@@ -188,17 +188,23 @@ def _stueck_mp3(pfad: Path, von_ms: int, bis_ms: int) -> bytes:
     return r.stdout
 
 
-def _referenzen_aus(mp3: bytes, segmente: list) -> tuple[list, list]:
-    """Je Sprecher das längste Segment (2–10 s) als bekannte Referenz."""
+def _referenzen_aus(mp3: bytes, segmente: list, min_gesamt_ms: int = 0) -> tuple[list, list]:
+    """Je Sprecher das längste Segment (2–10 s) als bekannte Referenz, die
+    Sprecher mit der meisten Sprechzeit zuerst. `min_gesamt_ms` lässt Splitter
+    weg (#4278: ein 37-s-Splitteretikett war Referenz für das zweite Stück)."""
     import base64
     from ai.routes.audio_ai_routes import _ausschnitt_wav
     bestes: dict = {}
+    gesamt: dict = {}
     for s in segmente:
         d = al._ms(s["end"]) - al._ms(s["start"])
+        gesamt[s["speaker"]] = gesamt.get(s["speaker"], 0) + max(0, d)
         if d >= _REF_MIN_MS and d > bestes.get(s["speaker"], (0, None))[0]:
             bestes[s["speaker"]] = (d, s)
+    reihe = sorted((e for e in bestes if gesamt[e] >= min_gesamt_ms), key=lambda e: -gesamt[e])
     namen, refs = [], []
-    for etikett, (d, s) in list(bestes.items())[:_REF_MAX]:
+    for etikett in reihe[:_REF_MAX]:
+        d, s = bestes[etikett]
         start = float(s["start"])
         ende = start + min(d, _REF_MAX_MS) / 1000
         try:
@@ -259,10 +265,14 @@ async def _lauf(rid: str, req: AbschriftAnfrage, url: str) -> None:
                 vorgabe = al.FUELL_VORGABE if req.fuelllaute_vorgabe else None
                 words = await _whisper_woerter(mp3, req.sprache, vorgabe, minuten)
                 segs = await _diarize(mp3, req.sprache, namen, refs, minuten)
+                teil = {"von_ms": von, "bis_ms": bis, "segments": segs}
+                if namen:
+                    teil["bekannt"] = list(namen)       # Etiketten = Namen der Referenzen
                 if k == 0 and not namen:
-                    namen, refs = _referenzen_aus(mp3, segs)
+                    namen, refs = _referenzen_aus(
+                        mp3, segs, min_gesamt_ms=int(max(20_000, (bis - von) * al.SPLITTER_ANTEIL)))
                 teile_w.append({"von_ms": von, "bis_ms": bis, "words": words})
-                teile_d.append({"von_ms": von, "bis_ms": bis, "segments": segs})
+                teile_d.append(teil)
                 nj.stufe(rid, "anbieter")          # hält updated_at frisch
             nj.stufe(rid, "speichern")
             # Rohantworten behalten: ohne sie ließ sich die Sprecherzuordnung

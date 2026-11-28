@@ -111,6 +111,35 @@ def woerter_zusammenfuehren(teile: list[dict]) -> list[dict]:
 
 # ── Sprecher ─────────────────────────────────────────────────────────────────
 
+SPLITTER_ANTEIL = 0.02        # unter 2 % der Stücklänge …
+SPLITTER_HOECHSTENS_MS = 30_000   # … und unter 30 s Sprechzeit: kein eigener Sprecher
+
+
+def _splitter_zuweisen(segs: list[dict], stueck_ms: int) -> list[dict]:
+    """Etiketten mit zu wenig Sprechzeit im Stück bekommen das Etikett des
+    zeitlich nächsten echten Segments (bei Gleichstand das vorige)."""
+    summe: dict[str, int] = {}
+    for s in segs:
+        summe[s["sprecher"]] = summe.get(s["sprecher"], 0) + max(0, s["bis_ms"] - s["von_ms"])
+    grenze = min(SPLITTER_HOECHSTENS_MS, stueck_ms * SPLITTER_ANTEIL)
+    echt = [s for s in segs if summe[s["sprecher"]] >= grenze]
+    if not echt or len(echt) == len(segs):
+        return segs
+    out = []
+    for s in segs:
+        if summe[s["sprecher"]] >= grenze:
+            out.append(s)
+            continue
+        def abstand(e):
+            if e["bis_ms"] <= s["von_ms"]:
+                return (s["von_ms"] - e["bis_ms"], 0)
+            if e["von_ms"] >= s["bis_ms"]:
+                return (e["von_ms"] - s["bis_ms"], 1)
+            return (0, 0)
+        out.append(dict(s, sprecher=min(echt, key=abstand)["sprecher"]))
+    return out
+
+
 def segmente_aus_diarize(teile: list[dict]) -> list[dict]:
     """teile: [{"von_ms", "bis_ms", "segments": [{"speaker", "start", "end"} …]}]
     → absolute Segmente [{"sprecher", "von_ms", "bis_ms"}], an den Nähten wie
@@ -119,13 +148,27 @@ def segmente_aus_diarize(teile: list[dict]) -> list[dict]:
     # nächsten Stück ein anderer Mensch sein, und ein Sprecher bekommt dort
     # oft ein neues Etikett (Langtest 28.11.: ein Erzähler, drei Sprecher).
     # Deshalb je Stück eigene Etiketten und Abgleich über die Überlappung.
+    #
+    # Hoaxilla 28.11. (#4278): Diarize zersplittert schon im Stück (zehn
+    # Etiketten unter 5 s neben zwei echten Stimmen). Splitter gehen an den
+    # zeitlich nächsten echten Sprecher desselben Stücks. Und ein Stück, das
+    # mit bekannten Sprechern (Referenzen) lief, antwortet mit deren Namen:
+    # die gelten direkt, ohne Raten über die Überlappung.
     roh: list[list[dict]] = []
     for k, t in enumerate(teile):
-        roh.append([{"sprecher": f"{k}:{s.get('speaker') or '?'}",
-                     "von_ms": t["von_ms"] + _ms(s["start"]), "bis_ms": t["von_ms"] + _ms(s["end"])}
-                    for s in t.get("segments") or []])
+        roh.append(_splitter_zuweisen(
+            [{"sprecher": f"{k}:{s.get('speaker') or '?'}",
+              "von_ms": t["von_ms"] + _ms(s["start"]), "bis_ms": t["von_ms"] + _ms(s["end"])}
+             for s in t.get("segments") or []], t["bis_ms"] - t["von_ms"]))
     zuordnung: dict[str, str] = {}
     for k in range(len(teile)):
+        bekannt = set(teile[k].get("bekannt") or [])
+        vergeben: set = set()
+        for s in roh[k]:
+            etikett = s["sprecher"].split(":", 1)[1]
+            if etikett in bekannt:
+                zuordnung[s["sprecher"]] = f"0:{etikett}"
+                vergeben.add(f"0:{etikett}")
         if k == 0:
             for s in roh[0]:
                 zuordnung.setdefault(s["sprecher"], s["sprecher"])
@@ -133,12 +176,13 @@ def segmente_aus_diarize(teile: list[dict]) -> list[dict]:
         lo, hi = teile[k]["von_ms"], teile[k - 1]["bis_ms"]
         deckung: dict[tuple, int] = {}
         for neu in roh[k]:
+            if neu["sprecher"] in zuordnung:
+                continue
             for alt in roh[k - 1]:
                 von, bis = max(lo, neu["von_ms"], alt["von_ms"]), min(hi, neu["bis_ms"], alt["bis_ms"])
                 if bis > von:
                     schl = (neu["sprecher"], zuordnung.get(alt["sprecher"], alt["sprecher"]))
                     deckung[schl] = deckung.get(schl, 0) + (bis - von)
-        vergeben: set = set()
         for (neu, alt), _d in sorted(deckung.items(), key=lambda x: -x[1]):
             if neu not in zuordnung and alt not in vergeben:
                 zuordnung[neu] = alt
