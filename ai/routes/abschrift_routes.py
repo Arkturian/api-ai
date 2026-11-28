@@ -249,7 +249,9 @@ async def _lauf(rid: str, req: AbschriftAnfrage, url: str) -> None:
 
             # #3958: Tagesgrenze eines Dienst-JWT, vor dem ersten Anbieteraufruf
             from ai.services import dienst_jwt as dj
-            dj.transcribe_buchen(dauer_ms / 1000 * DURCHLAEUFE)
+            grenzen = al.stuecke(dauer_ms)
+            fenster = al.wort_fenster(dauer_ms)
+            dj.transcribe_buchen(sum(b - a for a, b in [*grenzen, *fenster]) / 1000)
 
             teile_w, teile_d = [], []
             namen, refs = [], []
@@ -264,7 +266,8 @@ async def _lauf(rid: str, req: AbschriftAnfrage, url: str) -> None:
             # nur Warten auf den Sprecher-Aufruf): alle Wort-Durchläufe und die Sprecher
             # von Stück 1 zugleich; danach die übrigen Sprecher zugleich, mit den
             # Referenzen aus Stück 1. Gleiche Aufrufe, gleiche Kosten.
-            grenzen = al.stuecke(dauer_ms)
+            # A9: Wörter in 30-s-Fenstern (Vorgabe wirkt nur am Anfang eines Aufrufs),
+            # höchstens WORT_PARALLEL zugleich; die Sprecher in den langen Stücken.
             mp3s = [await asyncio.to_thread(_stueck_mp3, quelle, von, bis) for von, bis in grenzen]
             vorgabe = al.FUELL_VORGABE if req.fuelllaute_vorgabe else None
 
@@ -273,8 +276,16 @@ async def _lauf(rid: str, req: AbschriftAnfrage, url: str) -> None:
                 nj.stufe(rid, "anbieter")          # hält updated_at frisch
                 return erg
             minuten = [(bis - von) / 60_000 for von, bis in grenzen]
-            woerter_auf = [asyncio.ensure_future(puls(_whisper_woerter(m, req.sprache, vorgabe, mi)))
-                           for m, mi in zip(mp3s, minuten)]
+            sperre = asyncio.Semaphore(max(1, al.WORT_PARALLEL))
+
+            fenster_mp3 = [await asyncio.to_thread(_stueck_mp3, quelle, von, bis) for von, bis in fenster]
+
+            async def wort_fenster(m, mi):
+                async with sperre:
+                    return await puls(_whisper_woerter(m, req.sprache, vorgabe, mi))
+            woerter_auf = [asyncio.ensure_future(wort_fenster(m, (bis - von) / 60_000))
+                           for m, (von, bis) in zip(fenster_mp3, fenster)]
+            del fenster_mp3
             try:
                 erste = list(namen)
                 segs0 = await puls(_diarize(mp3s[0], req.sprache, erste, refs, minuten[0]))
@@ -288,13 +299,14 @@ async def _lauf(rid: str, req: AbschriftAnfrage, url: str) -> None:
                 for f in woerter_auf:
                     f.cancel()
                 raise
-            for k, ((von, bis), words, segs) in enumerate(zip(grenzen, alle_w, [segs0, *rest])):
+            for k, ((von, bis), segs) in enumerate(zip(grenzen, [segs0, *rest])):
                 teil = {"von_ms": von, "bis_ms": bis, "segments": segs}
                 bekannt = erste if k == 0 else namen
                 if bekannt:
                     teil["bekannt"] = list(bekannt)     # Etiketten = Namen der Referenzen
-                teile_w.append({"von_ms": von, "bis_ms": bis, "words": words})
                 teile_d.append(teil)
+            teile_w = [{"von_ms": von, "bis_ms": bis, "words": words}
+                       for (von, bis), words in zip(fenster, alle_w)]
             del mp3s
             nj.stufe(rid, "speichern")
             # Rohantworten behalten: ohne sie ließ sich die Sprecherzuordnung
@@ -318,7 +330,9 @@ async def _lauf(rid: str, req: AbschriftAnfrage, url: str) -> None:
                             "format": "int8-minmax-mono", "abruf": f"/ai/audio/abschrift/{rid}/peaks"},
                 herkunft={"woerter": WORT_MODELL, "sprecher": DIARIZE_MODELL,
                           "fuelllaute_vorgabe": req.fuelllaute_vorgabe,
-                          "stuecke": [{"von_ms": a, "bis_ms": b} for a, b in al.stuecke(dauer_ms)]},
+                          "stuecke": [{"von_ms": a, "bis_ms": b} for a, b in grenzen],
+                          "wort_fenster": {"ms": al.WORT_FENSTER_MS, "ueberlapp_ms": al.WORT_UEBERLAPP_MS,
+                                           "anzahl": len(fenster)}},
             )
             ergebnis["abschrift_storage_id"] = None
             await _speichern(rid, ergebnis, peaks)

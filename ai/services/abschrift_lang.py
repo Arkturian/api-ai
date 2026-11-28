@@ -37,6 +37,12 @@ UEBERLAPP_MS = int(os.getenv("ABSCHRIFT_UEBERLAPP_S", "30")) * 1000
 # (A1 misst, wie viel das bringt). Kein Inhalt, nur Stil.
 FUELL_VORGABE = "Ähm, also, äh, ich meine, hm, ja. Äh, das ist, ähm, so."
 
+# Wort-Durchlauf in kurzen Fenstern, damit die Vorgabe überall gilt (A9). Die Sprecher
+# bleiben bei den langen Stücken: dort braucht es Zusammenhang über Minuten.
+WORT_FENSTER_MS = int(os.getenv("ABSCHRIFT_WORT_FENSTER_S", "30")) * 1000
+WORT_UEBERLAPP_MS = int(os.getenv("ABSCHRIFT_WORT_UEBERLAPP_S", "4")) * 1000
+WORT_PARALLEL = int(os.getenv("ABSCHRIFT_WORT_PARALLEL", "8"))
+
 
 # ── Fingerprint ──────────────────────────────────────────────────────────────
 
@@ -53,6 +59,17 @@ def stuecke(dauer_ms: int, stueck_ms: int = None, ueberlapp_ms: int = None) -> l
     """[(von_ms, bis_ms)] über die ganze Aufnahme, benachbarte Stücke überlappen."""
     stueck_ms = stueck_ms or STUECK_MS
     ueberlapp_ms = UEBERLAPP_MS if ueberlapp_ms is None else ueberlapp_ms
+    return _raster(dauer_ms, stueck_ms, ueberlapp_ms)
+
+
+def wort_fenster(dauer_ms: int) -> list[tuple[int, int]]:
+    """Fenster für den Wort-Durchlauf (A9): whisper-1 hält sich nur am Anfang eines
+    Aufrufs an die Fülllaut-Vorgabe. Hoaxilla 28.11., Minute 10–15: 22-min-Stücke
+    0 „äh“, 30-s-Fenster mit Vorgabe 44 (21 davon auch in der A1-Probe)."""
+    return _raster(dauer_ms, WORT_FENSTER_MS, WORT_UEBERLAPP_MS)
+
+
+def _raster(dauer_ms: int, stueck_ms: int, ueberlapp_ms: int) -> list[tuple[int, int]]:
     if dauer_ms <= 0:
         return []
     if dauer_ms <= stueck_ms:

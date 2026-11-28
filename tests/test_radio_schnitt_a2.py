@@ -378,6 +378,7 @@ def test_lauf_ruft_parallel(tmp_path, monkeypatch):
     async def speichern(rid, erg, peaks):
         erg["abschrift_storage_id"] = 7
     monkeypatch.setattr(al, "stuecke", lambda dauer: [(0, 1200), (1000, 2200), (2000, 3000)])
+    monkeypatch.setattr(al, "wort_fenster", lambda dauer: [(0, 1200), (1000, 2200), (2000, 3000)])
     monkeypatch.setattr(ar, "_quelle_holen", holen)
     monkeypatch.setattr(ar, "_whisper_woerter", woerter)
     monkeypatch.setattr(ar, "_diarize", diarize)
@@ -391,3 +392,58 @@ def test_lauf_ruft_parallel(tmp_path, monkeypatch):
     assert stand["max"] >= 4                       # 3× Wörter + Sprecher Stück 1
     assert stand["diarize_rest_max"] == 2          # Sprecher Stück 2 und 3 zugleich
     assert namen_gesehen[0] == [] and namen_gesehen[1:] == [["A"], ["A"]]
+
+
+
+def test_wort_fenster_kurz_und_alle_mit_vorgabe(tmp_path, monkeypatch):
+    """A9: whisper-1 schrieb in 22-min-Stücken nach ~5 min kein „äh“ mehr. Der Wort-Durchlauf
+    läuft in 30-s-Fenstern, jedes mit Vorgabe, höchstens WORT_PARALLEL zugleich; die Sprecher
+    bleiben bei den langen Stücken. Wörter in den Überlappungen weder doppelt noch verloren."""
+    from ai.services import narrate_jobs as nj
+    monkeypatch.setenv("NARRATE_JOBS_DIR", str(tmp_path / "jobs"))
+    quelle = tmp_path / "q.wav"
+    _ton_wav(quelle, sekunden=70)
+    fenster = al.wort_fenster(70_000)
+    assert fenster == [(0, 30_000), (26_000, 56_000), (52_000, 70_000)]
+    assert al.wort_fenster(20_000) == [(0, 20_000)]
+    gesprochen = [("äh", 1.0), ("eins", 27.0), ("zwei", 28.5), ("drei", 40.0), ("ähm", 53.0), ("vier", 55.0), ("fünf", 65.0)]
+
+    async def holen(url, ziel):
+        ziel.write_bytes(quelle.read_bytes())
+        return quelle.stat().st_size, "abc"
+    aufrufe, stand = [], {"jetzt": 0, "max": 0}
+
+    async def woerter(mp3, sprache, vorgabe, minuten):
+        von, bis = (int(x) for x in mp3.decode().split("-"))
+        aufrufe.append((vorgabe, round(minuten * 60)))
+        stand["jetzt"] += 1
+        stand["max"] = max(stand["max"], stand["jetzt"])
+        await asyncio.sleep(0.05)
+        stand["jetzt"] -= 1
+        return [_w(t, s - von / 1000, s - von / 1000 + 0.4) for t, s in gesprochen
+                if von / 1000 <= s and s + 0.4 <= bis / 1000]
+    diar = []
+
+    async def diarize(mp3, sprache, namen, refs, minuten):
+        diar.append(minuten)
+        return [{"speaker": "A", "start": 0.0, "end": 70.0}]
+
+    async def speichern(rid, erg, peaks):
+        erg["abschrift_storage_id"] = 7
+    monkeypatch.setattr(al, "WORT_PARALLEL", 2)
+    monkeypatch.setattr(ar, "_stueck_mp3", lambda pfad, von, bis: f"{von}-{bis}".encode())
+    monkeypatch.setattr(ar, "_quelle_holen", holen)
+    monkeypatch.setattr(ar, "_whisper_woerter", woerter)
+    monkeypatch.setattr(ar, "_diarize", diarize)
+    monkeypatch.setattr(ar, "_referenzen_aus", lambda mp3, segs, **kw: ([], []))
+    monkeypatch.setattr(ar, "_speichern", speichern)
+    rid = "rs-lauf-a9-1"
+    nj.reservieren(rid, "h", kind=ar.KIND)
+    asyncio.run(ar._lauf(rid, ar.AbschriftAnfrage(request_id=rid, quelle_storage_id=1, confirm_api_billing=True),
+                         "https://s/1"))
+    d = nj.lesen(rid)
+    assert d["state"] == "done", d.get("error")
+    assert aufrufe == [(al.FUELL_VORGABE, 30), (al.FUELL_VORGABE, 30), (al.FUELL_VORGABE, 18)]
+    assert stand["max"] == 2 and len(diar) == 1
+    assert [(x["wort"], x["start_ms"]) for x in d["result"]["woerter"]] == [(t, int(s * 1000)) for t, s in gesprochen]
+    assert d["result"]["herkunft"]["wort_fenster"] == {"ms": 30_000, "ueberlapp_ms": 4_000, "anzahl": 3}
