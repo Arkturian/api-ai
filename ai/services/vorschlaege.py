@@ -225,11 +225,13 @@ def aeh(woerter: list, unsicher: list, peaks: bytes, schwelle_db: float = -40.0)
     for w in woerter:
         if not FUELLLAUT.match(_norm(w["wort"])):
             continue
-        if _in_unsicher(w["start_ms"], w["ende_ms"], unsicher):
+        # Vertrag Abschnitt 2: keine Grenze an Wörtern mit `sicher: false` (Story-Codex 29.11.:
+        # „Ähm“ mit unsicherer Zeit in rs-hoaxilla-0003 ließ die Editor-Projektion mit 422 scheitern).
+        if not w.get("sicher", True) or _in_unsicher(w["start_ms"], w["ende_ms"], unsicher):
             continue
         dauer = max(0, w["ende_ms"] - w["start_ms"])
         stimme = _stimm_anteil(peaks, w["start_ms"], w["ende_ms"], schwelle)
-        sicherheit = round(stimme * min(1.0, dauer / 150.0) * (1.0 if w.get("sicher", True) else 0.5), 2)
+        sicherheit = round(stimme * min(1.0, dauer / 150.0), 2)
         out.append({"art": "raus", "filter": "aeh", "von": _wortanker(w), "bis": _wortanker(w),
                     "begruendung": f"Fülllaut „{w['wort'].strip(',.')}“", "sicherheit": sicherheit,
                     "von_s": round(w["start_ms"] / 1000, 3), "bis_s": round(w["ende_ms"] / 1000, 3)})

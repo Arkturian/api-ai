@@ -33,6 +33,14 @@ def test_aeh_sicherheit_nach_stimme():
     assert all(x["art"] == "raus" and x["filter"] == "aeh" for x in e)
 
 
+def test_aeh_nie_an_unsicherer_wortzeit():
+    """Vertrag Abschnitt 2 (Story-Codex 29.11.): „Ähm“ mit sicher: false, Index 3332 in
+    rs-hoaxilla-0003, ließ die Editor-Projektion mit 422 scheitern. Kein Eintrag."""
+    w = [_w(0, "passiert", 0, 300), _w(1, "Ähm", 400, 800, sicher=False), _w(2, "äh", 900, 1200), _w(3, "wir", 1300, 1500)]
+    e = vs.aeh(w, [], _peaks(2000, laut=((0, 1500),)))
+    assert [x["von"]["word_index"] for x in e] == [2]
+
+
 def test_fuellwortliste_ergaenzbar_ohne_code(tmp_path, monkeypatch):
     datei = tmp_path / "fw.json"
     datei.write_text(json.dumps({"de": ["Gell", "Im  Endeffekt"]}), encoding="utf-8")
