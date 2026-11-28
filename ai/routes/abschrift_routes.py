@@ -514,7 +514,8 @@ def _semantik_sperre() -> Optional[str]:
     return None
 
 
-async def _semantik(abschrift: dict, vorgaben: Optional[str], filter_: dict) -> tuple[list, dict]:
+async def _semantik(abschrift: dict, vorgaben: Optional[str], filter_: dict,
+                    roh_pfad: Optional[Path] = None) -> tuple[list, dict]:
     """Ein Modellaufruf über die Abos (Rolle /ai/verarbeitung), Prüfung im Code,
     Jev als Zweitmeinung. Scheitert der Modellaufruf: keine Markierungen, mit Grund."""
     from ai.routes import kette_routes as kr
@@ -540,7 +541,14 @@ async def _semantik(abschrift: dict, vorgaben: Optional[str], filter_: dict) -> 
     try:
         erg = await k.laufen(kr.rufer(prompt, system), wahl, k.budget_hoechstens(), False,
                              t.CLI_FRIST.set, t.CLI_FRIST.reset, reihe=reihe)
-        daten = v.json_lesen(getattr(erg["out"], "response", None) or "", vs.SEMANTIK_SCHEMA)
+        text = getattr(erg["out"], "response", None) or ""
+        if roh_pfad is not None:          # Rohantwort behalten: Auswertung ohne neuen Lauf
+            try:
+                roh_pfad.write_text(json.dumps({"weg": erg.get("weg"), "model": erg.get("model"), "text": text},
+                                               ensure_ascii=False), encoding="utf-8")
+            except OSError:
+                pass
+        daten = v.json_lesen(text, vs.SEMANTIK_SCHEMA)
     except HTTPException as e:
         info["nicht_gelaufen"] = (e.detail or {}).get("error", f"http_{e.status_code}") \
             if isinstance(e.detail, dict) else f"http_{e.status_code}"
@@ -555,6 +563,8 @@ async def _semantik(abschrift: dict, vorgaben: Optional[str], filter_: dict) -> 
                                                   abschrift.get("unsicher") or [])
                  if filter_.get(e["filter"])]
     info["markierungen"] = len(eintraege)
+    info["vom_modell"] = {"wiederholungen": len(daten.get("wiederholungen") or []),
+                          "abschweifungen": len(daten.get("abschweifungen") or [])}
     return eintraege, info
 
 
@@ -660,7 +670,8 @@ async def _vorschlaege_rechnen(rid: str, req: "VorschlaegeAnfrage", a_rid: str, 
         semantik, sem_info = [], None
         if any(f.get(x) for x in SEMANTISCH):
             nj.stufe(rid, "semantik")
-            semantik, sem_info = await _semantik(abschrift, req.vorgaben, f)
+            semantik, sem_info = await _semantik(abschrift, req.vorgaben, f,
+                                                 roh_pfad=_vorschlaege_pfad(rid).with_suffix(".semantik.json"))
         liste = vs.erzeugen(abschrift, peaks, req.abschrift_storage_id, f,
                             fuellwort_urteile=urteile, fuellwort_kandidaten_liste=kandidaten, semantik=semantik)
         if sem_info is not None:

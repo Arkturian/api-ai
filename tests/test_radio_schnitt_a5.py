@@ -141,6 +141,7 @@ def test_semantik_laeuft_ueber_die_rolle(modell):
     assert [x["filter"] for x in e] == ["wiederholung_inhalt"] and e[0]["sicherheit"] == 0.9
     assert aufrufe == [{"wahl": {"agy": {"model": "gemini-4-hydrogen-low"}}, "reihe": ["agy"]}]
     assert info["modell"] == "agy:m" and info["abschnitte"] == 4 and info["markierungen"] == 1
+    assert info["vom_modell"] == {"wiederholungen": 3, "abschweifungen": 3}
 
 
 def test_kunde_und_bezahlter_anbieter_laufen_nicht(modell, monkeypatch):
@@ -225,3 +226,5 @@ def test_route_rechnet_markierungen_im_hintergrund(client):
     assert sorted({e["filter"] for e in datei["eintraege"]}) == ["abschweifung", "wiederholung_inhalt"]
     assert all(e["art"] == "markierung" for e in datei["eintraege"])
     assert datei["semantik"]["modell"] == "agy:m" and datei["nicht_gebaut"] == []
+    roh = json.loads(ar._vorschlaege_pfad("rs-vorschlag-a5").with_suffix(".semantik.json").read_text())
+    assert roh["weg"] == "agy" and json.loads(roh["text"])["wiederholungen"]
