@@ -150,3 +150,13 @@ def test_route_falscher_fingerprint_und_unbekannte_abschrift(client):
     assert r.status_code == 422 and r.json()["detail"]["error"] == "abschrift_veraltet"
     r = client.post("/ai/audio/vorschlaege", json=_rumpf(request_id="rs-vorschlag-03", abschrift_storage_id=5))
     assert r.status_code == 422 and r.json()["detail"]["error"] == "abschrift_unbekannt"
+
+
+
+def test_gleiches_wort_verschiedener_sprecher_ist_kein_stottern():
+    """#4297, Hoaxilla 5790/5791: „genau“ (S2) und „Genau“ (S1) wurde als Doppelwort markiert."""
+    w = [_w(0, "Ja", 0, 300), dict(_w(1, "genau", 400, 700), sprecher="S2"), dict(_w(2, "Genau", 800, 1100), sprecher="S1"),
+         dict(_w(3, "wir", 1200, 1400), sprecher="S1"), dict(_w(4, "wir", 1450, 1650), sprecher="S1"),
+         dict(_w(5, "so", 1700, 1800), sprecher=None), dict(_w(6, "so", 1850, 1950), sprecher=None)]
+    e = vs.wiederholungen(w, [])
+    assert [x["von"]["word_index"] for x in e] == [3]          # nur das echte Stotterwort desselben Sprechers

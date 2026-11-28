@@ -449,7 +449,7 @@ async def abschrift_peaks(request_id: str, request: Request,
 # ── Vorschläge (Projekt 32, A3; Vertrag Abschnitt 2) ─────────────────────────
 
 KIND_V = "vorschlaege"
-GEBAUT = ("wiederholung", "pause", "aeh", "fuellwort", "wiederholung_inhalt", "abschweifung")
+GEBAUT = ("wiederholung", "pause", "aeh", "fuellwort", "wiederholung_inhalt", "abschweifung", "tonqualitaet")
 SEMANTISCH = ("wiederholung_inhalt", "abschweifung")
 JEV_KENNUNG = "radio-schnitt"
 
@@ -606,7 +606,8 @@ class VorschlaegeAnfrage(BaseModel):
     abschrift_fp: str = Field(..., pattern=r"^sha256:[0-9a-f]{64}$")
     filter: dict = Field(default_factory=lambda: {"wiederholung": True, "pause": {"ab_ms": 800, "ziel_ms": 400},
                                                   "aeh": True, "fuellwort": True,
-                                                  "wiederholung_inhalt": True, "abschweifung": True})
+                                                  "wiederholung_inhalt": True, "abschweifung": True,
+                                                  "tonqualitaet": True})
     vorgaben: Optional[str] = Field(None, max_length=4000)
 
 
@@ -624,6 +625,25 @@ def _abschrift_finden(storage_id: int) -> tuple[str, dict]:
             return d["request_id"], r
     raise HTTPException(status_code=422, detail={"error": "abschrift_unbekannt", "abschrift_storage_id": storage_id,
                                                  "hinweis": "Abschrift zuerst über POST /ai/audio/abschrift erstellen."})
+
+
+def _ton_ergebnis(abschrift_storage_id: int, abschrift_fp: str) -> Optional[tuple]:
+    """Jüngste fertige Tonanalyse des Originals zu dieser Abschrift: (request_id, Ergebnis) oder None."""
+    from ai.services import narrate_jobs as nj
+    beste = None
+    for p in nj.jobs_dir().glob("*.json"):
+        if p.name.count(".") > 1:
+            continue
+        try:
+            d = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        r = d.get("result") or {}
+        if (d.get("kind") == "ton" and d.get("state") == "done" and r.get("ton") == "original"
+                and r.get("abschrift_storage_id") == abschrift_storage_id and r.get("abschrift_fp") == abschrift_fp):
+            if beste is None or (d.get("updated_at") or "") > (beste[2] or ""):
+                beste = (d["request_id"], r, d.get("updated_at"))
+    return (beste[0], beste[1]) if beste else None
 
 
 def _vorschlaege_pfad(rid: str) -> Path:
@@ -699,13 +719,29 @@ async def _vorschlaege_rechnen(rid: str, req: "VorschlaegeAnfrage", a_rid: str, 
             kandidaten = vs.fuellwort_kandidaten(abschrift["woerter"], vs.fuellwortliste("de", zusatz),
                                                  abschrift.get("unsicher") or [])
             urteile, jev_fehler = await _jev_urteile(kandidaten)
+        if f.get("tonqualitaet"):
+            ton = _ton_ergebnis(req.abschrift_storage_id, req.abschrift_fp)
+            ton_info: dict = {"ton_analyse": ton[0] if ton else None}
+            if ton:
+                tq = vs.tonqualitaet_eintraege(ton[1].get("abschnitte") or [], abschrift["woerter"],
+                                               abschrift.get("unsicher") or [])
+                ton_info["markierungen"] = len(tq)
+            else:
+                tq = []
+                ton_info["nicht_gelaufen"] = "ton_analyse_fehlt"
+                ton_info["hinweis"] = "Erst POST /ai/audio/ton mit ton: original für diese Abschrift"
+        else:
+            tq, ton_info = [], None
         semantik, sem_info = [], None
         if any(f.get(x) for x in SEMANTISCH):
             nj.stufe(rid, "semantik")
             semantik, sem_info = await _semantik(abschrift, req.vorgaben, f,
                                                  roh_pfad=_vorschlaege_pfad(rid).with_suffix(".semantik.json"))
         liste = vs.erzeugen(abschrift, peaks, req.abschrift_storage_id, f,
-                            fuellwort_urteile=urteile, fuellwort_kandidaten_liste=kandidaten, semantik=semantik)
+                            fuellwort_urteile=urteile, fuellwort_kandidaten_liste=kandidaten,
+                            semantik=semantik + tq)
+        if ton_info is not None:
+            liste["tonqualitaet"] = ton_info
         if sem_info is not None:
             liste["semantik"] = sem_info
         if kandidaten is not None:
@@ -799,6 +835,8 @@ class FassungEinstellungen(BaseModel):
     max_peak_db: float = Field(-1.0, ge=-6, le=0)
     # Sabrinas Korrektur je Sprecher (Story-Codex S4), zusätzlich zum Ausgleich
     lautstaerke_db: dict[str, float] = Field(default_factory=dict)
+    # N5: Abschnitte, die durch die Fassung schlechter werden, bleiben unbearbeitet (Original) und werden gemeldet
+    gegenprobe: bool = True
 
     @field_validator("lautstaerke_db")
     @classmethod
@@ -882,6 +920,73 @@ async def _arbeiter(quelle: Path, segmente: list, aus: Path, einstellungen: dict
     return proc.returncode, bericht, err.decode("utf-8", "replace")[-600:]
 
 
+async def _ton_rechnen(datei: Path, vergleich: Optional[Path] = None, frist_s: float = 1800.0) -> dict:
+    """tools/radio_ton.py in TON_PYTHON; letzte Zeile von stdout ist das Ergebnis."""
+    args = ["nice", "-n", "10", TON_PYTHON, "-I", str(_TON_SKRIPT), "--ein", str(datei),
+            "--modelle", str(ton_modelle_dir())]
+    if vergleich is not None:
+        args += ["--vergleich", str(vergleich)]
+    proc = await asyncio.create_subprocess_exec(
+        *args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        env={**os.environ, "TON_GERAET": os.getenv("TON_GERAET", "cpu"), "OMP_NUM_THREADS": "4"})
+    try:
+        out, err = await asyncio.wait_for(proc.communicate(), timeout=frist_s)
+    except asyncio.TimeoutError:
+        proc.kill()
+        await proc.wait()
+        raise RuntimeError("ton_zeitueberschreitung")
+    if proc.returncode != 0:
+        raise RuntimeError(f"ton_rc_{proc.returncode}")
+    return json.loads(out.decode("utf-8").strip().splitlines()[-1])
+
+
+async def _gegenprobe(rid: str, quelle: Path, aus: Path, tmp: Path, req: "FassungAnfrage",
+                      abschrift: dict) -> tuple[dict, Path]:
+    """N5: Tonanalyse von Original und Fassung, Vergleich je Abschnitt; verschlechterte Abschnitte
+    werden durch das Original ersetzt (Gesamtverstärkung, 200 ms Übergang). Fällt die Analyse
+    aus, bleibt die Fassung unverändert und die Antwort sagt warum (kein stiller Erfolg)."""
+    from ai.services import ton_gegenprobe as tg
+    if ton_modus() == "aus" or not (Path(TON_PYTHON).exists() and _TON_SKRIPT.exists()):
+        return {"nicht_gelaufen": "ton_aus" if ton_modus() == "aus" else "ton_nicht_eingerichtet"}, aus
+    dauer_s = float((abschrift.get("quelle") or {}).get("dauer_s") or 3600)
+    try:
+        await _ton_gewichte_sichern()
+        vorher = _ton_ergebnis(req.abschrift_storage_id, req.abschrift_fp)
+        o = vorher[1] if vorher else await _ton_rechnen(quelle, frist_s=max(600.0, dauer_s))
+        from ai.services import narrate_jobs as nj
+        nj.stufe(rid, "gegenprobe")                    # hält updated_at frisch zwischen den Läufen
+        f = await _ton_rechnen(aus, vergleich=quelle, frist_s=max(600.0, dauer_s))
+    except (HTTPException, RuntimeError, ValueError) as e:
+        grund = e.detail.get("error") if isinstance(e, HTTPException) and isinstance(e.detail, dict) else str(e)[:60]
+        logger.warning("fassung rid=%s gegenprobe nicht gelaufen: %s", rid, grund)
+        return {"nicht_gelaufen": grund}, aus
+    erg = tg.pruefen(o.get("abschnitte") or [], f.get("abschnitte") or [])
+    bereiche = tg.bereiche(erg["schlechter"])
+    bericht = {"geprueft": erg["geprueft"], "pegel_ref_db": erg["pegel_ref_db"], "schlechter": erg["schlechter"],
+               "zurueckgenommen": bereiche, "original_analyse": vorher[0] if vorher else "im_lauf",
+               "schwellen": {"ovrl_delta": tg.GEGEN_OVRL_DELTA, "korrelation_min": tg.GEGEN_KORR_MIN,
+                             "pegel_db": tg.GEGEN_PEGEL_DB}}
+    if not bereiche:
+        return bericht, aus
+    neu = tmp / "fassung_gegenprobe.wav"
+    proc = await asyncio.create_subprocess_exec(
+        "nice", "-n", "10", FASSUNG_PYTHON, "-I", str(_FASSUNG_SKRIPT), "--ein", str(quelle), "--fassung", str(aus),
+        "--aus", str(neu), "--flicken", json.dumps({"bereiche": bereiche, "gain_db": erg["pegel_ref_db"]}),
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+    out, err = await asyncio.wait_for(proc.communicate(), timeout=max(600.0, dauer_s))
+    try:
+        fb = json.loads(out.decode("utf-8").strip().splitlines()[-1])
+    except Exception:
+        fb = {}
+    if proc.returncode != 0 or not neu.exists() or fb.get("samples") != (abschrift.get("quelle") or {}).get("samples"):
+        logger.warning("fassung rid=%s flicken rc=%s", rid, proc.returncode)
+        raise HTTPException(status_code=500, detail={"error": "gegenprobe_flicken_fehlgeschlagen", "bericht": fb})
+    bericht["versatz_samples"] = fb.get("versatz_samples")
+    bericht["lufs_nachher"] = fb.get("nachher")
+    logger.info("fassung rid=%s gegenprobe: %d bereiche zurueckgenommen", rid, len(bereiche))
+    return bericht, neu
+
+
 async def _fassung_lauf(rid: str, req: FassungAnfrage, abschrift: dict, url: str) -> None:
     from ai.services import narrate_jobs as nj
     try:
@@ -911,6 +1016,10 @@ async def _fassung_lauf(rid: str, req: FassungAnfrage, abschrift: dict, url: str
                 if bericht.get("samples") != q.get("samples") or bericht.get("samples_fassung") != q.get("samples") \
                         or bericht.get("sample_rate") != q.get("sample_rate"):
                     raise HTTPException(status_code=500, detail={"error": "fassung_laenge_falsch", "bericht": bericht})
+                gegen = None
+                if req.einstellungen.gegenprobe:
+                    nj.stufe(rid, "gegenprobe")
+                    gegen, aus = await _gegenprobe(rid, quelle, aus, Path(d), req, abschrift)
                 nj.stufe(rid, "speichern")
                 ziel = _fassung_pfad(rid)
                 ziel.write_bytes(aus.read_bytes())
@@ -941,7 +1050,10 @@ async def _fassung_lauf(rid: str, req: FassungAnfrage, abschrift: dict, url: str
             "peaks": {"je_sekunde": al.PEAKS_JE_SEKUNDE, "werte": werte, "format": "int8-minmax-mono",
                       "abruf": f"/ai/audio/fassung/{rid}/peaks"},
             "abruf": f"/ai/audio/fassung/{rid}/datei",
+            "gegenprobe": gegen,
         }
+        if gegen and gegen.get("versatz_samples"):
+            ergebnis["versatz_samples"] = gegen["versatz_samples"]
         if sfehler:
             ergebnis["storage_fehler"] = sfehler
         nj.abschliessen(rid, ergebnis)

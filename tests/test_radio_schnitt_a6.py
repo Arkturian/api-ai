@@ -57,6 +57,7 @@ def umgebung(tmp_path, monkeypatch):
     monkeypatch.setenv("NARRATE_JOBS_DIR", str(tmp_path / "jobs"))
     monkeypatch.setattr(ar, "_aufrufer", lambda *a, **k: "test")
     monkeypatch.setattr(ar, "FASSUNG_PYTHON", "/bin/true")
+    monkeypatch.setattr(ar, "TON_PYTHON", "/gibt/es/nicht")      # Gegenprobe hier nicht (eigener Test)
     quelle = tmp_path / "q.wav"
     _ton(quelle)
     sha = ar._sha_datei(quelle)
@@ -168,3 +169,57 @@ def test_arbeiter_puls_und_frist(tmp_path, monkeypatch):
     with pytest.raises(HTTPException) as e:
         asyncio.run(m._arbeiter(Path("5"), [], tmp_path / "a.wav", {}, frist_s=0.5))
     assert e.value.status_code == 504
+
+
+
+def test_gegenprobe_nimmt_zurueck_und_meldet(umgebung, monkeypatch):
+    """N5: verschlechterte Abschnitte werden durch das Original ersetzt (Gesamtverstärkung) und gemeldet."""
+    c, stand = umgebung
+    monkeypatch.setattr(ar, "TON_PYTHON", "/bin/true")
+    monkeypatch.delenv("TON_MODUS", raising=False)
+
+    async def gewichte():
+        return None
+    monkeypatch.setattr(ar, "_ton_gewichte_sichern", gewichte)
+    laeufe = []
+
+    async def ton_rechnen(datei, vergleich=None, frist_s=0):
+        laeufe.append(vergleich is not None)
+        if vergleich is None:
+            return {"abschnitte": [{"von_ms": 0, "bis_ms": 1000, "sprachanteil": 0.0, "pegel_db": -16.0, "dnsmos": None},
+                                   {"von_ms": 1000, "bis_ms": 2000, "sprachanteil": 1.0, "pegel_db": -22.0,
+                                    "dnsmos": {"ovrl": 3.2}}]}
+        return {"abschnitte": [{"von_ms": 0, "bis_ms": 1000, "sprachanteil": 0.0, "pegel_db": -29.0, "dnsmos": None,
+                                "vergleich": {"pegel_diff_db": -12.0, "korrelation": 0.3}},
+                               {"von_ms": 1000, "bis_ms": 2000, "sprachanteil": 1.0, "pegel_db": -22.0,
+                                "dnsmos": {"ovrl": 3.3}, "vergleich": {"pegel_diff_db": 0.5, "korrelation": 0.7}}]}
+    monkeypatch.setattr(ar, "_ton_rechnen", ton_rechnen)
+    gesehen = {}
+    echt = asyncio.create_subprocess_exec
+
+    async def exec_(*args, **kw):
+        if "--flicken" not in args:
+            return await echt(*args, **kw)
+        gesehen["auftrag"] = json.loads(args[args.index("--flicken") + 1])
+        gesehen["ziel"] = args[args.index("--aus") + 1]
+        _ton(Path(gesehen["ziel"]), sekunden=2.0)                 # gültiges WAV, anderer Inhalt als die Fassung
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "sine=f=880:d=2:r=22050", "-ac", "2",
+                        gesehen["ziel"]], check=True)
+        gesehen["sha"] = ar._sha_datei(Path(gesehen["ziel"]))
+
+        class P:
+            returncode = 0
+
+            async def communicate(self):
+                return json.dumps({"samples": 44100, "versatz_samples": [0, 0], "nachher": {"lufs": -23.0}}).encode(), b""
+        return P()
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", exec_)
+    c.post("/ai/audio/fassung", json=_rumpf("rs-fassung-06"))
+    d = _warten(c, "rs-fassung-06")
+    assert d["status"] == "fertig", d.get("fehler")
+    g = d["ergebnis"]["gegenprobe"]
+    assert g["zurueckgenommen"] == [[0, 1000]] and g["schlechter"][0]["grund"] == "veraendert"
+    assert gesehen["auftrag"] == {"bereiche": [[0, 1000]], "gain_db": -5.75}       # Median der Pegelunterschiede
+    assert laeufe == [False, True]                                                  # Original, dann Fassung mit Vergleich
+    assert gesehen["ziel"].endswith("fassung_gegenprobe.wav") and d["ergebnis"]["versatz_samples"] == [0, 0]
+    assert d["ergebnis"]["fassung_sha256"] == gesehen["sha"]                     # die zurückgesetzte Datei gilt

@@ -275,14 +275,49 @@ def entrauschen(x: np.ndarray, sr: int, modell: str | None, atten_lim_db: float 
     return _passend(y.numpy().astype(np.float32), x.shape[1])
 
 
+def flicken(fassung: np.ndarray, original: np.ndarray, bereiche_ms: list, gain_db: float, sr: int,
+            uebergang_s: float = 0.2) -> np.ndarray:
+    """N5 Gegenprobe: Bereiche der Fassung durch das Original ersetzen (mit der Gesamtverstärkung
+    der Sendung), weiche Übergänge. Gleiche Länge, keine Verschiebung."""
+    n = fassung.shape[1]
+    h = np.zeros(n, dtype=np.float32)
+    for a, b in bereiche_ms:
+        h[max(0, int(a * sr / 1000)):min(n, int(b * sr / 1000))] = 1.0
+    lang = max(1, int(uebergang_s * sr))
+    kern = np.ones(lang, dtype=np.float64) / lang
+    h = np.convolve(np.pad(h.astype(np.float64), (lang // 2, lang - 1 - lang // 2), mode="edge"), kern,
+                    "valid").astype(np.float32)
+    o = _passend(original, n) * np.float32(10 ** (gain_db / 20))
+    return (fassung * (1 - h) + o * h).astype(np.float32)
+
+
+def main_flicken(arg) -> int:
+    sr, k = probe(Path(arg.fassung))
+    f = lesen(Path(arg.fassung), sr, k)
+    o = lesen(Path(arg.ein), sr, k)
+    auftrag = json.loads(arg.flicken)
+    y = flicken(f, o, auftrag["bereiche"], float(auftrag["gain_db"]), sr)
+    v = versatz(o.mean(axis=0), y.mean(axis=0), sr)
+    ok = y.shape[1] == f.shape[1] and all(abs(x) <= VERSATZ_MAX for x in v)
+    if ok:
+        schreiben(Path(arg.aus), y, sr)
+    print(json.dumps({"samples": int(y.shape[1]), "versatz_samples": v, "verworfen": not ok,
+                      "nachher": {"lufs": lufs(y, sr), "ffmpeg": lufs_ffmpeg(y, sr)}}))
+    return 0 if ok else 3
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--ein", required=True)
-    ap.add_argument("--segmente", required=True)
+    ap.add_argument("--segmente")
     ap.add_argument("--aus", required=True)
     ap.add_argument("--einstellungen", default="{}")
     ap.add_argument("--modell", default=os.getenv("DFN_MODELL_DIR"))
+    ap.add_argument("--flicken", help="N5: JSON {bereiche: [[von_ms, bis_ms]], gain_db}; --fassung nötig")
+    ap.add_argument("--fassung")
     arg = ap.parse_args()
+    if arg.flicken:
+        return main_flicken(arg)
     e = json.loads(arg.einstellungen)
     segmente = json.loads(Path(arg.segmente).read_text(encoding="utf-8"))
     ein, aus = Path(arg.ein), Path(arg.aus)

@@ -57,6 +57,10 @@ def wiederholungen(woerter: list, unsicher: list) -> list[dict]:
             continue
         if _in_unsicher(a["start_ms"], b["ende_ms"], unsicher):
             continue
+        # #4297 (Alex 28.11.): „genau“ von S2, „Genau“ von S1 ist Antwort, kein Stottern. Stottern
+        # gibt es nur bei einem Sprecher; ist einer unbekannt, entscheidet der Filter nicht (er schneidet automatisch).
+        if not a.get("sprecher") or a.get("sprecher") != b.get("sprecher"):
+            continue
         na, nb = _norm(a["wort"]), _norm(b["wort"])
         if not na:
             continue
@@ -460,6 +464,79 @@ def semantik_jev(daten: dict, teile: list) -> list[tuple]:
         state = f"Thema bisher: {r.get('bezug')}\n\nAbschnitt: {v['text'][:2500]}"
         out.append((("a", k), {"state": state, "questions": {"weg": {"type": "noul", "instructions":
                     "Entfernt sich dieser Abschnitt deutlich vom bisherigen Thema?"}}}, False))
+    return out
+
+
+# ── N5: Tonqualität als Markierung (Stufe 2, nie automatisch) ────────────────
+# Kalibriert 28.11. an Hoaxilla (40 min) und einer gestörten Kopie (Hall 600–630 s, Rauschen
+# 1200–1230 s): 0 Fehlalarme im Original und in beiden Fassungen, alle 6 gestörten Abschnitte erkannt.
+# Musikbetten mit Ansage (Sprachanteil 0,55–0,63) bleiben draußen, ebenso Abschnitte ohne Wörter.
+TON_MIN_SPRACHE = 0.7
+TON_MIN_WOERTER = 5
+TON_OVRL_SCHLECHT = 2.0         # DNSMOS OVRL; sauberes Original: Median 3,17, Minimum in Sprache 2,19
+TON_C50_HALL = 30.0             # dB; sauberes Original ≥ 49, Hall-Störung −2 bis −4
+TON_SNR_RAUSCHEN = 12.0         # dB, nur als Begründung (Brouhaha-SNR allein schlug dreimal falsch an)
+
+
+def ton_befund(e: dict, n_woerter: int) -> Optional[list]:
+    """Ursachen eines schlechten Abschnitts oder None. Auslöser ist DNSMOS OVRL oder sehr starker Hall."""
+    if e.get("sprachanteil", 0) < TON_MIN_SPRACHE or n_woerter < TON_MIN_WOERTER or e.get("snr_db") is None:
+        return None
+    ovrl = (e.get("dnsmos") or {}).get("ovrl")
+    hall = e.get("c50_db") is not None and e["c50_db"] < TON_C50_HALL
+    if not (hall or (ovrl is not None and ovrl < TON_OVRL_SCHLECHT)):
+        return None
+    gruende = []
+    if hall:
+        gruende.append("hall")
+    if e["snr_db"] < TON_SNR_RAUSCHEN:
+        gruende.append("rauschen")
+    return gruende or ["qualitaet"]
+
+
+_TON_TEXT = {"hall": "starker Hall", "rauschen": "starkes Rauschen im Hintergrund", "qualitaet": "verzerrter oder dumpfer Ton"}
+
+
+def ton_begruendung(gruende: list) -> str:
+    teile = [_TON_TEXT[g] for g in gruende]
+    satz = " und ".join(teile)
+    return satz[0].upper() + satz[1:] + ", Sprache schwer verständlich"
+
+
+def tonqualitaet_eintraege(abschnitte: list, woerter: list, unsicher: list) -> list[dict]:
+    """Markierungen `tonqualitaet` aus einer Tonanalyse des Originals; benachbarte Abschnitte
+    werden zusammengelegt. Grenzen auf das erste und letzte sichere Wort im Bereich."""
+    nach_i = {w["i"]: w for w in woerter}
+    gruppen: list = []
+    for e in abschnitte:
+        ws = [w for w in woerter if e["von_ms"] <= w["start_ms"] < e["bis_ms"]]
+        g = ton_befund(e, len(ws))
+        if g is None:
+            continue
+        if gruppen and gruppen[-1]["bis_ms"] >= e["von_ms"]:
+            gr = gruppen[-1]
+            gr["bis_ms"] = e["bis_ms"]
+            gr["gruende"] = sorted(set(gr["gruende"]) | set(g), key=list(_TON_TEXT).index)
+            gr["abschnitte"].append(e)
+        else:
+            gruppen.append({"von_ms": e["von_ms"], "bis_ms": e["bis_ms"], "gruende": g, "abschnitte": [e]})
+    out = []
+    for gr in gruppen:
+        ws = [w for w in woerter if gr["von_ms"] <= w["start_ms"] < gr["bis_ms"]]
+        if not ws:
+            continue
+        g = _sichere_grenzen(ws[0]["i"], ws[-1]["i"], nach_i, unsicher)
+        if g is None:
+            continue
+        ab = gr["abschnitte"]
+        ovrls = [x["dnsmos"]["ovrl"] for x in ab if x.get("dnsmos")]
+        out.append({"art": "markierung", "filter": "tonqualitaet",
+                    "von": _anker(nach_i, g[0]), "bis": _anker(nach_i, g[1]), "verweis": None,
+                    "begruendung": ton_begruendung(gr["gruende"]), "gruende": gr["gruende"],
+                    "werte": {"snr_db": min(x["snr_db"] for x in ab), "c50_db": min(x["c50_db"] for x in ab),
+                              "ovrl": min(ovrls) if ovrls else None},
+                    "sicherheit": None,
+                    "von_s": round(nach_i[g[0]]["start_ms"] / 1000, 3), "bis_s": round(nach_i[g[1]]["ende_ms"] / 1000, 3)})
     return out
 
 

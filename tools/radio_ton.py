@@ -76,11 +76,27 @@ def abschnitte(x: np.ndarray, raster: list[dict], fenster: list[dict], abschnitt
     return out
 
 
+def vergleichen(x: np.ndarray, ref: np.ndarray, abschnitt_ms: int) -> list[dict]:
+    """Je Abschnitt Pegelunterschied (dB, x gegen ref) und Korrelation der Wellenform.
+    Für die Gegenprobe in Nicht-Sprache: dort darf die Fassung den Ton nicht verändern."""
+    n = min(len(x), len(ref))
+    out = []
+    for a in range(0, n * 1000 // SR, abschnitt_ms):
+        i, j = a * SR // 1000, min(n, (a + abschnitt_ms) * SR // 1000)
+        u, v = x[i:j].astype(np.float64), ref[i:j].astype(np.float64)
+        eu, ev = float(np.sqrt(np.mean(u * u))), float(np.sqrt(np.mean(v * v)))
+        korr = float(np.dot(u, v) / (np.linalg.norm(u) * np.linalg.norm(v))) if eu > 1e-6 and ev > 1e-6 else None
+        out.append({"von_ms": a, "pegel_diff_db": round(20 * float(np.log10((eu + 1e-12) / (ev + 1e-12))), 2),
+                    "korrelation": round(korr, 4) if korr is not None else None})
+    return out
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--ein", required=True)
     ap.add_argument("--modelle", default=os.getenv("TON_MODELLE"))
     ap.add_argument("--abschnitt_s", type=float, default=10.0)
+    ap.add_argument("--vergleich", help="Referenz (Original) für Pegel und Korrelation je Abschnitt")
     arg = ap.parse_args()
     if arg.modelle:
         os.environ["TON_MODELLE"] = arg.modelle
@@ -95,11 +111,17 @@ def main() -> int:
         fenster = dnsmos.bewerten(x, schritt_s=arg.abschnitt_s)
         t2 = time.monotonic()
     ab_ms = int(arg.abschnitt_s * 1000)
+    abschn = abschnitte(x, raster, fenster, ab_ms)
+    if arg.vergleich:
+        ref = lesen(arg.vergleich)
+        for e, v in zip(abschn, vergleichen(x, ref, ab_ms)):
+            e["vergleich"] = {"pegel_diff_db": v["pegel_diff_db"], "korrelation": v["korrelation"]}
+        del ref
     print(json.dumps({
         "dauer_ms": len(x) * 1000 // SR, "abschnitt_ms": ab_ms,
         "schwelle_sprache": brouhaha.SCHWELLE_SPRACHE, "min_sprache_dnsmos": MIN_SPRACHE_DNSMOS,
         "sprache": sprachbereiche(raster), "zusammenfassung": brouhaha.zusammenfassen(raster),
-        "abschnitte": abschnitte(x, raster, fenster, ab_ms),
+        "abschnitte": abschn,
         "laufzeit_ms": {"brouhaha": int((t1 - t0) * 1000), "dnsmos": int((t2 - t1) * 1000)},
         "geraet": str(brouhaha.geraet()),
         "modelle": {"brouhaha": "marianne-m/brouhaha-vad@9132cbe models/best", "dnsmos": "DNS-Challenge sig_bak_ovr.onnx"},

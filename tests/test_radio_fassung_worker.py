@@ -86,3 +86,17 @@ def test_sprachbereiche_ueberbruecken_kurze_pausen():
     assert [(x["von_ms"], x["bis_ms"]) for x in b] == [(0, 3000), (3000, 4000), (20000, 21000)]
     h = rf.huelle(b, {"S1": 1.0, "S2": 1.0}, 22000, 1000, 0.0, 0.0)
     assert h[2000] == 1.0 and h[10000] == 0.0                # Sprechpause entrauscht, langes Bett nicht
+
+
+def test_flicken_setzt_bereich_auf_original_zurueck():
+    """N5: ein verschlechterter Abschnitt wird durch das Original (mit Gesamtverstärkung) ersetzt,
+    weich übergeblendet; Länge gleich, außerhalb bleibt die Fassung."""
+    sr = 1000
+    rng = np.random.default_rng(3)
+    o = (0.1 * rng.standard_normal((2, 10 * sr))).astype(np.float32)
+    f = (0.5 * o).astype(np.float32)
+    f[:, 2000:4000] = 0.0                                   # „ausgelöscht“
+    y = rf.flicken(f, o, [[2000, 4000]], gain_db=-6.0206, sr=sr, uebergang_s=0.1)
+    assert y.shape == f.shape
+    assert np.allclose(y[:, 2200:3800], 0.5 * o[:, 2200:3800], atol=1e-5)    # Original × Gesamtverstärkung
+    assert np.allclose(y[:, :1900], f[:, :1900]) and np.allclose(y[:, 4100:], f[:, 4100:])
