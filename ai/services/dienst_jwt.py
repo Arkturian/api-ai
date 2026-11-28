@@ -91,6 +91,10 @@ def recht_fuer(methode: str, pfad: str) -> Optional[str]:
         return RECHT_TRANSCRIBE
     if methode == "POST" and pfad == "/ai/audio/schnitt":
         return RECHT_TRANSCRIBE
+    if methode == "POST" and pfad == "/ai/audio/ton":
+        return RECHT_TRANSCRIBE
+    if methode == "GET" and pfad.startswith("/ai/audio/ton/"):
+        return RECHT_TRANSCRIBE
     if methode == "GET" and pfad.startswith("/ai/audio/schnitt/"):
         return RECHT_TRANSCRIBE
     if methode == "POST" and pfad in _REALTIME_ROUTEN:

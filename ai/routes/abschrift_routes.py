@@ -1350,3 +1350,187 @@ async def schnitt_datei(request_id: str, request: Request,
     if d.get("state") != "done" or not p.exists():
         raise HTTPException(status_code=404, detail={"error": "kein_schnitt", "request_id": request_id})
     return datei_mit_range(request, p, "audio/wav", f"schnitt_{request_id}.wav")
+
+
+# ── Tonanalyse (Projekt 32, N3): Brouhaha + DNSMOS in api-ai ─────────────────
+#
+# Alex 28.11.: die Netze laufen in api-ai selbst, steuerbar je Installation.
+# TON_MODUS: aus | bei_bedarf (Vorgabe; fehlende Gewichte beim ersten Aufruf aus
+# fester Quelle mit SHA-256) | geladen (Gewichte müssen vorhanden sein). Kostenlos.
+
+KIND_T = "ton"
+TON_PYTHON = os.getenv("TON_PYTHON", "/opt/api-ai/ton-venv/bin/python")
+_TON_SKRIPT = Path(__file__).resolve().parents[2] / "tools" / "radio_ton.py"
+TON_GEWICHTE = {
+    "brouhaha/best.ckpt": (
+        "https://raw.githubusercontent.com/marianne-m/brouhaha-vad/9132cbe62ac78f90abdbc21bcf6ec6cfe9bb4891/"
+        "models/best/checkpoints/best.ckpt",
+        "9c237e4a7b1de8b456dbee25db853342bf374b19d8732b72b61356519e390ae1"),
+    "dnsmos/sig_bak_ovr.onnx": (
+        "https://raw.githubusercontent.com/microsoft/DNS-Challenge/82f1b17e7776a43eee395d0f45bae8abb700ad00/"
+        "DNSMOS/DNSMOS/sig_bak_ovr.onnx",
+        "269fbebdb513aa23cddfbb593542ecc540284a91849ac50516870e1ac78f6edd"),
+}
+_TON_LADEN = asyncio.Lock()
+
+
+def ton_modus() -> str:
+    m = (os.getenv("TON_MODUS") or "bei_bedarf").strip().lower()
+    return m if m in ("aus", "bei_bedarf", "geladen") else "aus"
+
+
+def ton_modelle_dir() -> Path:
+    return Path(os.getenv("TON_MODELLE", "/var/lib/api-ai/ton-modelle"))
+
+
+def _ton_fehlend() -> list[str]:
+    d = ton_modelle_dir()
+    return [rel for rel, (_u, sha) in TON_GEWICHTE.items()
+            if not (d / rel).exists() or _sha_datei(d / rel) != sha]
+
+
+async def _ton_gewichte_sichern() -> None:
+    """bei_bedarf: fehlende Gewichte aus fester Quelle holen, Prüfsumme vor dem Ablegen."""
+    import httpx
+    async with _TON_LADEN:
+        fehlend = await asyncio.to_thread(_ton_fehlend)
+        if not fehlend:
+            return
+        if ton_modus() != "bei_bedarf":
+            raise HTTPException(status_code=503, detail={"error": "ton_modelle_fehlen", "fehlend": fehlend,
+                                                         "modus": ton_modus()})
+        for rel in fehlend:
+            url, sha = TON_GEWICHTE[rel]
+            ziel = ton_modelle_dir() / rel
+            ziel.parent.mkdir(parents=True, exist_ok=True)
+            tmp = ziel.with_suffix(ziel.suffix + ".teil")
+            h = hashlib.sha256()
+            async with httpx.AsyncClient(timeout=120.0, follow_redirects=True) as c:
+                async with c.stream("GET", url) as r:
+                    if r.status_code != 200:
+                        raise HTTPException(status_code=503, detail={"error": "ton_modell_nicht_ladbar", "modell": rel,
+                                                                     "status": r.status_code})
+                    with tmp.open("wb") as f:
+                        async for b in r.aiter_bytes(1 << 20):
+                            h.update(b)
+                            f.write(b)
+            if h.hexdigest() != sha:
+                tmp.unlink(missing_ok=True)
+                raise HTTPException(status_code=503, detail={"error": "ton_modell_pruefsumme", "modell": rel})
+            tmp.replace(ziel)
+            logger.info("ton: modell geladen %s", rel)
+
+
+class TonAnfrage(BaseModel):
+    request_id: str
+    abschrift_storage_id: int = Field(..., ge=1)
+    abschrift_fp: str = Field(..., pattern=r"^sha256:[0-9a-f]{64}$")
+    ton: Optional[str] = Field(None, max_length=128)
+    quelle_url: Optional[str] = None
+    abschnitt_s: float = Field(10.0, ge=10.0, le=60.0)
+
+
+async def _ton_lauf(rid: str, req: TonAnfrage, abschrift: dict, ton_pfad: Optional[Path], url: str) -> None:
+    from ai.services import narrate_jobs as nj
+    try:
+        await _ton_gewichte_sichern()
+        async with _FASSUNG_SPERRE:
+            with tempfile.TemporaryDirectory(prefix="ton-") as d:
+                if ton_pfad is None:
+                    nj.stufe(rid, "laden")
+                    ton_pfad = Path(d) / "quelle"
+                    _n, sha = await _quelle_holen(url, ton_pfad)
+                    if sha != (abschrift.get("quelle") or {}).get("sha256"):
+                        raise HTTPException(status_code=409, detail={"error": "quelle_geaendert"})
+                nj.stufe(rid, "rechnen")
+                proc = await asyncio.create_subprocess_exec(
+                    "nice", "-n", "10", TON_PYTHON, "-I", str(_TON_SKRIPT), "--ein", str(ton_pfad),
+                    "--modelle", str(ton_modelle_dir()), "--abschnitt_s", str(req.abschnitt_s),
+                    stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+                    env={**os.environ, "TON_GERAET": os.getenv("TON_GERAET", "cpu"), "OMP_NUM_THREADS": "4"})
+                dauer_s = float((abschrift.get("quelle") or {}).get("dauer_s") or 3600)
+                try:
+                    out, err = await asyncio.wait_for(proc.communicate(), timeout=max(600.0, dauer_s))
+                except asyncio.TimeoutError:
+                    proc.kill()
+                    await proc.wait()
+                    raise HTTPException(status_code=504, detail={"error": "ton_zeitueberschreitung"})
+                if proc.returncode != 0:
+                    logger.warning("ton rid=%s rc=%s: %s", rid, proc.returncode, err.decode("utf-8", "replace")[-400:])
+                    raise HTTPException(status_code=500, detail={"error": "ton_fehlgeschlagen", "rc": proc.returncode})
+                bericht = json.loads(out.decode("utf-8").strip().splitlines()[-1])
+        nj.abschliessen(rid, {"vertrag": al.VERTRAG, "ton": req.ton, "abschrift_storage_id": req.abschrift_storage_id,
+                              "abschrift_fp": req.abschrift_fp, **bericht})
+        logger.info("ton fertig rid=%s abschnitte=%d", rid, len(bericht.get("abschnitte") or []))
+    except HTTPException as e:
+        nj.scheitern(rid, e.status_code, e.detail)
+    except Exception as e:
+        nj.scheitern(rid, 500, {"error": "ton_fehlgeschlagen", "grund": type(e).__name__})
+        logger.exception("ton fehlgeschlagen rid=%s", rid)
+
+
+@router.post("/audio/ton", status_code=202)
+async def ton_starten(req: TonAnfrage, request: Request,
+                      authorization: Optional[str] = Header(None),
+                      x_api_key: Optional[str] = Header(None, alias="X-API-KEY")):
+    from ai.services import narrate_jobs as nj
+    wer = _aufrufer(request, authorization, x_api_key)
+    rid = req.request_id
+    if not nj.request_id_ok(rid):
+        raise HTTPException(status_code=422, detail={"error": "invalid_request_id"})
+    if not req.ton:
+        raise HTTPException(status_code=422, detail={"error": "ton_fehlt"})
+    if ton_modus() == "aus":
+        raise HTTPException(status_code=503, detail={"error": "ton_aus", "hinweis": "TON_MODUS dieser Installation ist aus"})
+    if not (Path(TON_PYTHON).exists() and _TON_SKRIPT.exists()):
+        raise HTTPException(status_code=503, detail={"error": "ton_nicht_eingerichtet"})
+    h = al.anfrage_hash(req.model_dump())
+    alt = nj.lesen(rid)
+    if alt:
+        if alt.get("kind") != KIND_T:
+            raise HTTPException(status_code=409, detail={"error": "request_id_gehoert_anderer_route", "request_id": rid})
+        if alt.get("payload_hash") != h:
+            raise HTTPException(status_code=409, detail={"error": "request_id_konflikt", "job_id": rid})
+        if alt.get("state") != "failed":
+            return JSONResponse(status_code=200, content={**_antwort(alt), "wiederholt": True})
+    _a, abschrift = _abschrift_finden(req.abschrift_storage_id)
+    if abschrift.get("abschrift_fp") != req.abschrift_fp:
+        raise HTTPException(status_code=422, detail={"error": "abschrift_veraltet"})
+    if req.ton == "original":
+        ton_pfad = None
+    else:
+        d = nj.lesen(req.ton) if nj.request_id_ok(req.ton) else None
+        r = (d or {}).get("result") or {}
+        if not d or d.get("kind") != KIND_F or d.get("state") != "done" or not _fassung_pfad(req.ton).exists():
+            raise HTTPException(status_code=422, detail={"error": "ton_unbekannt", "ton": req.ton})
+        if r.get("abschrift_storage_id") != req.abschrift_storage_id:
+            raise HTTPException(status_code=422, detail={"error": "fassung_andere_abschrift", "ton": req.ton})
+        ton_pfad = _fassung_pfad(req.ton)
+    try:
+        gewonnen = nj.reservieren(rid, h, kind=KIND_T, extra={"aufrufer": wer[:64]}) or \
+            nj.uebernehmen(rid, h, KIND_T, lambda a: a.get("state") == "failed" and a.get("payload_hash") == h)
+    except nj.ClaimConflict:
+        gewonnen = None
+    if not gewonnen:
+        d = nj.lesen(rid) or {"request_id": rid, "state": "running"}
+        return JSONResponse(status_code=200, content={**_antwort(d), "wiederholt": True})
+    url = req.quelle_url
+    if not url:
+        base = os.getenv("STORAGE_API_URL", "https://api-storage.arkturian.com").rstrip("/")
+        url = f"{base}/storage/media/{int(abschrift['quelle']['storage_id'])}?variant=full"
+    task = asyncio.create_task(_ton_lauf(rid, req, abschrift, ton_pfad, url))
+    _LAEUFE.add(task)
+    task.add_done_callback(_LAEUFE.discard)
+    return {**_antwort(nj.lesen(rid) or gewonnen), "wiederholt": False}
+
+
+@router.get("/audio/ton/{request_id}")
+async def ton_status(request_id: str, request: Request,
+                     authorization: Optional[str] = Header(None),
+                     x_api_key: Optional[str] = Header(None, alias="X-API-KEY")):
+    from ai.services import narrate_jobs as nj
+    _aufrufer(request, authorization, x_api_key)
+    d = nj.lesen(request_id) if nj.request_id_ok(request_id) else None
+    if not d or d.get("kind") != KIND_T:
+        raise HTTPException(status_code=404, detail={"error": "unbekannte_request_id", "request_id": request_id})
+    return _antwort(d)

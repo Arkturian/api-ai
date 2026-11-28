@@ -1,0 +1,11 @@
+# feste Versionen; torch je Plattform: arkserver CPU-Rad, studio (macOS arm64) Standard-Rad mit MPS
+torch==2.4.1
+torchaudio==2.4.1
+pyannote.audio==3.3.0
+speechbrain==0.5.16
+numpy==1.26.4
+onnxruntime==1.19.2
+transformers==4.44.2
+soundfile==0.12.1
+psutil==6.0.0
+brouhaha @ git+https://github.com/marianne-m/brouhaha-vad@9132cbe62ac78f90abdbc21bcf6ec6cfe9bb4891
