@@ -118,3 +118,11 @@ def test_teilschnitt_mitten_im_wort_wird_abgelehnt(tmp_path):
     assert rc == 4 and b["eintraege"][0]["grund"] == "kein_stiller_schnitt" and b["eintraege"][0]["abdeckung"] < 0.7
     auf[0].pop("abdeckung_min")                    # ohne Mindestabdeckung wäre es geschnitten worden
     assert _lauf(tmp_path, auf, ziel_lufs=None, blende_ms=5)[0] == 0
+
+
+def test_raster_leer_und_mit_rand():
+    sys.path.insert(0, str(SKRIPT.parent))
+    import radio_schnitt as rs
+    assert rs._raster(100, 99, SR).size == 0
+    k = rs._raster(100, 160, 22050)
+    assert k[0] == 100 and k[-1] == 160 and (k >= 100).all() and (k <= 160).all()

@@ -54,8 +54,13 @@ class Rms:
 
 
 def _raster(lo: int, hi: int, sr: int) -> np.ndarray:
-    schritt = max(1, sr // 1000)                     # 1-ms-Raster
-    return np.arange(max(0, lo), max(lo, hi) + 1, schritt, dtype=np.int64)
+    """1-ms-Raster über [lo, hi]; leer, wenn hi < lo (nie ein Kandidat außerhalb)."""
+    schritt = max(1, sr // 1000)
+    lo = max(0, lo)
+    if hi < lo:
+        return np.zeros(0, dtype=np.int64)
+    k = np.arange(lo, hi + 1, schritt, dtype=np.int64)
+    return k if k[-1] == hi else np.append(k, np.int64(hi))
 
 
 def _still_mit_blende(rms: Rms, kand: np.ndarray, schwelle: float, blende: int) -> np.ndarray:

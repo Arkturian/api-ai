@@ -42,6 +42,15 @@ class Pruefung:
         w = self.woerter[i]
         return self.s((w["start_ms"] + w["ende_ms"]) / 2)
 
+    def _fenster(self, eid: str, seite: str, lo: int, hi: int, nominal: int, aussen: int) -> Optional[dict]:
+        """Harte Grenzen (Story-Codex 28.11.: min/max mit dem Wortrand öffneten den
+        geschützten Nachbarn wieder). Bleibt kein Raum, ist das schon hier ein Fehler."""
+        if hi < lo:
+            self._f(eid, "kein_stiller_schnitt", seite=seite, lo=lo, hi=hi,
+                    hinweis="keine Wortzeit zwischen den geschützten Nachbarwörtern")
+            return None
+        return {"modus": "suche", "lo": lo, "hi": hi, "nominal": nominal, "aussen": aussen}
+
     def _ende_geschuetzt(self, i: int) -> int:
         """Ende des behaltenen Worts davor; ein Wort ohne Länge schützt NULLWORT_MS."""
         w = self.woerter[i]
@@ -124,11 +133,11 @@ class Pruefung:
                 nominal = self.s(w["start_ms"])
                 lo = max(nominal - such, self._ende_geschuetzt(i - 1) if i > 0 else 0)
                 hi = min(nominal + such, self._mitte(i))
-                return {"modus": "suche", "lo": min(lo, nominal), "hi": hi, "nominal": nominal, "aussen": -1}
+                return self._fenster(eid, seite, lo, hi, nominal, -1)
             nominal = self.s(w["ende_ms"])
             lo = max(nominal - such, self._mitte(i))
             hi = min(nominal + such, self._start_geschuetzt(i + 1) if i + 1 < len(self.woerter) else self.samples)
-            return {"modus": "suche", "lo": lo, "hi": max(hi, nominal), "nominal": nominal, "aussen": 1}
+            return self._fenster(eid, seite, lo, hi, nominal, 1)
         return self._lueckenpunkt(eid, g)
 
     # ── Einträge ────────────────────────────────────────────────────────────

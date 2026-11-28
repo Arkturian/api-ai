@@ -63,6 +63,27 @@ def test_wortschnitt_traegt_mindestabdeckung():
     assert a[0]["wort"] == [600, 1100] and a[0]["abdeckung_min"] == 0.7
 
 
+def test_grenzfall_story_codex_harte_grenzen():
+    """Story-Codex 28.11.: „und“ [500,500], „äh“ [520,740], „ja“ [720,900] lieferte [520,630]
+    und [630,740]; zulässig sind frühestens 580 (Und + 80 ms Schutz) und spätestens 720 (ja)."""
+    f = dict(ABSCHRIFT, woerter=[_w(0, "und", 500, 500), _w(1, "äh", 520, 740), _w(2, "ja", 720, 900)])
+    a = sn.Pruefung(f, VORSCHLAEGE)
+    von = a._grenze("e", {"word_index": 1, "expected_word": "äh"}, "von")
+    bis = a._grenze("e", {"word_index": 1, "expected_word": "äh"}, "bis")
+    assert (von["lo"], von["hi"]) == (580, 630) and (bis["lo"], bis["hi"]) == (630, 720)
+    assert von["lo"] > von["nominal"] and bis["hi"] < bis["nominal"]          # Wortrand liegt außerhalb: egal
+
+
+def test_kein_raum_zwischen_den_nachbarn_ist_422():
+    eng = dict(ABSCHRIFT, woerter=[_w(0, "und", 500, 500), _w(1, "äh", 560, 580), _w(2, "ja", 590, 900)])
+    with pytest.raises(HTTPException) as e:
+        sn.pruefen([{"eintrag_id": "e-a", "art_wirksam": "raus", "von": {"word_index": 1, "expected_word": "äh"},
+                     "bis": {"word_index": 1, "expected_word": "äh"}}], eng, VORSCHLAEGE)
+    d = e.value.detail
+    assert e.value.status_code == 422 and d["error"] == "kein_stiller_schnitt"
+    assert d["eintraege"][0]["seite"] == "von" and d["eintraege"][0]["lo"] > d["eintraege"][0]["hi"]
+
+
 def test_kuerzen_ohne_und_mit_hand():
     a = sn.pruefen([{"eintrag_id": "e-p", "art_wirksam": "kuerzen", "ziel_ms": 400,
                      "anker": VORSCHLAEGE["eintraege"][1]["anker"]}], ABSCHRIFT, VORSCHLAEGE)
