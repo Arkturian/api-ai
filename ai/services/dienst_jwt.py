@@ -11,6 +11,7 @@ bekommt fuer genau benannte Routen ein eigenes Recht, statt den geteilten
     POST /ai/realtime/token, /usage, /session/heartbeat, /session/end -> `ai:realtime` (#4257)
     POST /ai/tts/narrate (+/preview), GET /ai/tts/narrate/...        -> `ai:tts:narrate` (#4257)
     GET  /ai/audio/abschrift/...   -> `ai:transcribe`
+    POST /ai/audio/fassung, GET /ai/audio/fassung/... -> `ai:transcribe` (A6)
 
 Regeln (fail-closed):
 - Geprueft wird mit agentos_jwt (JWKS der auth-api, RS256, kid, Aussteller,
@@ -82,6 +83,11 @@ def recht_fuer(methode: str, pfad: str) -> Optional[str]:
     if methode == "POST" and pfad == "/ai/audio/vorschlaege":
         return RECHT_TRANSCRIBE
     if methode == "GET" and pfad.startswith("/ai/audio/vorschlaege/"):
+        return RECHT_TRANSCRIBE
+    # A6: Fassung (Entrauschen, Lautheit) gehört zur selben Radio-Schnitt-Kette.
+    if methode == "POST" and pfad == "/ai/audio/fassung":
+        return RECHT_TRANSCRIBE
+    if methode == "GET" and pfad.startswith("/ai/audio/fassung/"):
         return RECHT_TRANSCRIBE
     if methode == "POST" and pfad in _REALTIME_ROUTEN:
         return RECHT_REALTIME

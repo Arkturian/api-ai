@@ -741,3 +741,265 @@ async def vorschlaege_datei(request_id: str, request: Request,
     if not d or d.get("kind") != KIND_V or d.get("state") != "done" or not p.exists():
         raise HTTPException(status_code=404, detail={"error": "keine_vorschlaege", "request_id": request_id})
     return Response(content=p.read_bytes(), media_type="application/json")
+
+
+# ── Fassung (Projekt 32, A6): Entrauschen, Lautheit je Sprecher ──────────────
+#
+# Rechnet ein eigener Prozess in FASSUNG_PYTHON (numpy, torch, DeepFilterNet;
+# tools/radio_fassung.py), weil api-ai selbst kein numpy hat. Kostet kein Geld
+# (nur Rechenzeit hier), darum ohne confirm_api_billing. Höchstens ein Lauf
+# zugleich: DeepFilterNet nimmt die CPU.
+
+KIND_F = "fassung"
+FASSUNG_PYTHON = os.getenv("FASSUNG_PYTHON", "/opt/api-ai/fassung-venv/bin/python")
+DFN_MODELL_DIR = os.getenv("DFN_MODELL_DIR", "/opt/api-ai/dfn-modell/DeepFilterNet3")
+_FASSUNG_SKRIPT = Path(__file__).resolve().parents[2] / "tools" / "radio_fassung.py"
+_FASSUNG_SPERRE = asyncio.Semaphore(1)
+SEGMENT_LUECKE_MS = 1500
+
+
+class Entrauschen(BaseModel):
+    an: bool = True
+    atten_lim_db: Optional[float] = Field(None, ge=0, le=100)
+    staerke_vorgabe: float = Field(1.0, ge=0, le=1)
+    staerke: dict[str, float] = Field(default_factory=dict)
+
+
+class FassungEinstellungen(BaseModel):
+    model_config = {"extra": "forbid"}
+    entrauschen: Entrauschen = Field(default_factory=Entrauschen)
+    lautheit_je_sprecher: bool = True
+    kompressor: bool = True
+    deesser: bool = True
+    ziel_lufs: float = Field(-23.0, ge=-31, le=-14)
+    max_peak_db: float = Field(-1.0, ge=-6, le=0)
+
+
+class FassungAnfrage(BaseModel):
+    request_id: str
+    abschrift_storage_id: int = Field(..., ge=1)
+    abschrift_fp: str = Field(..., pattern=r"^sha256:[0-9a-f]{64}$")
+    quelle_url: Optional[str] = None
+    einstellungen: FassungEinstellungen = Field(default_factory=FassungEinstellungen)
+
+
+def sprecher_segmente(woerter: list, luecke_ms: int = SEGMENT_LUECKE_MS) -> list[dict]:
+    """Zusammenhängende Wörter eines Sprechers als Segment; kurze Lücken desselben
+    Sprechers werden überbrückt. Wörter ohne Sprecher bleiben außen vor."""
+    out: list[dict] = []
+    for w in woerter:
+        s = w.get("sprecher")
+        if not s:
+            continue
+        if out and out[-1]["sprecher"] == s and w["start_ms"] - out[-1]["bis_ms"] <= luecke_ms:
+            out[-1]["bis_ms"] = max(out[-1]["bis_ms"], w["ende_ms"])
+        else:
+            out.append({"sprecher": s, "von_ms": w["start_ms"], "bis_ms": w["ende_ms"]})
+    return out
+
+
+def _fassung_pfad(rid: str) -> Path:
+    from ai.services import narrate_jobs as nj
+    return nj.jobs_dir() / f"{rid}.fassung.wav"
+
+
+def _fassung_peaks_pfad(rid: str) -> Path:
+    from ai.services import narrate_jobs as nj
+    return nj.jobs_dir() / f"{rid}.fassung.peaks.bin"
+
+
+def _sha_datei(p: Path) -> str:
+    h = hashlib.sha256()
+    with p.open("rb") as f:
+        for b in iter(lambda: f.read(1 << 20), b""):
+            h.update(b)
+    return h.hexdigest()
+
+
+async def _arbeiter(quelle: Path, segmente: list, aus: Path, einstellungen: dict, frist_s: float,
+                   puls=None) -> tuple[int, dict, str]:
+    seg = aus.with_suffix(".segmente.json")
+    seg.write_text(json.dumps(segmente), encoding="utf-8")
+    proc = await asyncio.create_subprocess_exec(
+        "nice", "-n", "10", FASSUNG_PYTHON, "-I", str(_FASSUNG_SKRIPT), "--ein", str(quelle), "--segmente", str(seg),
+        "--aus", str(aus), "--einstellungen", json.dumps(einstellungen), "--modell", DFN_MODELL_DIR,
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+    arbeit = asyncio.ensure_future(proc.communicate())
+    ende = asyncio.get_running_loop().time() + frist_s
+    try:
+        while True:
+            rest = ende - asyncio.get_running_loop().time()
+            if rest <= 0:
+                raise asyncio.TimeoutError
+            done, _ = await asyncio.wait({arbeit}, timeout=min(60.0, rest))
+            if done:
+                out, err = arbeit.result()
+                break
+            if puls:
+                puls()                       # hält updated_at frisch (sonst nach 10 min „haengt“)
+    except asyncio.TimeoutError:
+        proc.kill()
+        await proc.wait()
+        raise HTTPException(status_code=504, detail={"error": "fassung_zeitueberschreitung", "frist_s": int(frist_s)})
+    try:
+        bericht = json.loads(out.decode("utf-8").strip().splitlines()[-1])
+    except Exception:
+        bericht = {}
+    return proc.returncode, bericht, err.decode("utf-8", "replace")[-600:]
+
+
+async def _fassung_lauf(rid: str, req: FassungAnfrage, abschrift: dict, url: str) -> None:
+    from ai.services import narrate_jobs as nj
+    try:
+        async with _FASSUNG_SPERRE:
+            with tempfile.TemporaryDirectory(prefix="fassung-") as d:
+                quelle = Path(d) / "quelle"
+                nj.stufe(rid, "laden")
+                groesse, sha = await _quelle_holen(url, quelle)
+                soll = (abschrift.get("quelle") or {}).get("sha256")
+                if sha != soll:
+                    raise HTTPException(status_code=422, detail={"error": "quelle_passt_nicht",
+                                                                 "erwartet": soll, "gefunden": sha})
+                segmente = sprecher_segmente(abschrift.get("woerter") or [])
+                dauer_s = float((abschrift.get("quelle") or {}).get("dauer_s") or 3600)
+                nj.stufe(rid, "rechnen")
+                aus = Path(d) / "fassung.wav"
+                rc, bericht, fehler = await _arbeiter(quelle, segmente, aus, req.einstellungen.model_dump(),
+                                                      frist_s=max(900.0, dauer_s * 1.5),
+                                                      puls=lambda: nj.stufe(rid, "rechnen"))
+                if rc == 3:
+                    raise HTTPException(status_code=422, detail={"error": "versatz_zu_gross", "bericht": bericht})
+                if rc != 0 or not aus.exists():
+                    logger.warning("fassung rid=%s arbeiter rc=%s: %s", rid, rc, fehler)
+                    raise HTTPException(status_code=500, detail={"error": "fassung_fehlgeschlagen", "rc": rc})
+                sha_nachher = _sha_datei(quelle)
+                q = abschrift["quelle"]
+                if bericht.get("samples") != q.get("samples") or bericht.get("samples_fassung") != q.get("samples") \
+                        or bericht.get("sample_rate") != q.get("sample_rate"):
+                    raise HTTPException(status_code=500, detail={"error": "fassung_laenge_falsch", "bericht": bericht})
+                nj.stufe(rid, "speichern")
+                ziel = _fassung_pfad(rid)
+                ziel.write_bytes(aus.read_bytes())
+                f_sha = _sha_datei(ziel)
+                pcm = await asyncio.to_thread(_pcm_mono, ziel, q["sample_rate"])
+                peaks, werte = await asyncio.to_thread(al.peaks, pcm, q["sample_rate"])
+                del pcm
+                _fassung_peaks_pfad(rid).write_bytes(peaks)
+                sid, sfehler = None, None
+                try:
+                    from ai.clients.storage_client import save_file_and_record
+                    o = await save_file_and_record(data=ziel.read_bytes(), original_filename=f"fassung_{rid}.wav",
+                                                   context="radio-schnitt", is_public=False, private=True,
+                                                   analyze=False)
+                    sid = o.id
+                except Exception as e:
+                    sfehler = type(e).__name__
+        ergebnis = {
+            "vertrag": al.VERTRAG, "fassung_storage_id": sid, "fassung_sha256": f_sha,
+            "abschrift_storage_id": req.abschrift_storage_id, "abschrift_fp": req.abschrift_fp,
+            "quelle": {"storage_id": q.get("storage_id"), "sha256_abschrift": soll, "sha256_geladen": sha,
+                       "sha256_nach_rechnen": sha_nachher, "bytes": groesse},
+            "samples": bericht["samples_fassung"], "sample_rate": bericht["sample_rate"], "kanaele": bericht["kanaele"],
+            "versatz_samples": bericht.get("versatz_samples"),
+            "lautheit": {"vorher": bericht.get("vorher"), "nachher": bericht.get("nachher")},
+            "herkunft": {"einstellungen": req.einstellungen.model_dump(), "stufen": bericht.get("stufen"),
+                         "segmente": len(segmente), "werkzeug": "tools/radio_fassung.py"},
+            "peaks": {"je_sekunde": al.PEAKS_JE_SEKUNDE, "werte": werte, "format": "int8-minmax-mono",
+                      "abruf": f"/ai/audio/fassung/{rid}/peaks"},
+            "abruf": f"/ai/audio/fassung/{rid}/datei",
+        }
+        if sfehler:
+            ergebnis["storage_fehler"] = sfehler
+        nj.abschliessen(rid, ergebnis)
+        logger.info("fassung fertig rid=%s versatz=%s", rid, ergebnis["versatz_samples"])
+    except HTTPException as e:
+        nj.scheitern(rid, e.status_code, e.detail)
+        logger.warning("fassung gescheitert rid=%s status=%s", rid, e.status_code)
+    except Exception as e:
+        nj.scheitern(rid, 500, {"error": "fassung_fehlgeschlagen", "grund": type(e).__name__})
+        logger.exception("fassung fehlgeschlagen rid=%s", rid)
+
+
+@router.post("/audio/fassung", status_code=202)
+async def fassung_starten(req: FassungAnfrage, request: Request,
+                          authorization: Optional[str] = Header(None),
+                          x_api_key: Optional[str] = Header(None, alias="X-API-KEY")):
+    from ai.services import narrate_jobs as nj
+    wer = _aufrufer(request, authorization, x_api_key)
+    rid = req.request_id
+    if not nj.request_id_ok(rid):
+        raise HTTPException(status_code=422, detail={"error": "invalid_request_id"})
+    if not (Path(FASSUNG_PYTHON).exists() and _FASSUNG_SKRIPT.exists()):
+        raise HTTPException(status_code=503, detail={"error": "fassung_nicht_eingerichtet",
+                                                     "hinweis": "FASSUNG_PYTHON bzw. tools/radio_fassung.py fehlt."})
+    h = al.anfrage_hash(req.model_dump())
+    alt = nj.lesen(rid)
+    if alt:
+        if alt.get("kind") != KIND_F:
+            raise HTTPException(status_code=409, detail={"error": "request_id_gehoert_anderer_route", "request_id": rid})
+        if alt.get("payload_hash") != h:
+            raise HTTPException(status_code=409, detail={"error": "request_id_konflikt", "job_id": rid})
+        if alt.get("state") != "failed":
+            return JSONResponse(status_code=200, content={**_antwort(alt), "wiederholt": True})
+    _a_rid, abschrift = _abschrift_finden(req.abschrift_storage_id)
+    if abschrift.get("abschrift_fp") != req.abschrift_fp:
+        raise HTTPException(status_code=422, detail={"error": "abschrift_veraltet", "erwartet": req.abschrift_fp,
+                                                     "gefunden": abschrift.get("abschrift_fp")})
+    try:
+        gewonnen = nj.reservieren(rid, h, kind=KIND_F, extra={"aufrufer": wer[:64]}) or \
+            nj.uebernehmen(rid, h, KIND_F, lambda a: a.get("state") == "failed" and a.get("payload_hash") == h)
+    except nj.ClaimConflict:
+        gewonnen = None
+    if not gewonnen:
+        d = nj.lesen(rid) or {"request_id": rid, "state": "running"}
+        return JSONResponse(status_code=200, content={**_antwort(d), "wiederholt": True})
+    url = req.quelle_url
+    if not url:
+        base = os.getenv("STORAGE_API_URL", "https://api-storage.arkturian.com").rstrip("/")
+        url = f"{base}/storage/media/{int(abschrift['quelle']['storage_id'])}?variant=full"
+    task = asyncio.create_task(_fassung_lauf(rid, req, abschrift, url))
+    _LAEUFE.add(task)
+    task.add_done_callback(_LAEUFE.discard)
+    logger.info("fassung gestartet rid=%s aufrufer=%s abschrift=%s", rid, wer[:64], req.abschrift_storage_id)
+    return {**_antwort(nj.lesen(rid) or gewonnen), "wiederholt": False}
+
+
+def _fassung_job(request_id: str) -> dict:
+    from ai.services import narrate_jobs as nj
+    d = nj.lesen(request_id) if nj.request_id_ok(request_id) else None
+    if not d or d.get("kind") != KIND_F:
+        raise HTTPException(status_code=404, detail={"error": "unbekannte_request_id", "request_id": request_id})
+    return d
+
+
+@router.get("/audio/fassung/{request_id}")
+async def fassung_status(request_id: str, request: Request,
+                         authorization: Optional[str] = Header(None),
+                         x_api_key: Optional[str] = Header(None, alias="X-API-KEY")):
+    _aufrufer(request, authorization, x_api_key)
+    return _antwort(_fassung_job(request_id))
+
+
+@router.get("/audio/fassung/{request_id}/peaks")
+async def fassung_peaks(request_id: str, request: Request,
+                        authorization: Optional[str] = Header(None),
+                        x_api_key: Optional[str] = Header(None, alias="X-API-KEY")):
+    _aufrufer(request, authorization, x_api_key)
+    d = _fassung_job(request_id)
+    p = _fassung_peaks_pfad(request_id)
+    if d.get("state") != "done" or not p.exists():
+        raise HTTPException(status_code=404, detail={"error": "keine_peaks", "request_id": request_id})
+    return Response(content=p.read_bytes(), media_type="application/octet-stream")
+
+
+@router.get("/audio/fassung/{request_id}/datei")
+async def fassung_datei(request_id: str, request: Request,
+                        authorization: Optional[str] = Header(None),
+                        x_api_key: Optional[str] = Header(None, alias="X-API-KEY")):
+    from fastapi.responses import FileResponse
+    _aufrufer(request, authorization, x_api_key)
+    d = _fassung_job(request_id)
+    p = _fassung_pfad(request_id)
+    if d.get("state") != "done" or not p.exists():
+        raise HTTPException(status_code=404, detail={"error": "keine_fassung", "request_id": request_id})
+    return FileResponse(p, media_type="audio/wav", filename=f"fassung_{request_id}.wav")
