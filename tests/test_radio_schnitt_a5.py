@@ -228,3 +228,14 @@ def test_route_rechnet_markierungen_im_hintergrund(client):
     assert datei["semantik"]["modell"] == "agy:m" and datei["nicht_gebaut"] == []
     roh = json.loads(ar._vorschlaege_pfad("rs-vorschlag-a5").with_suffix(".semantik.json").read_text())
     assert roh["weg"] == "agy" and json.loads(roh["text"])["wiederholungen"]
+
+
+def test_abschnittsnummer_wie_im_prompt():
+    """Hoaxilla-Messung 28.11.: das Modell antwortete mit "A48" statt 48, die Markierung fiel weg."""
+    w = _sendung()
+    d = {"abschnitte": [], "wiederholungen": [{"abschnitt": "A3", "wie_abschnitt": "A1", "ergaenzt": ""}],
+         "abschweifungen": [{"von_abschnitt": "A2", "bis_abschnitt": "2", "bezug": "x", "aktuell": "y",
+                             "rueckkehr_abschnitt": "A3"}]}
+    teile = vs.abschnitte(w)
+    assert [x["filter"] for x in vs.semantik_eintraege(d, teile, w)] == ["wiederholung_inhalt", "abschweifung"]
+    assert len(vs.semantik_jev(d, teile)) == 2

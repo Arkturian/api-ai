@@ -349,6 +349,15 @@ def semantik_prompt(teile: list, vorgaben: Optional[str] = None) -> tuple[str, s
     return "\n".join(zeilen), system
 
 
+def _nr(x) -> int:
+    """Abschnittsnummer aus der Modellantwort: 48, "48" oder "A48" (so steht sie im Prompt)."""
+    if isinstance(x, str):
+        x = x.strip().lstrip("Aa").strip()
+    if isinstance(x, bool):
+        raise ValueError("bool")
+    return int(x)
+
+
 def _anker(woerter_nach_i: dict, i: int) -> dict:
     w = woerter_nach_i[i]
     return {"word_index": i, "expected_word": w["wort"]}
@@ -383,14 +392,14 @@ def semantik_eintraege(daten: dict, teile: list, woerter: list, sicherheiten: Op
     themen = {}
     for a in daten.get("abschnitte") or []:
         try:
-            themen[int(a["nr"])] = (str(a.get("thema") or "")[:80], str(a.get("kernaussage") or "")[:300])
+            themen[_nr(a["nr"])] = (str(a.get("thema") or "")[:80], str(a.get("kernaussage") or "")[:300])
         except (KeyError, TypeError, ValueError):
             continue
     sicherheiten = sicherheiten or {}
     out = []
     for k, r in enumerate(daten.get("wiederholungen") or []):
         try:
-            a, b = int(r["abschnitt"]), int(r["wie_abschnitt"])
+            a, b = _nr(r["abschnitt"]), _nr(r["wie_abschnitt"])
         except (KeyError, TypeError, ValueError):
             continue
         if a not in nach_nr or b not in nach_nr or b >= a:
@@ -407,9 +416,9 @@ def semantik_eintraege(daten: dict, teile: list, woerter: list, sicherheiten: Op
                     "sicherheit": sicherheiten.get(("w", k))})
     for k, r in enumerate(daten.get("abschweifungen") or []):
         try:
-            v, b = int(r["von_abschnitt"]), int(r["bis_abschnitt"])
+            v, b = _nr(r["von_abschnitt"]), _nr(r["bis_abschnitt"])
             rk = r.get("rueckkehr_abschnitt")
-            rk = int(rk) if rk not in (None, "", "null") else None
+            rk = _nr(rk) if rk not in (None, "", "null") else None
         except (KeyError, TypeError, ValueError):
             continue
         if v not in nach_nr or b not in nach_nr or b < v or (rk is not None and (rk not in nach_nr or rk <= b)):
@@ -437,7 +446,7 @@ def semantik_jev(daten: dict, teile: list) -> list[tuple]:
     out = []
     for k, r in enumerate(daten.get("wiederholungen") or []):
         try:
-            a, b = nach_nr[int(r["abschnitt"])], nach_nr[int(r["wie_abschnitt"])]
+            a, b = nach_nr[_nr(r["abschnitt"])], nach_nr[_nr(r["wie_abschnitt"])]
         except (KeyError, TypeError, ValueError):
             continue
         state = f"Früher (A): {b['text'][:1500]}\n\nSpäter (B): {a['text'][:1500]}"
@@ -445,7 +454,7 @@ def semantik_jev(daten: dict, teile: list) -> list[tuple]:
                     "Bringt B gegenüber A inhaltlich etwas Wesentliches Neues?"}}}, True))
     for k, r in enumerate(daten.get("abschweifungen") or []):
         try:
-            v = nach_nr[int(r["von_abschnitt"])]
+            v = nach_nr[_nr(r["von_abschnitt"])]
         except (KeyError, TypeError, ValueError):
             continue
         state = f"Thema bisher: {r.get('bezug')}\n\nAbschnitt: {v['text'][:2500]}"
