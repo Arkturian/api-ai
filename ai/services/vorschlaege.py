@@ -132,6 +132,7 @@ def zusammenlegen(eintraege: list) -> list[dict]:
     Wort-`raus` übernimmt die Pause daneben als Teil (`teile`, `anker`, `ziel_ms`)."""
     raus = [e for e in eintraege if e["art"] == "raus"]
     kurz = [e for e in eintraege if e["art"] == "kuerzen"]
+    sonst = [e for e in eintraege if e["art"] not in ("raus", "kuerzen")]
     belegt: dict = {}
     for e in raus:
         for l in _luecken(e):
@@ -163,7 +164,7 @@ def zusammenlegen(eintraege: list) -> list[dict]:
             h["begruendung"] = f"{h['begruendung']}; {e['begruendung']}"
             continue
         zus.append(e)
-    return zus + uebrig
+    return zus + uebrig + sonst
 
 
 def _teile(e: dict) -> list:
@@ -285,8 +286,177 @@ def jev_anfragen(kandidaten: list, je_aufruf: int = 8) -> list[dict]:
     return bodies
 
 
+# ── A5: semantische Markierungen ─────────────────────────────────────────────
+
+def abschnitte(woerter: list, pause_ms: int = 1200, max_ms: int = 120_000, min_ms: int = 15_000) -> list[dict]:
+    """Sinnabschnitte im Code: neuer Abschnitt bei Sprecherwechsel oder Pause ≥ pause_ms
+    (wenn der laufende schon min_ms hat) und spätestens nach max_ms."""
+    out, cur = [], None
+    for k, w in enumerate(woerter):
+        neu = cur is None
+        if cur is not None:
+            lang = w["start_ms"] - cur["start_ms"]
+            wechsel = w.get("sprecher") != cur["sprecher"]
+            pause = w["start_ms"] - woerter[k - 1]["ende_ms"] >= pause_ms
+            neu = lang >= max_ms or ((wechsel or pause) and lang >= min_ms) or (wechsel and lang >= 3000)
+        if neu:
+            if cur is not None:
+                out.append(cur)
+            cur = {"nr": len(out) + 1, "von_i": w["i"], "bis_i": w["i"], "start_ms": w["start_ms"],
+                   "ende_ms": w["ende_ms"], "sprecher": w.get("sprecher"), "woerter": []}
+        cur["bis_i"], cur["ende_ms"] = w["i"], w["ende_ms"]
+        cur["woerter"].append(w["wort"])
+    if cur is not None:
+        out.append(cur)
+    for a in out:
+        a["text"] = " ".join(a.pop("woerter"))
+    return out
+
+
+def _uhr(ms: int) -> str:
+    s = ms // 1000
+    return f"{s // 60}:{s % 60:02d}"
+
+
+SEMANTIK_SCHEMA = {
+    "type": "object", "required": ["abschnitte", "wiederholungen", "abschweifungen"],
+    "properties": {
+        "abschnitte": {"type": "array", "items": {"type": "object", "required": ["nr", "thema", "kernaussage"]}},
+        "wiederholungen": {"type": "array", "items": {"type": "object",
+                           "required": ["abschnitt", "wie_abschnitt", "ergaenzt"]}},
+        "abschweifungen": {"type": "array", "items": {"type": "object",
+                           "required": ["von_abschnitt", "bis_abschnitt", "bezug", "aktuell", "rueckkehr_abschnitt"]}},
+    },
+}
+
+
+def semantik_prompt(teile: list, vorgaben: Optional[str] = None) -> tuple[str, str]:
+    system = (
+        "Du bist Redakteur einer Radiosendung. Du liest die ganze Sendung, in nummerierte Abschnitte geteilt. "
+        "Du schneidest nichts, du markierst nur. Halte dich streng an den Text, erfinde nichts.\n"
+        "1. Gib für jeden Abschnitt das Thema (2 bis 5 Wörter) und die Kernaussage (ein Satz).\n"
+        "2. Wiederholung ohne Neues: Ein Abschnitt sagt inhaltlich dasselbe wie ein FRÜHERER Abschnitt und bringt "
+        "nichts Wesentliches dazu. Nenne abschnitt, wie_abschnitt (früher) und in ergaenzt höchstens einen Satz, "
+        "was er doch ergänzt (leer, wenn nichts). Nur klare Fälle.\n"
+        "3. Abschweifen: Ab einem Abschnitt geht es nicht mehr um die gestellte Frage oder das Thema davor "
+        "(Bezug A), sondern um etwas anderes (B). Nenne von_abschnitt, bis_abschnitt, bezug, aktuell und "
+        "rueckkehr_abschnitt (der Abschnitt, in dem es wieder um A geht, oder null). Nur klare Fälle, "
+        "keine natürlichen Themenwechsel der Moderation.")
+    if vorgaben:
+        system += "\nVorgaben der Redaktion: " + vorgaben[:2000]
+    zeilen = [f"[A{a['nr']}] {_uhr(a['start_ms'])}–{_uhr(a['ende_ms'])} {a.get('sprecher') or '?'}: {a['text']}"
+              for a in teile]
+    return "\n".join(zeilen), system
+
+
+def _anker(woerter_nach_i: dict, i: int) -> dict:
+    w = woerter_nach_i[i]
+    return {"word_index": i, "expected_word": w["wort"]}
+
+
+def _sichere_grenzen(von_i: int, bis_i: int, nach_i: dict, unsicher: list) -> Optional[tuple]:
+    """Vertrag Abschnitt 2: keine Grenze in `unsicher`. Der Anfang rückt nach vorn,
+    das Ende nach hinten auf das nächste sichere Wort im Bereich, sonst None."""
+    def ok(i):
+        w = nach_i.get(i)
+        return w is not None and w.get("sicher", True) and not _in_unsicher(w["start_ms"], w["ende_ms"], unsicher)
+    a, b = von_i, bis_i
+    while a <= b and not ok(a):
+        a += 1
+    while b >= a and not ok(b):
+        b -= 1
+    return (a, b) if a <= b else None
+
+
+def semantik_eintraege(daten: dict, teile: list, woerter: list, sicherheiten: Optional[dict] = None,
+                       unsicher: Optional[list] = None) -> list[dict]:
+    """Übersetzt die geprüfte Modellantwort in Markierungen. Unstimmige Verweise
+    (unbekannter Abschnitt, Wiederholung auf einen späteren) fallen weg, ebenso
+    ein Abschnitt ohne sichere Grenze."""
+    nach_nr = {a["nr"]: a for a in teile}
+    nach_i = {w["i"]: w for w in woerter}
+    unsicher = unsicher or []
+
+    def bereich(t):
+        g = _sichere_grenzen(t["von_i"], t["bis_i"], nach_i, unsicher)
+        return None if g is None else {"von": _anker(nach_i, g[0]), "bis": _anker(nach_i, g[1])}
+    themen = {}
+    for a in daten.get("abschnitte") or []:
+        try:
+            themen[int(a["nr"])] = (str(a.get("thema") or "")[:80], str(a.get("kernaussage") or "")[:300])
+        except (KeyError, TypeError, ValueError):
+            continue
+    sicherheiten = sicherheiten or {}
+    out = []
+    for k, r in enumerate(daten.get("wiederholungen") or []):
+        try:
+            a, b = int(r["abschnitt"]), int(r["wie_abschnitt"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if a not in nach_nr or b not in nach_nr or b >= a:
+            continue
+        ta, tb = nach_nr[a], nach_nr[b]
+        ba, bb = bereich(ta), bereich(tb)
+        if ba is None or bb is None:
+            continue
+        erg = str(r.get("ergaenzt") or "").strip()
+        out.append({"art": "markierung", "filter": "wiederholung_inhalt", **ba, "verweis": bb,
+                    "begruendung": (f"Gleiche Aussage wie bei {_uhr(tb['start_ms'])}"
+                                    + (f": {themen[b][1]}" if themen.get(b, ("", ""))[1] else "")
+                                    + (f" Neu ist höchstens: {erg}" if erg else " Nichts Neues.")),
+                    "sicherheit": sicherheiten.get(("w", k))})
+    for k, r in enumerate(daten.get("abschweifungen") or []):
+        try:
+            v, b = int(r["von_abschnitt"]), int(r["bis_abschnitt"])
+            rk = r.get("rueckkehr_abschnitt")
+            rk = int(rk) if rk not in (None, "", "null") else None
+        except (KeyError, TypeError, ValueError):
+            continue
+        if v not in nach_nr or b not in nach_nr or b < v or (rk is not None and (rk not in nach_nr or rk <= b)):
+            continue
+        tv, tb = nach_nr[v], nach_nr[b]
+        bv = bereich({"von_i": tv["von_i"], "bis_i": tb["bis_i"]})
+        br = bereich(nach_nr[rk]) if rk is not None else None
+        if bv is None or (rk is not None and br is None):
+            continue
+        bezug, aktuell = str(r.get("bezug") or "")[:80], str(r.get("aktuell") or "")[:80]
+        zurueck = (f"zurück bei {_uhr(nach_nr[rk]['start_ms'])}" if rk is not None else "kommt nicht zurück")
+        out.append({"art": "markierung", "filter": "abschweifung", **bv, "verweis": br,
+                    "thema": {"bezug": bezug, "aktuell": aktuell},
+                    "begruendung": f"Thema war {bezug}, ab {_uhr(tv['start_ms'])} geht es um {aktuell}, {zurueck}",
+                    "sicherheit": sicherheiten.get(("a", k))})
+    for e in out:
+        e["von_s"] = round(nach_i[e["von"]["word_index"]]["start_ms"] / 1000, 3)
+        e["bis_s"] = round(nach_i[e["bis"]["word_index"]]["ende_ms"] / 1000, 3)
+    return out
+
+
+def semantik_jev(daten: dict, teile: list) -> list[tuple]:
+    """Zweitmeinung je Markierung: [(schlüssel, body)]. Sicherheit = P(Markierung trifft zu)."""
+    nach_nr = {a["nr"]: a for a in teile}
+    out = []
+    for k, r in enumerate(daten.get("wiederholungen") or []):
+        try:
+            a, b = nach_nr[int(r["abschnitt"])], nach_nr[int(r["wie_abschnitt"])]
+        except (KeyError, TypeError, ValueError):
+            continue
+        state = f"Früher (A): {b['text'][:1500]}\n\nSpäter (B): {a['text'][:1500]}"
+        out.append((("w", k), {"state": state, "questions": {"neu": {"type": "noul", "instructions":
+                    "Bringt B gegenüber A inhaltlich etwas Wesentliches Neues?"}}}, True))
+    for k, r in enumerate(daten.get("abschweifungen") or []):
+        try:
+            v = nach_nr[int(r["von_abschnitt"])]
+        except (KeyError, TypeError, ValueError):
+            continue
+        state = f"Thema bisher: {r.get('bezug')}\n\nAbschnitt: {v['text'][:2500]}"
+        out.append((("a", k), {"state": state, "questions": {"weg": {"type": "noul", "instructions":
+                    "Entfernt sich dieser Abschnitt deutlich vom bisherigen Thema?"}}}, False))
+    return out
+
+
 def erzeugen(abschrift: dict, peaks: bytes, abschrift_storage_id: Optional[int], filter_: dict,
-             fuellwort_urteile: Optional[dict] = None, fuellwort_kandidaten_liste: Optional[list] = None) -> dict:
+             fuellwort_urteile: Optional[dict] = None, fuellwort_kandidaten_liste: Optional[list] = None,
+             semantik: Optional[list] = None) -> dict:
     woerter, unsicher = abschrift["woerter"], abschrift.get("unsicher") or []
     eintraege: list = []
     if filter_.get("wiederholung", True):
@@ -300,6 +470,8 @@ def erzeugen(abschrift: dict, peaks: bytes, abschrift_storage_id: Optional[int],
         eintraege += aeh(woerter, unsicher, peaks)
     if filter_.get("fuellwort") and fuellwort_kandidaten_liste is not None:
         eintraege += fuellwort_eintraege(fuellwort_kandidaten_liste, fuellwort_urteile or {})
+    if semantik:
+        eintraege += semantik
     eintraege = zusammenlegen(eintraege)
     q, fp = abschrift["quelle"]["sha256"], abschrift["abschrift_fp"]
     for e in eintraege:

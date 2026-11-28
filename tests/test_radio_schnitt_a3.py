@@ -127,7 +127,8 @@ def client(tmp_path, monkeypatch):
 
 
 def _rumpf(**kw):
-    d = {"request_id": "rs-vorschlag-01", "abschrift_storage_id": 99, "abschrift_fp": "sha256:" + "a" * 64}
+    d = {"request_id": "rs-vorschlag-01", "abschrift_storage_id": 99, "abschrift_fp": "sha256:" + "a" * 64,
+         "filter": {"wiederholung": True, "pause": {"ab_ms": 800, "ziel_ms": 400}, "aeh": True, "fuellwort": True}}
     d.update(kw)
     return d
 

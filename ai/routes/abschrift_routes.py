@@ -417,7 +417,8 @@ async def abschrift_peaks(request_id: str, request: Request,
 # ── Vorschläge (Projekt 32, A3; Vertrag Abschnitt 2) ─────────────────────────
 
 KIND_V = "vorschlaege"
-GEBAUT = ("wiederholung", "pause", "aeh", "fuellwort")   # A5 folgt: wiederholung_inhalt, abschweifung
+GEBAUT = ("wiederholung", "pause", "aeh", "fuellwort", "wiederholung_inhalt", "abschweifung")
+SEMANTISCH = ("wiederholung_inhalt", "abschweifung")
 JEV_KENNUNG = "radio-schnitt"
 
 
@@ -460,12 +461,110 @@ async def _jev_urteile(kandidaten: list) -> tuple[dict, int]:
     return urteile, fehler
 
 
+async def _jev_noul(anfragen: list) -> dict:
+    """Je (schlüssel, body, umkehren) ein Jev-Aufruf; Ergebnis schlüssel → Sicherheit.
+    Fehler lassen den Schlüssel weg (Sicherheit bleibt null)."""
+    from ai.services import jev_service as js
+    out = {}
+    if not anfragen:
+        return out
+    try:
+        from ai.services import verarbeitung as _v
+        _v.urteil_pruefen()
+        if not js.schluessel():
+            raise RuntimeError("kein jev-schluessel")
+    except Exception as e:
+        logger.warning("semantik jev nicht verfuegbar: %s", type(e).__name__)
+        return out
+    for schl, body, umkehren in anfragen:
+        try:
+            js.budget_pruefen(JEV_KENNUNG)
+            code, data, _hdr = await js.aufrufen({**body, "model": js.default_model()})
+        except Exception as e:
+            logger.warning("semantik jev fehler: %s", type(e).__name__)
+            continue
+        if code != 200:
+            js.buchen(JEV_KENNUNG, None, 0, 0, 0.0, fehler=True)
+            continue
+        usage = (data or {}).get("usage") or {}
+        js.buchen(JEV_KENNUNG, data.get("model"), usage.get("input_tokens", 0), usage.get("output_tokens", 0),
+                  js.kosten(usage.get("input_tokens", 0)))
+        try:
+            p = float(next(iter(((data or {}).get("answers") or {}).values()))["noul"])
+        except (StopIteration, KeyError, TypeError, ValueError):
+            continue
+        out[schl] = round(1.0 - p if umkehren else p, 3)
+    return out
+
+
+def _semantik_sperre() -> Optional[str]:
+    """Inhaltliche Markierungen laufen über die Abos des Betreibers. Ein Kunden-Mandant
+    bekommt sie hier nicht (#4135); bezahlte Wege (openai) nimmt die Rolle nie."""
+    from ai.services import aufruf
+    from ai.services import verarbeitung as v
+    m = aufruf.mandant()
+    if m is not None and m != v.betreiber():
+        return "kunden_mandant"
+    try:
+        kf = v.konfig()
+    except HTTPException as e:
+        return (e.detail or {}).get("error", "verarbeitung_ungueltig") if isinstance(e.detail, dict) else "verarbeitung_ungueltig"
+    if kf.anbieter == "openai":
+        return "nur_abo"
+    return None
+
+
+async def _semantik(abschrift: dict, vorgaben: Optional[str], filter_: dict) -> tuple[list, dict]:
+    """Ein Modellaufruf über die Abos (Rolle /ai/verarbeitung), Prüfung im Code,
+    Jev als Zweitmeinung. Scheitert der Modellaufruf: keine Markierungen, mit Grund."""
+    from ai.routes import kette_routes as kr
+    from ai.services import kette as k
+    from ai.services import verarbeitung as v
+    from ai.services import vorschlaege as vs
+    from ai.routes import text_ai_routes as t
+    info: dict = {"modell": None, "abschnitte": 0, "markierungen": 0, "jev_eingeordnet": 0}
+    sperre = _semantik_sperre()
+    if sperre:
+        info["nicht_gelaufen"] = sperre
+        return [], info
+    teile = vs.abschnitte(abschrift["woerter"])
+    info["abschnitte"] = len(teile)
+    if len(teile) < 2:
+        return [], info
+    prompt, system = vs.semantik_prompt(teile, vorgaben)
+    system += "\n\n" + v.schema_anweisung(vs.SEMANTIK_SCHEMA)
+    kf = v.konfig()
+    weg_fest, vorgabe = v.ANBIETER[kf.anbieter]
+    reihe = [weg_fest] if weg_fest else None
+    wahl = {weg_fest: {"model": kf.modell or vorgabe}} if weg_fest else {}
+    try:
+        erg = await k.laufen(kr.rufer(prompt, system), wahl, k.budget_hoechstens(), False,
+                             t.CLI_FRIST.set, t.CLI_FRIST.reset, reihe=reihe)
+        daten = v.json_lesen(getattr(erg["out"], "response", None) or "", vs.SEMANTIK_SCHEMA)
+    except HTTPException as e:
+        info["nicht_gelaufen"] = (e.detail or {}).get("error", f"http_{e.status_code}") \
+            if isinstance(e.detail, dict) else f"http_{e.status_code}"
+        return [], info
+    except ValueError as e:
+        info["nicht_gelaufen"] = f"antwort_ungueltig:{str(e)[:60]}"
+        return [], info
+    info["modell"] = f"{erg['weg']}:{erg['model']}"
+    sicher = await _jev_noul(vs.semantik_jev(daten, teile))
+    info["jev_eingeordnet"] = len(sicher)
+    eintraege = [e for e in vs.semantik_eintraege(daten, teile, abschrift["woerter"], sicher,
+                                                  abschrift.get("unsicher") or [])
+                 if filter_.get(e["filter"])]
+    info["markierungen"] = len(eintraege)
+    return eintraege, info
+
+
 class VorschlaegeAnfrage(BaseModel):
     request_id: str
     abschrift_storage_id: int = Field(..., ge=1)
     abschrift_fp: str = Field(..., pattern=r"^sha256:[0-9a-f]{64}$")
     filter: dict = Field(default_factory=lambda: {"wiederholung": True, "pause": {"ab_ms": 800, "ziel_ms": 400},
-                                                  "aeh": True, "fuellwort": True})
+                                                  "aeh": True, "fuellwort": True,
+                                                  "wiederholung_inhalt": True, "abschweifung": True})
     vorgaben: Optional[str] = Field(None, max_length=4000)
 
 
@@ -495,7 +594,6 @@ async def vorschlaege_starten(req: VorschlaegeAnfrage, request: Request,
                               authorization: Optional[str] = Header(None),
                               x_api_key: Optional[str] = Header(None, alias="X-API-KEY")):
     from ai.services import narrate_jobs as nj
-    from ai.services import vorschlaege as vs
     wer = _aufrufer(request, authorization, x_api_key)
     rid = req.request_id
     if not nj.request_id_ok(rid):
@@ -521,17 +619,52 @@ async def vorschlaege_starten(req: VorschlaegeAnfrage, request: Request,
     if not gewonnen:
         d = nj.lesen(rid) or {"request_id": rid, "state": "running"}
         return JSONResponse(status_code=200, content={**_antwort(d), "wiederholt": True})
+    f = req.filter or {}
+    if any(f.get(x) for x in SEMANTISCH):
+        # Der Modellaufruf über eine ganze Sendung dauert Minuten: im Hintergrund,
+        # der Editor fragt GET /ai/audio/vorschlaege/{request_id} ab.
+        task = asyncio.create_task(_vorschlaege_hintergrund(rid, req, a_rid, abschrift))
+        _LAEUFE.add(task)
+        task.add_done_callback(_LAEUFE.discard)
+        return JSONResponse(status_code=202, content={**_antwort(nj.lesen(rid) or {"request_id": rid, "state": "running"}),
+                                                      "wiederholt": False})
+    try:
+        await _vorschlaege_rechnen(rid, req, a_rid, abschrift)
+    except HTTPException:
+        raise
+    except Exception:
+        raise HTTPException(status_code=500, detail={"error": "vorschlaege_fehlgeschlagen"})
+    return {**_antwort(nj.lesen(rid)), "wiederholt": False}
+
+
+async def _vorschlaege_hintergrund(rid: str, req: "VorschlaegeAnfrage", a_rid: str, abschrift: dict) -> None:
+    """Fehler stehen schon im Job (scheitern), hier nur nicht als verwaiste Task-Ausnahme."""
+    try:
+        await _vorschlaege_rechnen(rid, req, a_rid, abschrift)
+    except Exception:
+        pass
+
+
+async def _vorschlaege_rechnen(rid: str, req: "VorschlaegeAnfrage", a_rid: str, abschrift: dict) -> None:
+    from ai.services import narrate_jobs as nj
+    from ai.services import vorschlaege as vs
+    f = req.filter or {}
     try:
         peaks = _peaks_pfad(a_rid).read_bytes()
-        f = req.filter or {}
         kandidaten, urteile, jev_fehler = None, {}, 0
         if f.get("fuellwort"):
             zusatz = f["fuellwort"].get("liste") if isinstance(f["fuellwort"], dict) else None
             kandidaten = vs.fuellwort_kandidaten(abschrift["woerter"], vs.fuellwortliste("de", zusatz),
                                                  abschrift.get("unsicher") or [])
             urteile, jev_fehler = await _jev_urteile(kandidaten)
+        semantik, sem_info = [], None
+        if any(f.get(x) for x in SEMANTISCH):
+            nj.stufe(rid, "semantik")
+            semantik, sem_info = await _semantik(abschrift, req.vorgaben, f)
         liste = vs.erzeugen(abschrift, peaks, req.abschrift_storage_id, f,
-                            fuellwort_urteile=urteile, fuellwort_kandidaten_liste=kandidaten)
+                            fuellwort_urteile=urteile, fuellwort_kandidaten_liste=kandidaten, semantik=semantik)
+        if sem_info is not None:
+            liste["semantik"] = sem_info
         if kandidaten is not None:
             liste["fuellwort_pruefung"] = {"kandidaten": len(kandidaten), "eingeordnet": len(urteile),
                                            "jev_gruppen_fehlgeschlagen": jev_fehler}
@@ -560,9 +693,8 @@ async def vorschlaege_starten(req: VorschlaegeAnfrage, request: Request,
     except Exception as e:
         nj.scheitern(rid, 500, {"error": "vorschlaege_fehlgeschlagen", "grund": type(e).__name__})
         logger.exception("vorschlaege rid=%s", rid)
-        raise HTTPException(status_code=500, detail={"error": "vorschlaege_fehlgeschlagen"})
+        raise
     logger.info("vorschlaege rid=%s abschrift=%s eintraege=%d", rid, req.abschrift_storage_id, ergebnis["anzahl"])
-    return {**_antwort(nj.lesen(rid)), "wiederholt": False}
 
 
 @router.get("/audio/vorschlaege/{request_id}")
