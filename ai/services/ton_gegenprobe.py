@@ -30,9 +30,19 @@ def _median(werte: list) -> float:
     return v[m] if len(v) % 2 else (v[m - 1] + v[m]) / 2
 
 
+class RasterUngleich(ValueError):
+    """Original und Fassung haben nicht dasselbe Abschnittsraster (Story-Codex 28.11.)."""
+
+
 def pruefen(original: list[dict], fassung: list[dict]) -> dict:
     """original, fassung: `abschnitte` aus radio_ton (die Fassung mit `vergleich`).
+    Verglichen wird nur bei identischem Raster [von_ms, bis_ms), sonst RasterUngleich: ein
+    30-s-Original gegen 10-s-Fassung nahm vorher 30 s zurück, obwohl nur 10 s schlecht waren.
     → {schlechter: [{von_ms, bis_ms, grund, vorher, nachher}], pegel_ref_db, geprueft}"""
+    ko = [(e["von_ms"], e["bis_ms"]) for e in original]
+    kf = [(e["von_ms"], e["bis_ms"]) for e in fassung]
+    if not ko or ko != kf:
+        raise RasterUngleich("raster_ungleich")
     nach = {e["von_ms"]: e for e in fassung}
     diffs = [e["vergleich"]["pegel_diff_db"] for e in fassung if e.get("vergleich")]
     ref = _median(diffs)

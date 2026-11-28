@@ -87,3 +87,19 @@ def test_gegenprobe_grenzwerte_wie_hoaxilla_02():
     o = [_ab(0, sprache=0.0), _ab(10000, ovrl=3.2)]
     f = [_ab(0, sprache=0.0, vgl=(0.0, 0.907)), _ab(10000, ovrl=2.925, vgl=(0.0, 0.7))]
     assert tg.pruefen(o, f)["schlechter"] == []
+
+
+
+def test_gegenprobe_nur_bei_gleichem_raster():
+    """Story-Codex 28.11.: Original 1×30 s gegen Fassung 3×10 s nahm [0, 30000) zurück, obwohl nur
+    die ersten 10 s schlecht waren. Jetzt: ungleiches Raster oder Lücke → RasterUngleich."""
+    o30 = [dict(_ab(0, sprache=0.0), bis_ms=30000)]
+    f10 = [_ab(0, sprache=0.0, vgl=(-12, 0.3)), _ab(10000, sprache=0.0, vgl=(0, 0.99)), _ab(20000, sprache=0.0, vgl=(0, 0.99))]
+    with pytest.raises(tg.RasterUngleich):
+        tg.pruefen(o30, f10)
+    o10 = [_ab(0, sprache=0.0), _ab(10000, sprache=0.0), _ab(20000, sprache=0.0)]
+    with pytest.raises(tg.RasterUngleich):
+        tg.pruefen(o10, [f10[0], f10[2]])                  # Lücke in der Fassung
+    with pytest.raises(tg.RasterUngleich):
+        tg.pruefen([], [])
+    assert tg.bereiche(tg.pruefen(o10, f10)["schlechter"]) == [[0, 10000]]

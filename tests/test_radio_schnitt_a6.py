@@ -186,7 +186,7 @@ def test_gegenprobe_nimmt_zurueck_und_meldet(umgebung, monkeypatch):
     async def ton_rechnen(datei, vergleich=None, frist_s=0):
         laeufe.append(vergleich is not None)
         if vergleich is None:
-            return {"abschnitte": [{"von_ms": 0, "bis_ms": 1000, "sprachanteil": 0.0, "pegel_db": -16.0, "dnsmos": None},
+            return {"abschnitt_ms": 1000, "abschnitte": [{"von_ms": 0, "bis_ms": 1000, "sprachanteil": 0.0, "pegel_db": -16.0, "dnsmos": None},
                                    {"von_ms": 1000, "bis_ms": 2000, "sprachanteil": 1.0, "pegel_db": -22.0,
                                     "dnsmos": {"ovrl": 3.2}}]}
         return {"abschnitte": [{"von_ms": 0, "bis_ms": 1000, "sprachanteil": 0.0, "pegel_db": -29.0, "dnsmos": None,
@@ -223,3 +223,18 @@ def test_gegenprobe_nimmt_zurueck_und_meldet(umgebung, monkeypatch):
     assert laeufe == [False, True]                                                  # Original, dann Fassung mit Vergleich
     assert gesehen["ziel"].endswith("fassung_gegenprobe.wav") and d["ergebnis"]["versatz_samples"] == [0, 0]
     assert d["ergebnis"]["fassung_sha256"] == gesehen["sha"]                     # die zurückgesetzte Datei gilt
+
+
+
+def test_ton_ergebnis_nur_mit_passendem_raster(umgebung):
+    """Eine 30-s-Analyse des Originals wird für Gegenprobe und Markierung nicht genommen."""
+    from ai.services import narrate_jobs as nj
+    fp = "sha256:" + "a" * 64
+    nj.reservieren("rs-ton-30", "h", kind="ton")
+    nj.abschliessen("rs-ton-30", {"ton": "original", "abschrift_storage_id": 99, "abschrift_fp": fp,
+                                  "abschnitt_ms": 30000, "abschnitte": []})
+    assert ar._ton_ergebnis(99, fp) is None
+    nj.reservieren("rs-ton-10", "h", kind="ton")
+    nj.abschliessen("rs-ton-10", {"ton": "original", "abschrift_storage_id": 99, "abschrift_fp": fp,
+                                  "abschnitt_ms": 10000, "abschnitte": []})
+    assert ar._ton_ergebnis(99, fp)[0] == "rs-ton-10"

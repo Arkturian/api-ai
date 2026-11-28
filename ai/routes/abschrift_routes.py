@@ -627,8 +627,12 @@ def _abschrift_finden(storage_id: int) -> tuple[str, dict]:
                                                  "hinweis": "Abschrift zuerst über POST /ai/audio/abschrift erstellen."})
 
 
-def _ton_ergebnis(abschrift_storage_id: int, abschrift_fp: str) -> Optional[tuple]:
-    """Jüngste fertige Tonanalyse des Originals zu dieser Abschrift: (request_id, Ergebnis) oder None."""
+TON_RASTER_MS = 10_000      # Gegenprobe und Markierung rechnen mit 10-s-Abschnitten
+
+
+def _ton_ergebnis(abschrift_storage_id: int, abschrift_fp: str, abschnitt_ms: int = TON_RASTER_MS) -> Optional[tuple]:
+    """Jüngste fertige Tonanalyse des Originals zu dieser Abschrift mit diesem Raster:
+    (request_id, Ergebnis) oder None. Andere Fenstergrößen zählen nicht (Story-Codex 28.11.)."""
     from ai.services import narrate_jobs as nj
     beste = None
     for p in nj.jobs_dir().glob("*.json"):
@@ -640,7 +644,8 @@ def _ton_ergebnis(abschrift_storage_id: int, abschrift_fp: str) -> Optional[tupl
             continue
         r = d.get("result") or {}
         if (d.get("kind") == "ton" and d.get("state") == "done" and r.get("ton") == "original"
-                and r.get("abschrift_storage_id") == abschrift_storage_id and r.get("abschrift_fp") == abschrift_fp):
+                and r.get("abschrift_storage_id") == abschrift_storage_id and r.get("abschrift_fp") == abschrift_fp
+                and r.get("abschnitt_ms") == abschnitt_ms):
             if beste is None or (d.get("updated_at") or "") > (beste[2] or ""):
                 beste = (d["request_id"], r, d.get("updated_at"))
     return (beste[0], beste[1]) if beste else None
@@ -721,7 +726,7 @@ async def _vorschlaege_rechnen(rid: str, req: "VorschlaegeAnfrage", a_rid: str, 
             urteile, jev_fehler = await _jev_urteile(kandidaten)
         if f.get("tonqualitaet"):
             ton = _ton_ergebnis(req.abschrift_storage_id, req.abschrift_fp)
-            ton_info: dict = {"ton_analyse": ton[0] if ton else None}
+            ton_info: dict = {"ton_analyse": ton[0] if ton else None, "abschnitt_ms": TON_RASTER_MS}
             if ton:
                 tq = vs.tonqualitaet_eintraege(ton[1].get("abschnitte") or [], abschrift["woerter"],
                                                abschrift.get("unsicher") or [])
@@ -960,7 +965,11 @@ async def _gegenprobe(rid: str, quelle: Path, aus: Path, tmp: Path, req: "Fassun
         grund = e.detail.get("error") if isinstance(e, HTTPException) and isinstance(e.detail, dict) else str(e)[:60]
         logger.warning("fassung rid=%s gegenprobe nicht gelaufen: %s", rid, grund)
         return {"nicht_gelaufen": grund}, aus
-    erg = tg.pruefen(o.get("abschnitte") or [], f.get("abschnitte") or [])
+    try:
+        erg = tg.pruefen(o.get("abschnitte") or [], f.get("abschnitte") or [])
+    except tg.RasterUngleich:
+        logger.warning("fassung rid=%s gegenprobe: raster ungleich", rid)
+        return {"nicht_gelaufen": "raster_ungleich"}, aus
     bereiche = tg.bereiche(erg["schlechter"])
     bericht = {"geprueft": erg["geprueft"], "pegel_ref_db": erg["pegel_ref_db"], "schlechter": erg["schlechter"],
                "zurueckgenommen": bereiche, "original_analyse": vorher[0] if vorher else "im_lauf",
