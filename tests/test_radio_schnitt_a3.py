@@ -160,3 +160,13 @@ def test_gleiches_wort_verschiedener_sprecher_ist_kein_stottern():
          dict(_w(5, "so", 1700, 1800), sprecher=None), dict(_w(6, "so", 1850, 1950), sprecher=None)]
     e = vs.wiederholungen(w, [])
     assert [x["von"]["word_index"] for x in e] == [3]          # nur das echte Stotterwort desselben Sprechers
+
+
+
+def test_wiederholung_nicht_bei_betonung():
+    """A9 (Hoaxilla 29.11.): „sehr sehr“, „ganz ganz“, „ja ja“ sind Betonung; der Filter schneidet
+    automatisch und darf sie nicht nehmen. „am am“ bleibt ein Doppelwort."""
+    w = [{"i": i, "wort": t, "start_ms": i * 300, "ende_ms": i * 300 + 250, "sprecher": "S1", "sicher": True}
+         for i, t in enumerate(["sehr", "sehr", "gut", "Ja", "ja", "ganz", "ganz", "am", "am", "Ende"])]
+    e = vs.wiederholungen(w, [])
+    assert [x["von"]["word_index"] for x in e] == [7]

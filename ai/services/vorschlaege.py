@@ -27,6 +27,12 @@ VERTRAG = "radio-schnitt-v2"
 
 # Doppelungen, die im Deutschen auch richtig sein können („Leute, die die Wahrheit …“).
 GRAMMATISCH_MOEGLICH = frozenset({"der", "die", "das", "den", "dem", "des", "sie", "es", "er", "wir", "ihr"}) - {"wir"}
+# Verdoppelt zur Betonung oder als Antwort („sehr sehr“, „ganz ganz“, „ja ja“): kein Stottern.
+# Der Filter schneidet in Stufe 1 automatisch; mit den Aligner-Zeiten (A9) kamen in Hoaxilla
+# „sehr sehr“, „viel viel“, „ganz ganz“, „lange lange“ dazu. Wer sie kürzen will, tut es im Editor.
+BETONUNG = frozenset({"sehr", "ganz", "viel", "viele", "vielen", "lange", "lang", "immer", "nie", "nein", "ja",
+                      "genau", "gut", "so", "wirklich", "total", "gar", "mehr", "oft", "weit", "schnell",
+                      "langsam", "bitte", "danke", "nur", "schon", "doch", "okay", "ok", "hallo", "super", "klar"})
 
 _SATZZEICHEN = re.compile(r"[\s.,;:!?…\"'„“”‚‘’()\[\]–—]+")
 
@@ -66,7 +72,7 @@ def wiederholungen(woerter: list, unsicher: list) -> list[dict]:
             continue
         stamm = na.rstrip("-")
         abgebrochen = a["wort"].rstrip().endswith(("-", "–")) and len(stamm) >= 1 and nb.startswith(stamm) and nb != stamm
-        gleich = na == nb and na not in GRAMMATISCH_MOEGLICH
+        gleich = na == nb and na not in GRAMMATISCH_MOEGLICH and na not in BETONUNG
         if not (gleich or abgebrochen):
             continue
         out.append({
