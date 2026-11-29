@@ -126,3 +126,23 @@ def test_raster_leer_und_mit_rand():
     assert rs._raster(100, 99, SR).size == 0
     k = rs._raster(100, 160, 22050)
     assert k[0] == 100 and k[-1] == 160 and (k >= 100).all() and (k <= 160).all()
+
+
+def test_eigener_schnitt_exakt_auf_das_sample(tmp_path):
+    """S8: Aufträge aus eigenen Schnitten (fest/fest) entfernen genau [von, bis), drei auf einmal;
+    eine Grenze im Ton nennt Seite, Sample und Pegel."""
+    n = _ton(tmp_path / "t.wav", [(0, 500, -20), (500, 900, None), (900, 1400, -20), (1400, 1900, None),
+                                  (1900, 2400, -20), (2400, 2900, None), (2900, 3200, -20)])
+    grenzen = {"m-" + "a" * 32: (s(560), s(840) + 1), "m-" + "b" * 32: (s(1460), s(1837)),
+               "m-" + "c" * 32: (s(2433), s(2871))}
+    auf = [{"eintrag_id": k, "art": "raus", "ursprung": "manuell", "von": {"modus": "fest", "punkt": a},
+            "bis": {"modus": "fest", "punkt": b}} for k, (a, b) in grenzen.items()]
+    rc, b, err = _lauf(tmp_path, auf, ziel_lufs=None)
+    assert rc == 0, (b, err)
+    assert {k: tuple(v) for k, v in b["entfernt"].items()} == grenzen
+    assert b["samples"] == n - sum(e - a for a, e in grenzen.values()) == sf.info(str(tmp_path / "o.wav")).frames
+    auf[1]["bis"]["punkt"] = s(1950)
+    rc, b, _ = _lauf(tmp_path, auf)
+    f = b["eintraege"][0]
+    assert rc == 4 and b["error"] == "grenze_nicht_still"
+    assert (f["eintrag_id"], f["seite"], f["sample"]) == ("m-" + "b" * 32, "bis", s(1950)) and f["pegel_db"] > -40

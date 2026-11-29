@@ -261,3 +261,68 @@ def test_recht_fuer_schnitt():
     from ai.services import dienst_jwt as dj
     assert dj.recht_fuer("POST", "/ai/audio/schnitt") == "ai:transcribe"
     assert dj.recht_fuer("GET", "/ai/audio/schnitt/rs-1/datei") == "ai:transcribe"
+
+
+# ── S8: eigene Schnitte ohne Vorschlag ──────────────────────────────────────
+
+M1, M2 = "m-" + "0123456789abcdef" * 2, "m-" + "f" * 32
+
+
+def _m(eid=M1, von=1150, bis=1250, **kw):
+    return {"eintrag_id": eid, "ursprung": "manuell", "art_wirksam": "raus",
+            "von": {"sample": von, "hand": True}, "bis": {"sample": bis, "hand": True}, **kw}
+
+
+def test_eigener_schnitt_wird_fester_auftrag():
+    a = sn.pruefen([_m(), _m(M2, 0, 4000)], ABSCHRIFT, VORSCHLAEGE)
+    assert a[0] == {"eintrag_id": M1, "art": "raus", "ursprung": "manuell",
+                    "von": {"modus": "fest", "punkt": 1150}, "bis": {"modus": "fest", "punkt": 1250}}
+    assert a[1]["von"]["punkt"] == 0 and a[1]["bis"]["punkt"] == 4000        # Ränder der Quelle erlaubt
+
+
+@pytest.mark.parametrize("eintrag,feld", [
+    (_m(eid="m-" + "A" * 32), "eintrag_id"),
+    (_m(eid="e-w"), "eintrag_id"),                                          # Vorschlags-ID als eigener Schnitt
+    (_m(eid="m-" + "a" * 31), "eintrag_id"),
+    (_m(von=1250, bis=1250), "bis"),
+    (_m(von=1300, bis=1200), "bis"),
+    (_m(bis=4001), "bis"),
+    (_m(von=-1), "von"),
+    ({**_m(), "von": {"sample": 1150}}, "von"),                              # hand fehlt
+    ({**_m(), "von": {"sample": 1150, "hand": False}}, "von"),
+    ({**_m(), "bis": {"sample": 1250.0, "hand": True}}, "bis"),
+    ({**_m(), "bis": {"sample": True, "hand": True}}, "bis"),
+    ({**_m(), "von": _wr(1)}, "von"),                                         # Wortanker gilt hier nicht
+])
+def test_eigener_schnitt_ungueltig(eintrag, feld):
+    with pytest.raises(HTTPException) as e:
+        sn.pruefen([eintrag], ABSCHRIFT, VORSCHLAEGE)
+    f = e.value.detail["eintraege"][0]
+    assert e.value.status_code == 422 and f["grund"] == "manuell_ungueltig" and f["feld"] == feld, f
+
+
+def test_eigener_schnitt_nur_raus_und_ursprung_geprueft():
+    with pytest.raises(HTTPException) as e:
+        sn.pruefen([_m(art_wirksam="kuerzen"), {"eintrag_id": "e-w", "ursprung": "ki", "art_wirksam": "raus",
+                                                 "von": _wr(1), "bis": _wr(1)}], ABSCHRIFT, VORSCHLAEGE)
+    assert e.value.detail["codes"] == ["art_ungueltig", "ursprung_ungueltig"]
+    # unbekannte Vorschlags-ID bleibt Fehler, auch mit ursprung "vorschlag"
+    with pytest.raises(HTTPException) as e:
+        sn.pruefen([{"eintrag_id": "e-x", "ursprung": "vorschlag", "art_wirksam": "raus"}], ABSCHRIFT, VORSCHLAEGE)
+    assert e.value.detail["error"] == "eintrag_unbekannt"
+    # doppelte eigene ID
+    with pytest.raises(HTTPException) as e:
+        sn.pruefen([_m(), _m(von=2000, bis=2100)], ABSCHRIFT, VORSCHLAEGE)
+    assert e.value.detail["error"] == "doppelt"
+
+
+def test_eigener_schnitt_neben_vorschlag_ueber_die_route(umgebung):
+    c, stand, vb = umgebung
+    r = c.post("/ai/audio/schnitt", json=_rumpf(vb, rid="rs-schnitt-s8", eintraege=[
+        {"eintrag_id": "e-w", "art_wirksam": "raus", "von": _wr(1), "bis": _wr(1)}, _m(von=2000, bis=3000)]))
+    assert r.status_code == 202, r.text
+    assert _warten(c, "rs-schnitt-s8")["status"] == "fertig"
+    assert [a["eintrag_id"] for a in stand["auftraege"]] == ["e-w", M1]
+    assert stand["auftraege"][1]["von"] == {"modus": "fest", "punkt": 2000}
+    r = c.post("/ai/audio/schnitt", json=_rumpf(vb, rid="rs-schnitt-s8b", eintraege=[_m(von=3000, bis=2000)]))
+    assert r.status_code == 422 and r.json()["detail"]["eintraege"][0]["grund"] == "manuell_ungueltig"

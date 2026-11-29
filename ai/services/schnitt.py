@@ -13,9 +13,14 @@ Grenzen:
   nächsten stillen Stelle.
 - `kuerzen` ohne Hand-Grenze: längste Stille in der Lücke (±200 ms), behält `ziel_ms`.
   Mit Hand-`von`: exakt dort, entfernt `luecke_ms − ziel_ms`.
+- Eigener Schnitt (S8, `ursprung: "manuell"`): kein Vorschlag, `eintrag_id` `m-` + 32 Hex,
+  nur `raus`, Grenzen `{sample, hand: true}` in Samples der unveränderten Quelle,
+  0 ≤ von < bis ≤ samples, unabhängig von Wortgrenzen. Exakt, mit derselben Stille-,
+  Blenden- und Überlappungsprüfung im Rechenteil wie jede Hand-Grenze.
 """
 from __future__ import annotations
 
+import re
 from typing import Optional
 
 from fastapi import HTTPException
@@ -24,6 +29,7 @@ SUCHE_MS = 200
 NAECHSTE_MS = 50
 ABDECKUNG_MIN = 0.7   # Anteil der Wortzeit, den ein Schnitt mindestens erfassen muss
 NULLWORT_MS = 80      # whisper gibt manchen Wörtern keine Länge (start = ende)
+MANUELL_ID = re.compile(r"^m-[0-9a-f]{32}$")
 
 
 class Pruefung:
@@ -141,8 +147,45 @@ class Pruefung:
         return self._lueckenpunkt(eid, g)
 
     # ── Einträge ────────────────────────────────────────────────────────────
+    def _manuell(self, e: dict) -> Optional[dict]:
+        """Eigener Schnitt (S8): exakte Grenzen in Samples der Quelle, ohne Vorschlag."""
+        eid = e.get("eintrag_id")
+        if not isinstance(eid, str) or not MANUELL_ID.match(eid):
+            self._f(eid, "manuell_ungueltig", feld="eintrag_id", hinweis="m- und 32 Zeichen 0-9a-f")
+            return None
+        if e.get("art_wirksam") != "raus":
+            self._f(eid, "art_ungueltig", art_wirksam=e.get("art_wirksam"), hinweis="eigener Schnitt nur raus")
+            return None
+        punkte, ok = {}, True
+        for seite in ("von", "bis"):
+            g = e.get(seite)
+            smp = g.get("sample") if isinstance(g, dict) else None
+            if not isinstance(g, dict) or g.get("hand") is not True or not isinstance(smp, int) \
+                    or isinstance(smp, bool):
+                self._f(eid, "manuell_ungueltig", feld=seite, hinweis="{sample: <int>, hand: true}")
+                ok = False
+            elif not 0 <= smp <= self.samples:
+                self._f(eid, "manuell_ungueltig", feld=seite, sample=smp, samples=self.samples)
+                ok = False
+            else:
+                punkte[seite] = smp
+        if not ok:
+            return None
+        if punkte["von"] >= punkte["bis"]:
+            self._f(eid, "manuell_ungueltig", feld="bis", von=punkte["von"], bis=punkte["bis"],
+                    hinweis="von < bis")
+            return None
+        return {"eintrag_id": eid, "art": "raus", "ursprung": "manuell",
+                "von": {"modus": "fest", "punkt": punkte["von"]},
+                "bis": {"modus": "fest", "punkt": punkte["bis"]}}
+
     def eintrag(self, e: dict) -> Optional[dict]:
         eid = e.get("eintrag_id")
+        if e.get("ursprung") == "manuell":
+            return self._manuell(e)
+        if e.get("ursprung") not in (None, "vorschlag"):
+            self._f(eid, "ursprung_ungueltig", ursprung=e.get("ursprung"))
+            return None
         v = self.vorschlaege.get(eid)
         if v is None:
             self._f(eid, "eintrag_unbekannt")
