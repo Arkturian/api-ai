@@ -32,6 +32,7 @@ from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field, field_validator
 
 from ai.services import abschrift_lang as al
+from ai.services import config_schnappschuss as cs
 
 logger = logging.getLogger("api-ai.abschrift")
 router = APIRouter()
@@ -1522,7 +1523,7 @@ async def schnitt_datei(request_id: str, request: Request,
 # ── Tonanalyse (Projekt 32, N3): Brouhaha + DNSMOS in api-ai ─────────────────
 #
 # Alex 28.11.: die Netze laufen in api-ai selbst, steuerbar je Installation.
-# TON_MODUS: aus | bei_bedarf (Vorgabe; fehlende Gewichte beim ersten Aufruf aus
+# ton.modus (Config-Schnappschuss, sonst TON_MODUS): aus | bei_bedarf (Vorgabe; fehlende Gewichte beim ersten Aufruf aus
 # fester Quelle mit SHA-256) | geladen (Gewichte müssen vorhanden sein). Kostenlos.
 
 KIND_T = "ton"
@@ -1542,7 +1543,12 @@ _TON_LADEN = asyncio.Lock()
 
 
 def ton_modus() -> str:
-    m = (os.getenv("TON_MODUS") or "bei_bedarf").strip().lower()
+    """Config-Schnappschuss `ton.modus` (#4291) vor TON_MODUS, sonst bei_bedarf.
+    Unbekanntes schaltet ab, nicht an."""
+    m = cs.wert("ton.modus")
+    if not isinstance(m, str) or not m.strip():
+        m = os.getenv("TON_MODUS") or "bei_bedarf"
+    m = m.strip().lower()
     return m if m in ("aus", "bei_bedarf", "geladen") else "aus"
 
 
@@ -1710,7 +1716,8 @@ async def ton_starten(req: TonAnfrage, request: Request,
     if not req.ton:
         raise HTTPException(status_code=422, detail={"error": "ton_fehlt"})
     if ton_modus() == "aus":
-        raise HTTPException(status_code=503, detail={"error": "ton_aus", "hinweis": "TON_MODUS dieser Installation ist aus"})
+        raise HTTPException(status_code=503, detail={"error": "ton_aus", "hinweis": "ton.modus dieser Installation ist aus",
+                                                     "quelle": cs.herkunft("ton.modus")})
     if not (Path(TON_PYTHON).exists() and _TON_SKRIPT.exists()):
         raise HTTPException(status_code=503, detail={"error": "ton_nicht_eingerichtet"})
     h = al.anfrage_hash(req.model_dump())

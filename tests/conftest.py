@@ -126,3 +126,10 @@ def _extern_zugang_in_tmp(monkeypatch, tmp_path):
     """#3656: Die echte Zugangsdatei des Kerns liest kein Test. Ohne Datei ist
     /ai/extern/hydrogen aus, wie auf jeder Instanz."""
     monkeypatch.setenv("EXTERN_ZUGANG_DATEI", str(tmp_path / "extern_zugang.json"))
+
+
+@pytest.fixture(autouse=True)
+def _kein_echter_config_schnappschuss(monkeypatch, tmp_path):
+    """Seit #4270 liest die api-ai Werte wie ton.modus aus dem Schnappschuss der
+    Config-API. Kein Test darf den echten unter /var/lib/api-ai lesen."""
+    monkeypatch.setenv("AGENTOS_CONFIG_DATEI", str(tmp_path / "kein-schnappschuss.json"))

@@ -24,6 +24,37 @@ def test_ton_modus_vorgabe_und_unbekannt(monkeypatch):
     assert ar.ton_modus() == "aus"                       # Unbekanntes schaltet ab, nicht an
 
 
+def _schnappschuss(pfad, werte, dienst="api-ai", fmt=1):
+    pfad.write_text(json.dumps({"format": fmt, "dienst": dienst, "werte": werte}), encoding="utf-8")
+
+
+def test_ton_modus_aus_config_schnappschuss(monkeypatch, tmp_path):
+    """#4270/#4291: ton.modus aus dem Schnappschuss geht vor TON_MODUS; ohne Eintrag,
+    ohne Datei oder mit kaputter Datei gilt der bisherige Weg."""
+    import os
+    from ai.services import config_schnappschuss as cs
+    p = tmp_path / "schnappschuss-api-ai.json"
+    monkeypatch.setenv("AGENTOS_CONFIG_DATEI", str(p))
+    monkeypatch.setenv("TON_MODUS", "geladen")
+    assert ar.ton_modus() == "geladen"                   # keine Datei: Umgebung
+    _schnappschuss(p, {"jev.default_engine": "x"})
+    assert ar.ton_modus() == "geladen"                   # Datei ohne Eintrag: Umgebung
+    _schnappschuss(p, {"ton.modus": "aus"})
+    os.utime(p, ns=(1, 1_000_000_001))
+    assert ar.ton_modus() == "aus"                       # Eintrag geht vor
+    assert cs.herkunft("ton.modus") == "config"
+    p.write_text("{kaputt", encoding="utf-8")
+    os.utime(p, ns=(1, 2_000_000_002))
+    assert ar.ton_modus() == "aus"                       # kaputt: letzter guter Stand bleibt
+    _schnappschuss(p, {"ton.modus": "bei_bedarf"}, dienst="cloud-api")
+    os.utime(p, ns=(1, 3_000_000_003))
+    assert ar.ton_modus() == "aus"                       # fremder Dienst wird verworfen
+    p.unlink()
+    assert ar.ton_modus() == "geladen"                   # Datei weg: wieder Umgebung
+    monkeypatch.delenv("TON_MODUS")
+    assert ar.ton_modus() == "bei_bedarf"
+
+
 class _Antwort:
     def __init__(self, daten, status=200):
         self.daten, self.status_code = daten, status
@@ -185,3 +216,15 @@ def test_ton_aus_503(client, monkeypatch):
 def test_recht_fuer_ton():
     from ai.services import dienst_jwt as dj
     assert dj.recht_fuer("POST", "/ai/audio/ton") == "ai:transcribe"
+
+
+def test_ton_aus_per_config_gibt_503(client, monkeypatch, tmp_path):
+    c, _ = client
+    p = tmp_path / "s.json"
+    monkeypatch.setenv("AGENTOS_CONFIG_DATEI", str(p))
+    monkeypatch.setenv("TON_MODUS", "bei_bedarf")
+    _schnappschuss(p, {"ton.modus": "aus"})
+    r = c.post("/ai/audio/ton", json=_rumpf("rs-ton-04"))
+    assert r.status_code == 503, r.text
+    assert r.json()["detail"] == {"error": "ton_aus", "hinweis": "ton.modus dieser Installation ist aus",
+                                  "quelle": "config"}
