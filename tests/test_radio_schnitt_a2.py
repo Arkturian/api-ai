@@ -438,6 +438,7 @@ def test_wort_fenster_kurz_und_alle_mit_vorgabe(tmp_path, monkeypatch):
         erg["abschrift_storage_id"] = 7
     monkeypatch.setattr(al, "WORT_PARALLEL", 2)
     monkeypatch.setattr(ar, "_stueck_mp3", lambda pfad, von, bis: f"{von}-{bis}".encode())
+    monkeypatch.setattr(al, "fenster_loecher", lambda *a, **k: [])     # hier nur das Raster
     monkeypatch.setattr(ar, "_quelle_holen", holen)
     monkeypatch.setattr(ar, "_whisper_woerter", woerter)
     monkeypatch.setattr(ar, "_diarize", diarize)
@@ -452,7 +453,7 @@ def test_wort_fenster_kurz_und_alle_mit_vorgabe(tmp_path, monkeypatch):
     assert aufrufe == [(al.FUELL_VORGABE, 30), (al.FUELL_VORGABE, 30), (al.FUELL_VORGABE, 18)]
     assert stand["max"] == 2 and len(diar) == 1
     assert [(x["wort"], x["start_ms"]) for x in d["result"]["woerter"]] == [(t, int(s * 1000)) for t, s in gesprochen]
-    assert d["result"]["herkunft"]["wort_fenster"] == {"ms": 30_000, "ueberlapp_ms": 4_000, "anzahl": 3}
+    assert d["result"]["herkunft"]["wort_fenster"] == {"ms": 30_000, "ueberlapp_ms": 4_000, "anzahl": 3, "nachgeholt": []}
 
 
 
@@ -546,3 +547,60 @@ def test_ausrichten_faellt_zurueck_ohne_ton(monkeypatch):
     assert asyncio.run(ar._ausrichten(Path("/x"), w, 1000))[1] == {"nicht_gelaufen": "ton_nicht_eingerichtet"}
     monkeypatch.setenv("ABSCHRIFT_AUSRICHTEN", "0")
     assert asyncio.run(ar._ausrichten(Path("/x"), w, 1000))[1] == {"nicht_gelaufen": "abgeschaltet"}
+
+
+
+def test_fenster_loecher_nur_bei_stimme_ohne_wort():
+    """Hoaxilla 29.11.: whisper-1 brach im Fenster 364–394 s nach 17 Wörtern ab."""
+    laut = bytes([0x90, 0x70]) * 1500          # 30 s, jedes 20-ms-Paar bei −112/112: Stimme
+    still = bytes(2 * 1500)
+    w = [{"word": "a", "start": 2.5, "end": 2.8}, {"word": "b", "start": 3.0, "end": 9.0}]
+    assert al.fenster_loecher(w, 0, 30_000, laut) == [(9_000, 28_000)]
+    assert al.fenster_loecher(w, 0, 30_000, still) == []                # Stille ist kein Loch
+    dicht = [{"word": "x", "start": t / 10, "end": t / 10 + 0.3} for t in range(0, 300, 25)]
+    assert al.fenster_loecher(dicht, 0, 30_000, laut) == []
+    assert al.fenster_loecher([], 0, 6_000, laut) == []                 # zu kurz nach den Rändern
+    # verschachtelt: ein späteres Wort endet vor dem vorigen; das Loch beginnt erst nach dem längeren
+    verschachtelt = [{"word": "a", "start": 2.0, "end": 20.0}, {"word": "b", "start": 3.0, "end": 3.5}]
+    assert al.fenster_loecher(verschachtelt, 0, 30_000, laut) == [(20_000, 28_000)]
+
+
+def test_abgebrochenes_fenster_wird_halbiert_nachgeholt(tmp_path, monkeypatch):
+    from ai.services import narrate_jobs as nj
+    monkeypatch.setenv("NARRATE_JOBS_DIR", str(tmp_path / "jobs"))
+    quelle = tmp_path / "q.wav"
+    _ton_wav(quelle, sekunden=30)
+
+    async def holen(url, ziel):
+        ziel.write_bytes(quelle.read_bytes())
+        return quelle.stat().st_size, "abc"
+    aufrufe = []
+
+    async def woerter(mp3, sprache, vorgabe, minuten):
+        von, bis = (int(x) for x in mp3.decode().split("-"))
+        aufrufe.append((von, bis))
+        if (von, bis) == (0, 30_000):                       # ganzes Fenster bricht nach 3 s ab
+            return [_w("eins", 1.0, 1.4), _w("zwei", 2.0, 2.4)]
+        # Hälften liefern alle 0,5 s ein Wort (relativ zum Teilstück)
+        return [_w(f"w{t}", (t - von) / 1000, (t - von) / 1000 + 0.3) for t in range(von, bis - 300, 500)]
+
+    async def diarize(mp3, sprache, namen, refs, minuten):
+        return [{"speaker": "A", "start": 0.0, "end": 30.0}]
+
+    async def speichern(rid, erg, peaks):
+        erg["abschrift_storage_id"] = 7
+    monkeypatch.setattr(ar, "_stueck_mp3", lambda pfad, von, bis: f"{von}-{bis}".encode())
+    for k, v in {"_quelle_holen": holen, "_whisper_woerter": woerter, "_diarize": diarize,
+                 "_speichern": speichern, "_referenzen_aus": lambda mp3, segs, **kw: ([], [])}.items():
+        monkeypatch.setattr(ar, k, v)
+    rid = "rs-a9-loch"
+    nj.reservieren(rid, "h", kind=ar.KIND)
+    asyncio.run(ar._lauf(rid, ar.AbschriftAnfrage(request_id=rid, quelle_storage_id=1, confirm_api_billing=True),
+                         "https://s/1"))
+    d = nj.lesen(rid)
+    assert d["state"] == "done", d.get("error")
+    assert sorted(aufrufe) == [(0, 17_000), (0, 30_000), (13_000, 30_000)]
+    nh = d["result"]["herkunft"]["wort_fenster"]["nachgeholt"]
+    assert nh == [{"von_ms": 0, "bis_ms": 30_000, "vorher": 2, "nachher": len(d["result"]["woerter"]), "uebernommen": True}]
+    st = [w["start_ms"] for w in d["result"]["woerter"]]
+    assert st == sorted(set(st)) and st[0] == 0 and st[-1] >= 29_000 and len(st) == 60   # ohne Doppel an der Naht

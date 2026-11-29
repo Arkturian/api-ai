@@ -110,6 +110,34 @@ async def _whisper_woerter(mp3: bytes, sprache: Optional[str], vorgabe: Optional
     return list(jsonable_encoder(erg).get("words") or [])
 
 
+async def _loecher_nachholen(teile_w: list, quelle: Path, peaks: bytes, sprache, vorgabe, sperre, puls) -> tuple[list, list]:
+    """A9: bricht whisper-1 in einem Fenster ab (Stimme ohne Wort, al.fenster_loecher), wird es
+    einmal in zwei überlappende Hälften geteilt und neu abgeschrieben (Hoaxilla 29.11.: 364 s
+    ganz 17 Wörter, zweimal; Hälften 69 + 55). Übernommen wird, was mehr Wörter liefert.
+    → (Teile, [{von_ms, bis_ms, vorher, nachher, uebernommen}])"""
+    halb = al.WORT_UEBERLAPP_MS // 2
+
+    async def eins(von, bis):
+        async with sperre:
+            m = await asyncio.to_thread(_stueck_mp3, quelle, von, bis)
+            return await puls(_whisper_woerter(m, sprache, vorgabe, (bis - von) / 60_000))
+
+    async def pruefen(t):
+        if not al.fenster_loecher(t["words"], t["von_ms"], t["bis_ms"], peaks):
+            return [t], None
+        mitte = (t["von_ms"] + t["bis_ms"]) // 2
+        h = [(t["von_ms"], mitte + halb), (mitte - halb, t["bis_ms"])]
+        w1, w2 = await asyncio.gather(*[eins(a, b) for a, b in h])
+        neu = [{"von_ms": a, "bis_ms": b, "words": w} for (a, b), w in zip(h, (w1, w2))]
+        vorher, nachher = len(t["words"]), len(al.woerter_zusammenfuehren(neu))
+        info = {"von_ms": t["von_ms"], "bis_ms": t["bis_ms"], "vorher": vorher, "nachher": nachher,
+                "uebernommen": nachher > vorher}
+        return (neu if nachher > vorher else [t]), info
+    erg = await asyncio.gather(*[pruefen(t) for t in teile_w])
+    teile = [x for liste, _i in erg for x in liste]
+    return teile, [i for _l, i in erg if i]
+
+
 async def _diarize(mp3: bytes, sprache: Optional[str], namen: list, referenzen: list, minuten: float) -> list:
     buf = io.BytesIO(mp3)
     buf.name = "stueck.mp3"
@@ -307,6 +335,7 @@ async def _lauf(rid: str, req: AbschriftAnfrage, url: str) -> None:
                 teile_d.append(teil)
             teile_w = [{"von_ms": von, "bis_ms": bis, "words": words}
                        for (von, bis), words in zip(fenster, alle_w)]
+            teile_w, nachgeholt = await _loecher_nachholen(teile_w, quelle, peaks, req.sprache, vorgabe, sperre, puls)
             del mp3s
             nj.stufe(rid, "speichern")
             # Rohantworten behalten: ohne sie ließ sich die Sprecherzuordnung
@@ -334,7 +363,7 @@ async def _lauf(rid: str, req: AbschriftAnfrage, url: str) -> None:
                           "fuelllaute_vorgabe": req.fuelllaute_vorgabe,
                           "stuecke": [{"von_ms": a, "bis_ms": b} for a, b in grenzen],
                           "wort_fenster": {"ms": al.WORT_FENSTER_MS, "ueberlapp_ms": al.WORT_UEBERLAPP_MS,
-                                           "anzahl": len(fenster)},
+                                           "anzahl": len(fenster), "nachgeholt": nachgeholt},
                           "ausrichtung": ausrichtung},
             )
             ergebnis["abschrift_storage_id"] = None

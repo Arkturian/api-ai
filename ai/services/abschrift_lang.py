@@ -126,6 +126,43 @@ def woerter_zusammenfuehren(teile: list[dict]) -> list[dict]:
     return out
 
 
+LOCH_MS = 3000          # so lange Stimme ohne Wortanfang: whisper hat das Fenster abgebrochen
+LOCH_RAND_MS = 2000     # Ränder eines Fensters zählen nicht (Teilwörter in der Überlappung)
+LOCH_SCHWELLE_DB = -40.0
+LOCH_ANTEIL = 0.5
+
+
+def _stimme(peaks: bytes, von_ms: int, bis_ms: int, schwelle: int) -> float:
+    k0, k1 = von_ms // 20, min(len(peaks) // 2, -(-bis_ms // 20))
+    if k1 <= k0:
+        return 0.0
+    laut = 0
+    for k in range(k0, k1):
+        lo = peaks[2 * k] - 256 if peaks[2 * k] > 127 else peaks[2 * k]
+        hi = peaks[2 * k + 1] - 256 if peaks[2 * k + 1] > 127 else peaks[2 * k + 1]
+        laut += max(abs(lo), abs(hi)) > schwelle
+    return laut / (k1 - k0)
+
+
+def fenster_loecher(words: list, von_ms: int, bis_ms: int, peaks: bytes) -> list[tuple[int, int]]:
+    """A9: whisper-1 bricht in manchen 30-s-Fenstern früh ab (Hoaxilla 29.11.: 364–394 s
+    17 Wörter statt ~75, 598–628 s 13 statt ~70; zusammen ~170 Wörter verloren). Ein Loch
+    ist eine Strecke von mindestens LOCH_MS ohne Wort, in der überwiegend Stimme ist.
+    words: whisper-Wörter relativ zum Fenster (Sekunden)."""
+    schwelle = max(0, int(127 * 10 ** (LOCH_SCHWELLE_DB / 20)))
+    a, b = von_ms + LOCH_RAND_MS, bis_ms - LOCH_RAND_MS
+    if b - a < LOCH_MS:
+        return []
+    belegt = sorted((von_ms + _ms(w["start"]), von_ms + _ms(w["end"])) for w in words or [])
+    out, frei = [], a
+    for s, e in belegt + [(b, b)]:
+        s, e = max(s, a), min(max(e, s), b)
+        if s - frei >= LOCH_MS and _stimme(peaks, frei, s, schwelle) >= LOCH_ANTEIL:
+            out.append((frei, s))
+        frei = max(frei, e)
+    return out
+
+
 def ausrichtung_anwenden(woerter: list[dict], neu: list) -> tuple[list[dict], int]:
     """A9: Zeiten des Aligners (tools/radio_ausrichten.py) übernehmen, `None` behält whisper.
     Danach wieder streng monoton; ein gestauchtes Wort trägt `sicher: False`.
