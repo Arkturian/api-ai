@@ -12,7 +12,10 @@ bekommt fuer genau benannte Routen ein eigenes Recht, statt den geteilten
     POST /ai/tts/narrate (+/preview), GET /ai/tts/narrate/...        -> `ai:tts:narrate` (#4257)
     GET  /ai/audio/abschrift/...   -> `ai:transcribe`
     POST /ai/audio/fassung, GET /ai/audio/fassung/... -> `ai:transcribe` (A6)
-    POST /ai/claude, POST /ai/gemini -> `ai:text` (#4321, knowledge-api auf Instanzen)
+    POST /ai/claude, POST /ai/gemini, POST /ai/kette -> `ai:text` (#4321, knowledge-api
+                                   und project-api auf Instanzen, #4279)
+    POST /ai/verarbeitung          -> `ai:verarbeitung` (#4279, project-api auf Instanzen)
+    POST /ai/jev                   -> `ai:jev` (#4279)
     POST /ai/gemini/vision         -> `ai:vision` (#4321)
     /ai/dialog/* (start, status, cancel, tempchunk, clear_temp) -> `ai:dialog` (#4321)
 
@@ -61,8 +64,10 @@ RECHT_NARRATE = "ai:tts:narrate"        # #4257 (service:tschepp-redaktion)
 RECHT_TEXT = "ai:text"                  # #4321 (service:knowledge-api): /ai/claude, /ai/gemini
 RECHT_VISION = "ai:vision"              # #4321: /ai/gemini/vision
 RECHT_DIALOG = "ai:dialog"              # #4321: /ai/dialog/*
+RECHT_VERARBEITUNG = "ai:verarbeitung"  # #4279 (service:project-api auf Instanzen)
+RECHT_JEV = "ai:jev"                    # #4279
 DIENST_RECHTE = frozenset({RECHT_TRANSCRIBE, RECHT_CHATGPT, RECHT_REALTIME, RECHT_NARRATE,
-                           RECHT_TEXT, RECHT_VISION, RECHT_DIALOG})
+                           RECHT_TEXT, RECHT_VISION, RECHT_DIALOG, RECHT_VERARBEITUNG, RECHT_JEV})
 
 # Statische Geschwister von /ai/chatgpt/{request_id}, die keine Kennung sind.
 _CHATGPT_KEINE_KENNUNG = frozenset({"cost-status"})
@@ -72,16 +77,19 @@ VORGABE_GRENZEN = {"transcribe_minuten": 120, "chatgpt_anfragen": 200,
                    # Vertonung in ElevenLabs-Zeichen je Tag.
                    "realtime_eur": 3.0, "realtime_parallel": 2, "narrate_zeichen": 3000,
                    # #4321: Text und Vision laufen über Abos (kein Geld), Dialog vertont.
-                   "text_anfragen": 500, "vision_anfragen": 300, "dialog_starts": 50}
+                   "text_anfragen": 500, "vision_anfragen": 300, "dialog_starts": 50,
+                   # #4279: project-api der Instanz (Konten der Instanz).
+                   "verarbeitung_anfragen": 500, "jev_anfragen": 2000}
 
 _DIALOG_ROUTEN = {("POST", "/ai/dialog/start"), ("GET", "/ai/dialog/status"), ("POST", "/ai/dialog/cancel"),
                   ("GET", "/ai/dialog/tempchunk"), ("POST", "/ai/dialog/clear_temp")}
 # Routen, die vor #4321 keinen Dienst-Weg hatten: Dienst-JWTs ohne jedes ai:-Recht
 # laufen dort weiter über den bisherigen Weg (Schlüssel, Herkunft), statt 403.
-_OHNE_AI_RECHT_UNVERAENDERT = frozenset({RECHT_TEXT, RECHT_VISION, RECHT_DIALOG})
+_OHNE_AI_RECHT_UNVERAENDERT = frozenset({RECHT_TEXT, RECHT_VISION, RECHT_DIALOG, RECHT_VERARBEITUNG, RECHT_JEV})
 # Je Recht: (Zähler, POST-Pfade, die zählen). Statusabfragen zählen nicht.
 _ZAEHLER = {RECHT_CHATGPT: ("chatgpt_anfragen", None), RECHT_TEXT: ("text_anfragen", None),
-            RECHT_VISION: ("vision_anfragen", None), RECHT_DIALOG: ("dialog_starts", {"/ai/dialog/start"})}
+            RECHT_VISION: ("vision_anfragen", None), RECHT_DIALOG: ("dialog_starts", {"/ai/dialog/start"}),
+            RECHT_VERARBEITUNG: ("verarbeitung_anfragen", None), RECHT_JEV: ("jev_anfragen", None)}
 
 _REALTIME_ROUTEN = ("/ai/realtime/token", "/ai/realtime/usage",
                     "/ai/realtime/session/heartbeat", "/ai/realtime/session/end")
@@ -123,8 +131,12 @@ def recht_fuer(methode: str, pfad: str) -> Optional[str]:
         return RECHT_NARRATE
     if methode == "GET" and pfad.startswith("/ai/tts/narrate/"):
         return RECHT_NARRATE
-    if methode == "POST" and pfad in ("/ai/claude", "/ai/gemini"):
+    if methode == "POST" and pfad in ("/ai/claude", "/ai/gemini", "/ai/kette"):
         return RECHT_TEXT
+    if methode == "POST" and pfad == "/ai/verarbeitung":
+        return RECHT_VERARBEITUNG
+    if methode == "POST" and pfad == "/ai/jev":
+        return RECHT_JEV
     if methode == "POST" and pfad == "/ai/gemini/vision":
         return RECHT_VISION
     if (methode, pfad) in _DIALOG_ROUTEN:

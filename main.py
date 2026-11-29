@@ -226,6 +226,10 @@ async def _aufrufer_protokoll(request, call_next):
             from ai.services import jwt_pruefung as _jp
             claims = await _asyncio.to_thread(_jp.claims_oder_none, k.get("authorization"))
         caller, quelle = (k.get("x-agent-name") or "").strip()[:64], "header"
+        # #4321: Ein gepruefter Dienstausweis (type=service) ist die Identitaet,
+        # nicht der frei waehlbare Kopf: Kostenbuch und Tagesgrenze buchen gleich.
+        if claims and str(claims.get("type") or "") == "service" and str(claims.get("sub") or "").strip():
+            caller, quelle = str(claims.get("sub")).strip()[:64], "jwt"
         if not caller and claims:
             caller = str(claims.get("sub") or "").strip()[:64]
             quelle = "jwt"
