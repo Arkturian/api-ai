@@ -254,8 +254,25 @@ class OpenAICostTracker:
                 )
         self._track_local(model, num_images, cost_usd=cost_usd)
 
+    def track_kosten(self, model: str, cost_usd: float, modality: str) -> None:
+        """Sprache (stt/tts) mit festem Betrag in denselben Monatstopf wie die Bilder
+        (neoit 29.11., ai/services/openai_sprache.py). Gleicher Weg wie track_image."""
+        if not cost_usd or cost_usd <= 0:
+            return
+        if self.master_url and self.shared_secret:
+            try:
+                self._post_to_master(model=model, num_images=1, cost_usd=cost_usd)
+                return
+            except Exception as e:
+                logger.error(f"openai_cost_tracker: master post failed ({e}); falling back to local")
+        try:
+            self._maybe_reload_from_file()      # Nachbar-Worker hat evtl. gebucht
+        except Exception:
+            pass
+        self._track_local(model, 1, cost_usd=cost_usd, modality=modality)
+
     def _track_local(self, model: str, num_images: int = 1,
-                     cost_usd: Optional[float] = None) -> None:
+                     cost_usd: Optional[float] = None, modality: str = "image") -> None:
         cost_usd, cost_eur = self._cost_for_call(model, num_images, cost_usd)
         if cost_usd <= 0:
             return
@@ -268,7 +285,7 @@ class OpenAICostTracker:
             self._usage_data["request_count"] += 1
             by_model = self._usage_data.setdefault("by_model", {})
             stats = by_model.setdefault(model, {
-                "modality": "image",
+                "modality": modality,
                 "request_count": 0,
                 "cost_usd": 0.0,
                 "cost_eur": 0.0,
@@ -279,7 +296,7 @@ class OpenAICostTracker:
             self._save_data()
             self._check_thresholds()
         logger.info(
-            f"OpenAI tracked: image/{model} = {cost_eur:.4f}EUR "
+            f"OpenAI tracked: {modality}/{model} = {cost_eur:.4f}EUR "
             f"(total: {self._usage_data['total_cost_eur']:.4f}EUR)"
         )
 

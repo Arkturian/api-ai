@@ -824,6 +824,9 @@ async def _transcribe_with_whisper(
     # #3958: Tagesgrenze eines Dienst-JWT, vor dem Anbieteraufruf.
     from ai.services import dienst_jwt as _dj
     _dj.transcribe_buchen(duration_seconds)
+    # Monatstopf des OpenAI-Schluessels (Bild + Sprache), vor dem Anbieter.
+    from ai.services import openai_sprache as _os
+    _os.tor()
     audio_buffer = io.BytesIO(data)
     audio_buffer.name = (base or "audio") + ext
 
@@ -865,14 +868,11 @@ async def _transcribe_with_whisper(
         }
 
     result = await client.audio.transcriptions.create(**kwargs)
-    # #4127: STT-Minuten ins Kostenbuch (bis hierher zaehlte sie niemand).
+    # #4127: STT-Minuten ins Kostenbuch, seit 29.11. auch in den Monatstopf.
     try:
-        from ai.services import kostenbuch as _kb
         _sek = duration_seconds if duration_seconds is not None else getattr(result, "duration", None)
         _min = float(_sek) / 60.0 if _sek is not None else 0.0
-        _kb.buchen(anbieter="openai_stt", art="geld", modell=model, minuten=_min,
-                   usd=_min * _OPENAI_STT_USD_JE_MIN.get(model, 0.006),
-                   genauigkeit="gezaehlt" if _sek is not None else "geschaetzt")
+        _os.stt_buchen(model, _min, "gezaehlt" if _sek is not None else "geschaetzt")
     except Exception:
         pass
 

@@ -89,9 +89,8 @@ def _openai():
 
 def _buchen(modell: str, minuten: float) -> None:
     try:
-        from ai.services import kostenbuch as kb
-        kb.buchen(anbieter="openai_stt", art="geld", modell=modell, minuten=minuten,
-                  usd=minuten * USD_JE_MIN, genauigkeit="gezaehlt")
+        from ai.services import openai_sprache
+        openai_sprache.stt_buchen(modell, minuten)
     except Exception:
         logger.exception("kostenbuch abschrift")
 
@@ -105,6 +104,8 @@ async def _whisper_woerter(mp3: bytes, sprache: Optional[str], vorgabe: Optional
         kw["language"] = sprache
     if vorgabe:
         kw["prompt"] = vorgabe
+    from ai.services import openai_sprache
+    openai_sprache.tor()
     erg = await _openai().audio.transcriptions.create(**kw)
     _buchen(WORT_MODELL, minuten)
     from fastapi.encoders import jsonable_encoder
@@ -148,6 +149,8 @@ async def _diarize(mp3: bytes, sprache: Optional[str], namen: list, referenzen: 
         kw["language"] = sprache
     if namen:
         kw["extra_body"] = {"known_speaker_names": namen, "known_speaker_references": referenzen}
+    from ai.services import openai_sprache
+    openai_sprache.tor()
     erg = await _openai().audio.transcriptions.create(**kw)
     _buchen(DIARIZE_MODELL, minuten)
     from fastapi.encoders import jsonable_encoder
@@ -426,6 +429,8 @@ async def abschrift_starten(req: AbschriftAnfrage, request: Request,
         raise HTTPException(status_code=403, detail={
             "error": "billing_noetig", "usd_je_minute": USD_JE_MIN * DURCHLAEUFE,
             "hinweis": "Zwei bezahlte STT-Durchläufe (Wörter und Sprecher). confirm_api_billing: true mitschicken."})
+    from ai.services import openai_sprache
+    openai_sprache.tor()                    # Monatstopf voll: 429 vor dem Job
     for s in req.sprecher_namen or []:
         if not (_REF_MIN_MS <= s.ende_ms - s.start_ms):
             raise HTTPException(status_code=422, detail={"error": "sprecher_referenz_zu_kurz", "name": s.name,

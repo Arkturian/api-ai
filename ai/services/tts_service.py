@@ -476,6 +476,9 @@ async def generate_openai_tts(text: str, config: OpenAITTSConfig) -> bytes:
     Generates audio from text using OpenAI's Text-to-Speech API.
     Handles long texts by chunking and concatenating the audio.
     """
+    # Monatstopf des OpenAI-Schluessels (Bild + Sprache), vor dem Anbieter (neoit 29.11.).
+    from ai.services import openai_sprache
+    openai_sprache.tor()
     try:
         client = AsyncOpenAI(api_key=os.getenv("OPENAI_API_KEY"))
         
@@ -491,7 +494,9 @@ async def generate_openai_tts(text: str, config: OpenAITTSConfig) -> bytes:
                 speed=config.speed,
                 response_format=config.output_format
             )
-            return await response.aread()
+            audio = await response.aread()
+            openai_sprache.tts_buchen(config.model, len(text_chunks[0]))
+            return audio
 
         # --- Handle multiple chunks ---
         print(f"--- OpenAI TTS: Text too long, processing in {len(text_chunks)} chunks.")
@@ -509,6 +514,7 @@ async def generate_openai_tts(text: str, config: OpenAITTSConfig) -> bytes:
             )
             chunk_path = temp_dir / f"chunk_{i}.{config.output_format}"
             response.stream_to_file(chunk_path)
+            openai_sprache.tts_buchen(config.model, len(chunk))
             audio_chunk_paths.append(chunk_path)
             print(f"--- OpenAI TTS: Generated chunk {i+1}/{len(text_chunks)}")
 
