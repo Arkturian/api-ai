@@ -11,7 +11,7 @@ Features:
 - Job cancellation support
 """
 
-from fastapi import APIRouter, Depends, Header, HTTPException
+from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 from typing import Optional, List, Dict, Any
@@ -75,13 +75,18 @@ def _status_pfad(req_id: str, endung: str) -> str:
 
 
 def _dialog_aufrufer(
+    request: Request,
     authorization: Optional[str] = Header(default=None),
     x_api_key: Optional[str] = Header(default=None, alias="X-API-KEY"),
 ) -> str:
-    """Wer ruft? Betreiber-Schluessel oder ein gepruefter JWT. Sonst 401."""
+    """Wer ruft? Betreiber-Schluessel, ein gepruefter JWT oder ein Dienst-JWT mit
+    ai:dialog (#4321, von der Middleware geprueft). Sonst 401."""
     erwartet = os.environ.get("REALTIME_GRANT_SERVICE_KEY", "")
     if erwartet and x_api_key and hmac.compare_digest(x_api_key, erwartet):
         return "betreiber"
+    dienst = getattr(request.state, "dienst", None)
+    if dienst and dienst.get("recht") == "ai:dialog":
+        return str(dienst.get("sub"))
     from ai.services import bild_verbrauch as bv
     claims = bv._claims_geprueft(authorization)
     name = bv.name_aus_claims(claims) if claims else None

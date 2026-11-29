@@ -3286,13 +3286,18 @@ async def gemini_cost_status(_: str = Depends(require_operator_key)):
 
 
 def _vision_aufrufer(
+    request: Request,
     authorization: Optional[str] = Header(default=None),
     x_api_key: Optional[str] = Header(default=None, alias="X-API-KEY"),
 ) -> str:
     """#2936: /ai/gemini/vision lud anonym beliebige Bytes oeffentlich in den
-    Storage. Jetzt nur mit Betreiber-Schluessel oder geprueftem JWT."""
+    Storage. Jetzt nur mit Betreiber-Schluessel, geprueftem JWT oder einem
+    Dienst-JWT mit ai:vision (#4321, die Middleware hat es geprueft)."""
     if _ist_betreiber(x_api_key):
         return "betreiber"
+    dienst = getattr(request.state, "dienst", None)
+    if dienst and dienst.get("recht") == "ai:vision":
+        return str(dienst.get("sub"))
     from ai.services import bild_verbrauch as bv
     claims = bv._claims_geprueft(authorization)
     name = bv.name_aus_claims(claims) if claims else None

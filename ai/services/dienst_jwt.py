@@ -12,6 +12,9 @@ bekommt fuer genau benannte Routen ein eigenes Recht, statt den geteilten
     POST /ai/tts/narrate (+/preview), GET /ai/tts/narrate/...        -> `ai:tts:narrate` (#4257)
     GET  /ai/audio/abschrift/...   -> `ai:transcribe`
     POST /ai/audio/fassung, GET /ai/audio/fassung/... -> `ai:transcribe` (A6)
+    POST /ai/claude, POST /ai/gemini -> `ai:text` (#4321, knowledge-api auf Instanzen)
+    POST /ai/gemini/vision         -> `ai:vision` (#4321)
+    /ai/dialog/* (start, status, cancel, tempchunk, clear_temp) -> `ai:dialog` (#4321)
 
 Regeln (fail-closed):
 - Geprueft wird mit agentos_jwt (JWKS der auth-api, RS256, kid, Aussteller,
@@ -21,7 +24,9 @@ Regeln (fail-closed):
 - Ein Dienst-JWT mit einem dieser Rechte ist auf seine Routen begrenzt: an jeder
   anderen /ai/-Route 403, auch wenn das Tor dort sonst offen waere.
 - Ein Dienst-JWT ohne das Recht der Route: 403.
-- Der Mandant des Tokens muss in DIENST_JWT_MANDANTEN stehen (Vorgabe arkturian).
+- Der Mandant des Tokens muss in DIENST_JWT_MANDANTEN stehen. Ohne Eintrag gilt der
+  Mandant der Instanz (BETREIBER_MANDANT, sonst arkturian): ein Dienst der eigenen
+  Instanz braucht keinen Rollout-Wert (#4321).
 - Tagesgrenzen je Dienst (DIENST_TAGESGRENZEN, JSON): Audiominuten fuer
   transcribe, Anfragen fuer chatgpt. Gebucht wird vor dem Anbieteraufruf.
 - `confirm_api_billing` bleibt unveraendert in den Routen.
@@ -53,7 +58,11 @@ RECHT_TRANSCRIBE = "ai:transcribe"
 RECHT_CHATGPT = "ai:chatgpt"
 RECHT_REALTIME = "ai:realtime"          # #4257 (service:tschepp-voice-token)
 RECHT_NARRATE = "ai:tts:narrate"        # #4257 (service:tschepp-redaktion)
-DIENST_RECHTE = frozenset({RECHT_TRANSCRIBE, RECHT_CHATGPT, RECHT_REALTIME, RECHT_NARRATE})
+RECHT_TEXT = "ai:text"                  # #4321 (service:knowledge-api): /ai/claude, /ai/gemini
+RECHT_VISION = "ai:vision"              # #4321: /ai/gemini/vision
+RECHT_DIALOG = "ai:dialog"              # #4321: /ai/dialog/*
+DIENST_RECHTE = frozenset({RECHT_TRANSCRIBE, RECHT_CHATGPT, RECHT_REALTIME, RECHT_NARRATE,
+                           RECHT_TEXT, RECHT_VISION, RECHT_DIALOG})
 
 # Statische Geschwister von /ai/chatgpt/{request_id}, die keine Kennung sind.
 _CHATGPT_KEINE_KENNUNG = frozenset({"cost-status"})
@@ -61,7 +70,18 @@ _CHATGPT_KEINE_KENNUNG = frozenset({"cost-status"})
 VORGABE_GRENZEN = {"transcribe_minuten": 120, "chatgpt_anfragen": 200,
                    # #4257: Realtime je Dienst eigenes Budget (EUR/Tag, Parallel-Sitzungen),
                    # Vertonung in ElevenLabs-Zeichen je Tag.
-                   "realtime_eur": 3.0, "realtime_parallel": 2, "narrate_zeichen": 3000}
+                   "realtime_eur": 3.0, "realtime_parallel": 2, "narrate_zeichen": 3000,
+                   # #4321: Text und Vision laufen über Abos (kein Geld), Dialog vertont.
+                   "text_anfragen": 500, "vision_anfragen": 300, "dialog_starts": 50}
+
+_DIALOG_ROUTEN = {("POST", "/ai/dialog/start"), ("GET", "/ai/dialog/status"), ("POST", "/ai/dialog/cancel"),
+                  ("GET", "/ai/dialog/tempchunk"), ("POST", "/ai/dialog/clear_temp")}
+# Routen, die vor #4321 keinen Dienst-Weg hatten: Dienst-JWTs ohne jedes ai:-Recht
+# laufen dort weiter über den bisherigen Weg (Schlüssel, Herkunft), statt 403.
+_OHNE_AI_RECHT_UNVERAENDERT = frozenset({RECHT_TEXT, RECHT_VISION, RECHT_DIALOG})
+# Je Recht: (Zähler, POST-Pfade, die zählen). Statusabfragen zählen nicht.
+_ZAEHLER = {RECHT_CHATGPT: ("chatgpt_anfragen", None), RECHT_TEXT: ("text_anfragen", None),
+            RECHT_VISION: ("vision_anfragen", None), RECHT_DIALOG: ("dialog_starts", {"/ai/dialog/start"})}
 
 _REALTIME_ROUTEN = ("/ai/realtime/token", "/ai/realtime/usage",
                     "/ai/realtime/session/heartbeat", "/ai/realtime/session/end")
@@ -103,6 +123,12 @@ def recht_fuer(methode: str, pfad: str) -> Optional[str]:
         return RECHT_NARRATE
     if methode == "GET" and pfad.startswith("/ai/tts/narrate/"):
         return RECHT_NARRATE
+    if methode == "POST" and pfad in ("/ai/claude", "/ai/gemini"):
+        return RECHT_TEXT
+    if methode == "POST" and pfad == "/ai/gemini/vision":
+        return RECHT_VISION
+    if (methode, pfad) in _DIALOG_ROUTEN:
+        return RECHT_DIALOG
     if methode == "POST" and pfad == "/ai/chatgpt":
         return RECHT_CHATGPT
     if methode == "GET" and pfad.startswith("/ai/chatgpt/"):
@@ -136,7 +162,7 @@ def _rechte(claims: dict) -> frozenset:
 
 
 def _mandanten() -> frozenset:
-    roh = os.getenv("DIENST_JWT_MANDANTEN") or "arkturian"
+    roh = os.getenv("DIENST_JWT_MANDANTEN") or os.getenv("BETREIBER_MANDANT") or "arkturian"
     return frozenset(t.strip() for t in roh.split(",") if t.strip())
 
 
@@ -161,6 +187,8 @@ def entscheiden(methode: str, pfad: str, authorization: Optional[str]) -> Option
     roh_rechte = _rechte(roh) & DIENST_RECHTE
     if soll is None and not roh_rechte:
         return None      # anderer Dienst (z. B. storage-api an /ai/jev): unveraendert
+    if soll in _OHNE_AI_RECHT_UNVERAENDERT and not roh_rechte:
+        return None      # #4321: Dienste ohne ai:-Recht rufen Text/Vision/Dialog wie bisher
 
     from ai.services import jwt_pruefung
     claims = jwt_pruefung.pruefen(authorization)     # 401 ungueltig, 503 nicht pruefbar
@@ -265,9 +293,12 @@ def buchen(sub: str, feld: str, menge: float, grenze: float) -> dict:
 
 
 def vor_aufruf(erg: dict, methode: str, pfad: str) -> None:
-    """Grenze fuer chatgpt je Anfrage (POST), vor dem Rumpf. Statusabfragen zaehlen nicht."""
-    if erg.get("recht") == RECHT_CHATGPT and (methode or "").upper() == "POST":
-        buchen(erg["sub"], "chatgpt_anfragen", 1, grenzen(erg["sub"])["chatgpt_anfragen"])
+    """Grenze je Anfrage (POST) fuer chatgpt, Text, Vision und Dialog-Start, vor dem Rumpf.
+    Statusabfragen zaehlen nicht."""
+    z = _ZAEHLER.get(erg.get("recht"))
+    if not z or (methode or "").upper() != "POST" or (z[1] is not None and pfad not in z[1]):
+        return
+    buchen(erg["sub"], z[0], 1, grenzen(erg["sub"])[z[0]])
 
 
 def narrate_buchen(zeichen: int) -> None:

@@ -157,11 +157,18 @@ def test_chatgpt_mit_dienst_jwt(client, chatgpt):
 
 
 @pytest.mark.parametrize("pfad", ["/ai/genimage", "/ai/tts", "/ai/jev", "/ai/decisions",
-                                  "/ai/claude", "/ai/kette", "/ai/openai/chat"])
+                                  "/ai/kette", "/ai/openai/chat"])
 def test_dasselbe_token_an_anderen_routen_403(client, pfad):
     r = client.post(pfad, headers=_kopf(_token()), json={"prompt": "x"})
     assert r.status_code == 403, (pfad, r.text)
     assert r.json()["detail"]["error"] == "dienst_route_nicht_freigegeben"
+
+
+@pytest.mark.parametrize("pfad", ["/ai/claude", "/ai/gemini"])
+def test_dasselbe_token_an_text_routen_403(client, pfad):
+    r = client.post(pfad, headers=_kopf(_token()), json={"prompt": "x"})
+    assert r.status_code == 403, (pfad, r.text)
+    assert r.json()["detail"] == {"error": "dienst_recht_fehlt", "required": "ai:text"}
 
 
 def test_dasselbe_token_an_cost_status_403(client):
