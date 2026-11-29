@@ -156,7 +156,7 @@ def test_chatgpt_mit_dienst_jwt(client, chatgpt):
     assert len(chatgpt) == 1
 
 
-@pytest.mark.parametrize("pfad", ["/ai/genimage", "/ai/tts", "/ai/decisions", "/ai/openai/chat"])
+@pytest.mark.parametrize("pfad", ["/ai/genimage", "/ai/tts", "/ai/openai/chat"])
 def test_dasselbe_token_an_anderen_routen_403(client, pfad):
     r = client.post(pfad, headers=_kopf(_token()), json={"prompt": "x"})
     assert r.status_code == 403, (pfad, r.text)
@@ -164,9 +164,10 @@ def test_dasselbe_token_an_anderen_routen_403(client, pfad):
 
 
 @pytest.mark.parametrize("pfad,recht", [("/ai/claude", "ai:text"), ("/ai/gemini", "ai:text"),
-                                        ("/ai/kette", "ai:text"), ("/ai/jev", "ai:jev")])
+                                        ("/ai/kette", "ai:text"), ("/ai/jev", "ai:jev"),
+                                        ("/ai/decisions", "ai:decisions")])
 def test_dasselbe_token_an_routen_mit_eigenem_recht_403(client, pfad, recht):
-    """Seit #4321/#4279 haben diese Routen ein eigenes Recht: weiter 403, jetzt benannt."""
+    """Seit #4321/#4279/#4383 haben diese Routen ein eigenes Recht: weiter 403, jetzt benannt."""
     r = client.post(pfad, headers=_kopf(_token()), json={"prompt": "x"})
     assert r.status_code == 403, (pfad, r.text)
     assert r.json()["detail"] == {"error": "dienst_recht_fehlt", "required": recht}

@@ -17,7 +17,7 @@ def test_recht_fuer_project_api_routen():
     assert dj.recht_fuer("POST", "/ai/kette") == "ai:text"
     assert dj.recht_fuer("POST", "/ai/verarbeitung") == "ai:verarbeitung"
     assert dj.recht_fuer("POST", "/ai/jev") == "ai:jev"
-    assert dj.recht_fuer("POST", "/ai/decisions") is None
+    assert dj.recht_fuer("POST", "/ai/decisions") == "ai:decisions"   # #4383
     assert dj.recht_fuer("GET", "/ai/urteil/stand") is None
 
 

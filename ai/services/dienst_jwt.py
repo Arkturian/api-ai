@@ -34,8 +34,9 @@ Regeln (fail-closed):
   transcribe, Anfragen fuer chatgpt. Gebucht wird vor dem Anbieteraufruf.
 - `confirm_api_billing` bleibt unveraendert in den Routen.
 
-Dienst-JWTs ohne eines dieser Rechte (storage-api, tools-api,
-conversation-api an /ai/jev und /ai/decisions) aendern nichts an ihrem Weg.
+Dienst-JWTs ohne eines dieser Rechte (tools-api, conversation-api an /ai/jev und
+/ai/decisions) aendern nichts an ihrem Weg. Wer eines traegt (storage-api: ai:jev und
+ai:decisions), braucht fuer jede Route das passende Recht (#4383).
 
 Protokolliert werden sub, Route und Grund, nie das Token.
 """
@@ -66,8 +67,10 @@ RECHT_VISION = "ai:vision"              # #4321: /ai/gemini/vision
 RECHT_DIALOG = "ai:dialog"              # #4321: /ai/dialog/*
 RECHT_VERARBEITUNG = "ai:verarbeitung"  # #4279 (service:project-api auf Instanzen)
 RECHT_JEV = "ai:jev"                    # #4279
+RECHT_DECISIONS = "ai:decisions"        # #4383 (service:storage-api, Missbrauchspruefung)
 DIENST_RECHTE = frozenset({RECHT_TRANSCRIBE, RECHT_CHATGPT, RECHT_REALTIME, RECHT_NARRATE,
-                           RECHT_TEXT, RECHT_VISION, RECHT_DIALOG, RECHT_VERARBEITUNG, RECHT_JEV})
+                           RECHT_TEXT, RECHT_VISION, RECHT_DIALOG, RECHT_VERARBEITUNG, RECHT_JEV,
+                           RECHT_DECISIONS})
 
 # Statische Geschwister von /ai/chatgpt/{request_id}, die keine Kennung sind.
 _CHATGPT_KEINE_KENNUNG = frozenset({"cost-status"})
@@ -85,7 +88,10 @@ _DIALOG_ROUTEN = {("POST", "/ai/dialog/start"), ("GET", "/ai/dialog/status"), ("
                   ("GET", "/ai/dialog/tempchunk"), ("POST", "/ai/dialog/clear_temp")}
 # Routen, die vor #4321 keinen Dienst-Weg hatten: Dienst-JWTs ohne jedes ai:-Recht
 # laufen dort weiter über den bisherigen Weg (Schlüssel, Herkunft), statt 403.
-_OHNE_AI_RECHT_UNVERAENDERT = frozenset({RECHT_TEXT, RECHT_VISION, RECHT_DIALOG, RECHT_VERARBEITUNG, RECHT_JEV})
+_OHNE_AI_RECHT_UNVERAENDERT = frozenset({RECHT_TEXT, RECHT_VISION, RECHT_DIALOG, RECHT_VERARBEITUNG, RECHT_JEV,
+                                         RECHT_DECISIONS})
+# /ai/decisions hat keinen Zaehler hier: Grenze je Host und Kennung in decisions_service
+# (DECISIONS_DAILY_MAX_USD / _REQUESTS), wie vor #4279.
 # Je Recht: (Zähler, POST-Pfade, die zählen). Statusabfragen zählen nicht.
 _ZAEHLER = {RECHT_CHATGPT: ("chatgpt_anfragen", None), RECHT_TEXT: ("text_anfragen", None),
             RECHT_VISION: ("vision_anfragen", None), RECHT_DIALOG: ("dialog_starts", {"/ai/dialog/start"}),
@@ -137,6 +143,12 @@ def recht_fuer(methode: str, pfad: str) -> Optional[str]:
         return RECHT_VERARBEITUNG
     if methode == "POST" and pfad == "/ai/jev":
         return RECHT_JEV
+    # #4383: Ein Token mit ai:jev ist seit #4279 auf seine Routen begrenzt. storage-api traegt
+    # ai:jev und ai:decisions; ohne diese Zuordnung lief /ai/decisions auf 403.
+    if methode == "POST" and pfad == "/ai/decisions":
+        return RECHT_DECISIONS
+    if methode == "GET" and pfad == "/ai/decisions/cost-status":
+        return RECHT_DECISIONS
     if methode == "POST" and pfad == "/ai/gemini/vision":
         return RECHT_VISION
     if (methode, pfad) in _DIALOG_ROUTEN:
