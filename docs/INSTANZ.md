@@ -1,0 +1,98 @@
+# api-ai: Instanz
+
+## Zweck
+
+api-ai ist die KI-Schicht der Föderation. Sie bietet Text, Vision, Bild, Video, 3D, Sprache (TTS, STT, Realtime), Jev-Urteile und die Safety-Prüfung der storage-api. Bezahlte Wege prüft sie vorab, bucht sie je Aufrufer im Kostenbuch und legt die Ergebnisse im Storage ab.
+
+Kundeninstanzen mit eigener auth-api beschreibt `TENANT.md`. Diese Datei gilt für die Knoten des Betreibers.
+
+## Knoten
+
+| Knoten | Code | Dienst | Port | Benutzer | Ausrollen |
+|---|---|---|---|---|---|
+| arkserver (Kern) | `/var/www/api-ai.arkturian.com` (Archiv) | `api-ai` | 127.0.0.1:8000 | `apiai` (Drop-in `zzz-apiai.conf`) | `deploy-arkserver.yml` |
+| oneal (aiserver) | `/var/code/api-ai` (git) | api-ai | 127.0.0.1:8003 | `gsgbot` | `deploy.yml`, Job `deploy-aiserver` (`ENABLE_AISERVER_DEPLOY`) |
+| arkturian | — | — | — | — | aus seit 14.11. (`ENABLE_ARKTURIAN_DEPLOY=false`, #2935) |
+
+Ausgerollt wird nur über `./devops release` (dev → main → Actions). Ein Push auf main bedient alle eingeschalteten Knoten.
+
+## Abhängigkeiten
+
+- **storage-api:** Ablage der Ergebnisse (`STORAGE_API_URL`). Für die Safety-Prüfung ruft der Worker der storage-api api-ai auf demselben Host mit lokalen Dateipfaden auf (siehe `VISION_LOKALE_WURZELN`).
+- **auth-api:** prüft JWTs (Dienst-JWT, Agenten-JWT) und stellt den Realtime-Tausch aus.
+- **Config-API:** Schnappschuss `schnappschuss-api-ai.json`, siehe unten.
+- **CLIs mit Abo-Anmeldung:** codex (als `CODEX_RUN_AS_USER`) und agy (als `AGY_RUN_AS_USER`). Text und Vision laufen über diese Abos. Fehlen die Anmeldungen, gibt es diese Wege auf dem Knoten nicht.
+- **Anbieter mit Schlüssel:** OpenAI (TTS, STT, Realtime, Bild), ElevenLabs, MiniMax, Kling, Tencent Hunyuan, TypeSafe/Jev, useapi (Flow). Auf oneal sind alle Anbieterschlüssel leer.
+
+## Konfiguration
+
+Quelle je Wert. Geheimnisse stehen hier nur mit Namen.
+
+| Wert | Quelle |
+|---|---|
+| `ton.modus` und weitere gemeinsame Parameter | Config-API, Datei `<API_STATE_DIR>/config-fakten/schnappschuss-api-ai.json` (ohne `API_STATE_DIR`: `/var/lib/api-ai/...`; `AGENTOS_CONFIG_DATEI` geht vor). Fehlt sie, gilt die Umgebung. |
+| KI-Wege (`KI_KETTE`, `KI_VERARBEITUNG`, `CLAUDE_ROUTE`) | systemd-Drop-ins am Kern (`ki-kette.conf`, `verarbeitung.conf`, `claude-route.conf`) |
+| Budgets und Deckel (`OPENAI_REALTIME_MONTHLY_BUDGET_EUR`, `GEMINI_MONTHLY_BUDGET_EUR`, `ELEVENLABS_MONTHLY_CHAR_CAP`, `REALTIME_SESSION_BUDGET_EUR*`) | Drop-ins (`shared_counter.conf`, `elevenlabs_cap.conf`, `realtime-session-budget.conf`) |
+| Port, Arbeitsverzeichnis, Worker | Unit `api-ai.service` |
+| Kostenzähler und Auftragsdateien | `COST_TRACKER_DATA_DIR`, Vorgabe `/var/lib/api-ai` |
+| `VISION_LOKALE_WURZELN` | Umgebung des Knotens, siehe unten |
+| CLI-Homes (`CODEX_HOME`, `CLI_HOME`, `CLAUDE_CONFIG_DIR`, `HOME`) | Drop-ins `codex_home.conf`, `cli_home.conf`, `zzz-apiai.conf` |
+| Geheimnisse | `/etc/api-ai/secrets.env` (`00-secrets.conf`), `/etc/api-ai/dienst-ausweis.env`, `/etc/api-ai/typesafe.env`, `/etc/api-ai/useapi.env`, `.env` im Code-Ordner (`env-file.conf`) |
+
+### `VISION_LOKALE_WURZELN`
+
+api-ai nimmt lokale Dateipfade (`image_paths`) nur von 127.0.0.1 an, ohne `X-Real-IP` und ohne `X-Forwarded-For`, und nur unter diesen Wurzeln. Beide Seiten werden per `realpath` aufgelöst, Symlinks stören also nicht. Ein Pfad außerhalb ergibt 422 `local_path_rejected` / `path_outside_allowed_roots`.
+
+- Die Vorgabe `/mnt/backup-disk/,/tmp/,/var/tmp/` entspricht dem Kern.
+- **Jeder Knoten, dessen storage-api ihre Uploads anderswo ablegt, muss den Ordner hier nennen.** Sonst scheitert jede Safety- und Vision-Prüfung der storage-api. Das fällt nur auf, wenn jemand `ai_mode` setzt. Auf oneal war das vom 25.08. bis zum 30.11. so (#4439).
+
+| Knoten | Wert | Ort |
+|---|---|---|
+| arkserver | `/mnt/backup-disk/,/tmp/,/var/tmp/,/var/lib/storage-api-ai/` | Drop-in `vision-wurzeln.conf` |
+| oneal | `/var/lib/storage-api/uploads/,/tmp/,/var/tmp/` | `/var/code/api-ai/.env` (seit 30.11., OnealServ) |
+
+`VISION_LOKAL_MAX_MB` (Vorgabe 500) begrenzt die Dateigröße.
+
+## Einrichten
+
+1. Den Code über den Deploy-Job ausrollen, nicht von Hand kopieren.
+2. venv anlegen und `pip install -r requirements.txt`.
+3. Unit und Drop-ins anlegen, Geheimnisdateien mit 0600 ablegen.
+4. `VISION_LOKALE_WURZELN` auf den Upload-Ordner der lokalen storage-api setzen.
+5. CLI-Anmeldungen (codex, agy) für den Dienstbenutzer einrichten. Das macht ein Mensch, nie der Agent selbst.
+6. Den Dienst starten und prüfen wie unten.
+
+## Prüfen
+
+```bash
+# Dienst lebt (Kern 8000, oneal 8003)
+curl -fsS http://127.0.0.1:8000/health
+#   Felder: status, version, clis (u. a. clis.codex), providers, realtime_auth, faehigkeiten
+
+# Umgebung im LAUFENDEN Prozess, nicht in der Datei
+PID=$(systemctl show -p MainPID --value api-ai)
+sudo tr '\0' '\n' < /proc/$PID/environ | grep -E '^VISION_LOKALE_WURZELN='
+
+# Wurzelprüfung ohne Modellaufruf: ein Pfad außerhalb muss 422 geben
+curl -s -X POST http://127.0.0.1:8000/ai/chatgpt -H 'Content-Type: application/json' \
+     -d '{"prompt":"x","image_paths":["/etc/hostname"]}'
+#   erwartet: local_path_rejected
+```
+
+Die Isolationsprobe für Kundeninstanzen steht in `TENANT.md`.
+
+## Rückweg
+
+- **Code:** Der Deploy-Job legt vor jedem Ausrollen eine Sicherung `/var/backups/api-ai-<Zeitstempel>` an und hält die letzten fünf. Zurück geht es mit `BACKUP_PREFIX=api-ai ./devops rollback` (`.devops/rollback.sh`). Ohne die Variable sucht das Skript nach `arkturian-ai-api-*` und findet nichts. Danach Health prüfen. Der übliche Weg bleibt ein Revert-Commit über `./devops release`.
+- **Umgebung:** die geänderte Zeile bzw. den Drop-in zurücknehmen, `systemctl daemon-reload` bei Drop-ins, dann neu starten und Health prüfen.
+
+Zuletzt geprobt:
+- `VISION_LOKALE_WURZELN` auf oneal: am 30.11.2026, zurück um 11:05:29Z und wieder vor um 11:05:33Z, beide Male Health 200 (OnealServ, #4439).
+- Code-Rückweg über `./devops rollback`: noch nicht geprobt.
+
+## Bekannte Grenzen
+
+- Die Knoten haben verschiedene Layouts (Code-Pfad, Port, Benutzer, Upload-Ordner). Eine Vorgabe im Code passt nur zum Kern.
+- Text und Vision hängen an Abo-Anmeldungen der CLIs. Laufen sie ab, scheitern die Wege mit 502, bis ein Mensch neu anmeldet.
+- Die Auftragsdateien unter `/var/lib/api-ai/narrate_jobs` werden noch nicht aufgeräumt (#4410).
+- Auf arkturian wird seit 14.11. nicht mehr ausgerollt. Ein Dienst dort hat einen alten Stand.
