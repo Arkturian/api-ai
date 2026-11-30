@@ -101,6 +101,7 @@ Zuletzt geprobt:
   - Zurück auf `api-ai-20261129-195200`, den Stand vor 326d587: Start 11:11:22Z, Health grün 11:11:57Z.
   - Wieder vor: Start 11:12:07Z, Health grün 11:12:15Z.
   - `.env` war danach unverändert (Hash und Rechte root 600).
+- Code-Rückweg am Kern für #4468 (2b0d7c4): am 30.11.2026 zurück 14:46:52Z, Health grün 14:46:59Z (ohne `transcribe`); wieder vor 14:47:07Z, Health grün 14:47:14Z (`transcribe.faehig: true`).
 - Code-Rückweg auf oneal: noch nicht geprobt.
 
 ## Bekannte Grenzen
