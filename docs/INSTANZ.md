@@ -83,16 +83,28 @@ Die Isolationsprobe für Kundeninstanzen steht in `TENANT.md`.
 
 ## Rückweg
 
-- **Code:** Der Deploy-Job legt vor jedem Ausrollen eine Sicherung `/var/backups/api-ai-<Zeitstempel>` an und hält die letzten fünf. Zurück geht es mit `BACKUP_PREFIX=api-ai ./devops rollback` (`.devops/rollback.sh`). Ohne die Variable sucht das Skript nach `arkturian-ai-api-*` und findet nichts. Danach Health prüfen. Der übliche Weg bleibt ein Revert-Commit über `./devops release`.
+- **Code:** Der Deploy-Job legt vor jedem Ausrollen eine Sicherung `/var/backups/api-ai-<Zeitstempel>` an und hält die letzten fünf. Der übliche Weg bleibt ein Revert-Commit über `./devops release`. Am Host geht es so:
+
+  ```bash
+  sudo .devops/rollback.sh --latest --yes              # oder --backup <name> --yes
+  sudo .devops/rollback.sh --backup api-ai-pre-rollback-<zeit> --yes   # wieder vor
+  ```
+
+  Das Skript stellt nur den Code her: `.env`, venv und `__pycache__` bleiben, wie sie sind. Den aktuellen Stand sichert es vorher als `api-ai-pre-rollback-<zeit>`, ohne `.env`. Danach startet es den Dienst neu und wartet auf `/health`. Ist der nach 60 s nicht grün, endet es mit Exit 3.
 - **Umgebung:** die geänderte Zeile bzw. den Drop-in zurücknehmen, `systemctl daemon-reload` bei Drop-ins, dann neu starten und Health prüfen.
 
 Zuletzt geprobt:
 - `VISION_LOKALE_WURZELN` auf oneal: am 30.11.2026, zurück um 11:05:29Z und wieder vor um 11:05:33Z, beide Male Health 200 (OnealServ, #4439).
-- Code-Rückweg über `./devops rollback`: noch nicht geprobt.
+- Code-Rückweg am Kern: am 30.11.2026 mit `rollback.sh` (#4441).
+  - Zurück auf `api-ai-20261129-195200`, den Stand vor 326d587: Start 11:11:22Z, Health grün 11:11:57Z.
+  - Wieder vor: Start 11:12:07Z, Health grün 11:12:15Z.
+  - `.env` war danach unverändert (Hash und Rechte root 600).
+- Code-Rückweg auf oneal: noch nicht geprobt.
 
 ## Bekannte Grenzen
 
 - Die Knoten haben verschiedene Layouts (Code-Pfad, Port, Benutzer, Upload-Ordner). Eine Vorgabe im Code passt nur zum Kern.
 - Text und Vision hängen an Abo-Anmeldungen der CLIs. Laufen sie ab, scheitern die Wege mit 502, bis ein Mensch neu anmeldet.
 - Die Auftragsdateien unter `/var/lib/api-ai/narrate_jobs` werden noch nicht aufgeräumt (#4410).
+- Der Deploy-Job entpackt nur und löscht nichts. Dateien, die im Repo längst fehlen, bleiben im Serving-Ordner liegen, etwa `ai/routes/cost_routes.py` und `ai/services/cost_service.py` am Kern (Stand 30.11.).
 - Auf arkturian wird seit 14.11. nicht mehr ausgerollt. Ein Dienst dort hat einen alten Stand.
