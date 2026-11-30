@@ -729,6 +729,17 @@ def _realtime_faehigkeiten() -> list:
         return []
 
 
+def _transkription_zustand() -> dict:
+    """Wie _realtime_faehigkeiten: faellt die Pruefung aus, meldet /health
+    "nicht faehig" mit Grund, statt selbst zu scheitern oder "faehig" zu raten."""
+    try:
+        from ai.services import transkription_bereit
+        return transkription_bereit.zustand()
+    except Exception as exc:
+        logger.warning(f"transcribe-Zustand nicht pruefbar: {exc}")
+        return {"faehig": False, "grund": "nicht_pruefbar", "fehlt": []}
+
+
 @app.get("/health")
 def health_check():
     """Health check endpoint"""
@@ -747,6 +758,9 @@ def health_check():
         "realtime_auth": auth_konfig.zustand(),
         # #4127: Menuepunkt im Portal nur, wo es den Pfad gibt (CloudV2).
         "faehigkeiten": ["kosten"],
+        # #4468: ohne ffprobe/ffmpeg kein Diktat; die cloud-api blendet
+        # danach das Mikrofon aus.
+        "transcribe": _transkription_zustand(),
     }
 
 @app.get("/ai/wege", dependencies=[Depends(_ag.betreiber_oder_instanz)])

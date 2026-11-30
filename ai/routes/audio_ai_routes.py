@@ -554,6 +554,9 @@ async def transcribe_audio(
       signature: 403 private_media.
     """
     try:
+        # #4468: ohne ffprobe/ffmpeg nicht raten und weiterreichen, 503.
+        from ai.services import transkription_bereit
+        transkription_bereit.pruefen()
         # #3980: OpenAI-STT ist bezahlt. Vor jedem Abruf und Anbieteraufruf.
         stt_hinweis = None
         if not model.startswith("gemini"):

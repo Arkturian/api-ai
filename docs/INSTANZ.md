@@ -22,6 +22,7 @@ Ausgerollt wird nur über `./devops release` (dev → main → Actions). Ein Pus
 - **auth-api:** prüft JWTs (Dienst-JWT, Agenten-JWT) und stellt den Realtime-Tausch aus.
 - **Config-API:** Schnappschuss `schnappschuss-api-ai.json`, siehe unten.
 - **CLIs mit Abo-Anmeldung:** codex (als `CODEX_RUN_AS_USER`) und agy (als `AGY_RUN_AS_USER`). Text und Vision laufen über diese Abos. Fehlen die Anmeldungen, gibt es diese Wege auf dem Knoten nicht.
+- **ffmpeg und ffprobe** im PATH des Dienstes: Transkription (Format, Umwandlung, Dauer), TTS, Mischen, Abschrift. Fehlen sie, meldet `/health` → `transcribe.faehig: false` mit `grund: ffmpeg_fehlt`, und `/ai/transcribe` antwortet 503 `transcribe_nicht_bereit` (#4468). Die cloud-api blendet danach das Mikrofon aus.
 - **Anbieter mit Schlüssel:** OpenAI (TTS, STT, Realtime, Bild), ElevenLabs, MiniMax, Kling, Tencent Hunyuan, TypeSafe/Jev, useapi (Flow). Auf oneal sind alle Anbieterschlüssel leer.
 
 ## Konfiguration
@@ -56,7 +57,7 @@ api-ai nimmt lokale Dateipfade (`image_paths`) nur von 127.0.0.1 an, ohne `X-Rea
 ## Einrichten
 
 1. Den Code über den Deploy-Job ausrollen, nicht von Hand kopieren.
-2. venv anlegen und `pip install -r requirements.txt`.
+2. venv anlegen und `pip install -r requirements.txt`. `ffmpeg` (mit `ffprobe`) als Systempaket installieren.
 3. Unit und Drop-ins anlegen, Geheimnisdateien mit 0600 ablegen.
 4. `VISION_LOKALE_WURZELN` auf den Upload-Ordner der lokalen storage-api setzen.
 5. CLI-Anmeldungen (codex, agy) für den Dienstbenutzer einrichten. Das macht ein Mensch, nie der Agent selbst.
@@ -67,7 +68,8 @@ api-ai nimmt lokale Dateipfade (`image_paths`) nur von 127.0.0.1 an, ohne `X-Rea
 ```bash
 # Dienst lebt (Kern 8000, oneal 8003)
 curl -fsS http://127.0.0.1:8000/health
-#   Felder: status, version, clis (u. a. clis.codex), providers, realtime_auth, faehigkeiten
+#   Felder: status, version, clis (u. a. clis.codex), providers, realtime_auth, faehigkeiten,
+#   transcribe {faehig, grund (ffmpeg_fehlt | anbieter_fehlt | nicht_pruefbar), fehlt}
 
 # Umgebung im LAUFENDEN Prozess, nicht in der Datei
 PID=$(systemctl show -p MainPID --value api-ai)
