@@ -34,6 +34,7 @@ Quelle je Wert. Geheimnisse stehen hier nur mit Namen.
 | `ton.modus` und weitere gemeinsame Parameter | Config-API, Datei `<API_STATE_DIR>/config-fakten/schnappschuss-api-ai.json` (ohne `API_STATE_DIR`: `/var/lib/api-ai/...`; `AGENTOS_CONFIG_DATEI` geht vor). Fehlt sie, gilt die Umgebung. |
 | KI-Wege (`KI_KETTE`, `KI_VERARBEITUNG`, `CLAUDE_ROUTE`) | systemd-Drop-ins am Kern (`ki-kette.conf`, `verarbeitung.conf`, `claude-route.conf`) |
 | Budgets und Deckel (`OPENAI_REALTIME_MONTHLY_BUDGET_EUR`, `GEMINI_MONTHLY_BUDGET_EUR`, `ELEVENLABS_MONTHLY_CHAR_CAP`, `REALTIME_SESSION_BUDGET_EUR*`) | Drop-ins (`shared_counter.conf`, `elevenlabs_cap.conf`, `realtime-session-budget.conf`) |
+| Sperre für Kunden-Mandanten (`MANDANT_WEGE` = aus / beobachten / an, Vorgabe beobachten) | Drop-in `mandant-wege.conf`; am Kern seit 01.12.2026 `an` (I5, Alex), auf den Kundeninstanzen nicht gesetzt, also `beobachten`. Pool-Deckel je Mandant und Dienst `MANDANT_POOL_TAG` (Vorgabe bild 50, video 10, sonst 200) |
 | Port, Arbeitsverzeichnis, Worker | Unit `api-ai.service` |
 | Kostenzähler und Auftragsdateien | `COST_TRACKER_DATA_DIR`, Vorgabe `/var/lib/api-ai` |
 | `VISION_LOKALE_WURZELN` | Umgebung des Knotens, siehe unten |
@@ -103,6 +104,7 @@ Zuletzt geprobt:
   - `.env` war danach unverändert (Hash und Rechte root 600).
 - Code-Rückweg am Kern für #4468 (2b0d7c4): am 30.11.2026 zurück 14:46:52Z, Health grün 14:46:59Z (ohne `transcribe`); wieder vor 14:47:07Z, Health grün 14:47:14Z (`transcribe.faehig: true`).
 - Code-Rückweg auf oneal: noch nicht geprobt.
+- `MANDANT_WEGE` am Kern: an seit 01.12.2026 09:57:54Z, Health 200. Rückweg (Drop-in löschen, daemon-reload, restart): noch nicht geprobt. Der Rückweg-Zustand `beobachten` lief vom 27.11. bis 01.12. ohne Befund; die Probe mit zwei Neustarts folgt in einer ruhigen Minute (#4462), weil am 01.12. laufend agy-Aufrufe im Dienst waren und schon der Neustart um 09:57:53Z einen `/ai/gemini`-Aufruf mit 502 abgebrochen hat.
 
 ## Bekannte Grenzen
 
@@ -110,4 +112,6 @@ Zuletzt geprobt:
 - Text und Vision hängen an Abo-Anmeldungen der CLIs. Laufen sie ab, scheitern die Wege mit 502, bis ein Mensch neu anmeldet.
 - Die Auftragsdateien unter `/var/lib/api-ai/narrate_jobs` werden noch nicht aufgeräumt (#4410).
 - Der Deploy-Job entpackt nur und löscht nichts. Dateien, die im Repo längst fehlen, bleiben im Serving-Ordner liegen, etwa `ai/routes/cost_routes.py` und `ai/services/cost_service.py` am Kern (Stand 30.11.).
+- Die Sperre für Kunden-Mandanten sieht nur Aufrufe mit geprüftem JWT eines Mandanten. Aufrufe nur mit `X-Agent-Name` oder ganz ohne Anmeldung erfasst sie nicht, das schließt erst das Kern-Tor (#1184, zurückgestellt).
+- Ohne Eintrag im Zugangsregister weist die Sperre einen Kunden-Mandanten mit 403 `kein_dienstweg` ab. Für edera fehlt am 01.12. noch die Bilder-Vorgabe (`weg: pool`), die nur der Owner von edera setzen kann.
 - Auf arkturian wird seit 14.11. nicht mehr ausgerollt. Ein Dienst dort hat einen alten Stand.
