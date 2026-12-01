@@ -24,6 +24,7 @@ Ausgerollt wird nur über `./devops release` (dev → main → Actions). Ein Pus
 - **CLIs mit Abo-Anmeldung:** codex (als `CODEX_RUN_AS_USER`) und agy (als `AGY_RUN_AS_USER`). Text und Vision laufen über diese Abos. Fehlen die Anmeldungen, gibt es diese Wege auf dem Knoten nicht.
 - **pdftoppm** (Systempaket `poppler-utils`) im PATH des Dienstes: PDF-Seiten für den Bildweg von `/ai/gemini` (#4580, Belege). Fehlt es, meldet `/health` → `pdf.faehig: false` mit `grund: pdftoppm_fehlt`, und eine PDF im Bildweg gibt 503 `pdf_werkzeug_fehlt`. Bilder ohne PDF gehen weiter.
 - **ffmpeg und ffprobe** im PATH des Dienstes: Transkription (Format, Umwandlung, Dauer), TTS, Mischen, Abschrift. Fehlen sie, meldet `/health` → `transcribe.faehig: false` mit `grund: ffmpeg_fehlt`, und `/ai/transcribe` antwortet 503 `transcribe_nicht_bereit` (#4468). Die cloud-api blendet danach das Mikrofon aus.
+- **Vorlesen ohne Ablage** (`POST /ai/tts/sprechen`, #4475): OpenAI-TTS mit dem Schlüssel dieser Instanz, liefert `audio/mpeg` direkt, nichts im Storage, kein Text im Log. Leser ist die cloud-api (Vorlesen im Portal). Tor ist die Bezahlpfad-Middleware (`/ai/tts`): am Kern ohne Schlüssel wie `/ai/transcribe`, auf Kundeninstanzen `X-API-KEY` der Instanz. Vorher Monatstopf (`OPENAI_MONTHLY_BUDGET_EUR`, 429 `openai_monatsgrenze`), danach Buchung im Kostenbuch (`openai_tts`). `/health` → `tts.faehig` folgt `OPENAI_API_KEY`.
 - **Anbieter mit Schlüssel:** OpenAI (TTS, STT, Realtime, Bild), ElevenLabs, MiniMax, Kling, Tencent Hunyuan, TypeSafe/Jev, useapi (Flow). Auf oneal sind alle Anbieterschlüssel leer.
 
 ## Konfiguration
@@ -75,6 +76,7 @@ curl -fsS http://127.0.0.1:8000/health
 #   Felder: status, version, clis (u. a. clis.codex), providers, realtime_auth, faehigkeiten,
 #   transcribe {faehig, grund (ffmpeg_fehlt | anbieter_fehlt | nicht_pruefbar), fehlt}
 #   pdf {faehig, max_seiten | grund (pdftoppm_fehlt | nicht_pruefbar)}
+#   tts {faehig, modelle | grund (openai_nicht_konfiguriert | nicht_pruefbar)}
 
 # Umgebung im LAUFENDEN Prozess, nicht in der Datei
 PID=$(systemctl show -p MainPID --value api-ai)
@@ -89,6 +91,11 @@ curl -s -X POST http://127.0.0.1:8000/ai/chatgpt -H 'Content-Type: application/j
 curl -s 'http://127.0.0.1:8000/ai/wege/ausfuehrbar?dienst=bild'
 #   erwartet: operator_key_required; mit Dienst-JWT ai:wege:lesen (cloud-api) bzw.
 #   Instanzschlüssel: {"dienst":"bild","wege":[{"weg":"pool","status":"ausfuehrbar","deckel_tag":50}, …]}
+
+# Vorlesen (#4475) ohne Kosten: ohne Bestätigung 403 vor dem Anbieter
+curl -s -X POST http://127.0.0.1:8000/ai/tts/sprechen -H 'Content-Type: application/json' \
+  -d '{"text":"Test","model":"tts-1","voice":"nova"}'
+#   erwartet: api_billing_confirmation_required (Kundeninstanz ohne X-API-KEY: api_key_required)
 ```
 
 Die Isolationsprobe für Kundeninstanzen steht in `TENANT.md`.

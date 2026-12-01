@@ -535,6 +535,8 @@ app.include_router(audio_ai_routes.router, prefix="/ai", tags=["Audio AI"])
 app.include_router(dialog_routes.router, prefix="/ai/dialog", tags=["Dialog System"])
 app.include_router(image_generation_routes.router, prefix="/ai/scene", tags=["Scene Images"])
 app.include_router(narration_routes.router, prefix="/ai", tags=["Narration TTS"])
+from ai.routes import tts_sprechen_routes  # noqa: E402  (#4475)
+app.include_router(tts_sprechen_routes.router, prefix="/ai", tags=["Vorlesen (#4475)"])
 from ai.routes import jev_routes  # noqa: E402
 app.include_router(jev_routes.router, prefix="/ai", tags=["Jev (TypeSafe)"])
 from ai.routes import decisions_routes  # noqa: E402
@@ -742,6 +744,15 @@ def _transkription_zustand() -> dict:
         return {"faehig": False, "grund": "nicht_pruefbar", "fehlt": []}
 
 
+def _tts_zustand() -> dict:
+    try:
+        from ai.services import tts_sprechen
+        return tts_sprechen.zustand()
+    except Exception as exc:
+        logger.warning(f"tts-Zustand nicht pruefbar: {exc}")
+        return {"faehig": False, "grund": "nicht_pruefbar"}
+
+
 def _pdf_zustand() -> dict:
     try:
         from ai.services import pdf_seiten
@@ -774,6 +785,9 @@ def health_check():
         "transcribe": _transkription_zustand(),
         # #4580: PDF-Seiten fuer den Bildweg von /ai/gemini (pdftoppm).
         "pdf": _pdf_zustand(),
+        # #4475: Vorlesen ohne Ablage (/ai/tts/sprechen); die cloud-api bietet
+        # danach die Stimme an.
+        "tts": _tts_zustand(),
     }
 
 @app.get("/ai/wege", dependencies=[Depends(_ag.betreiber_oder_instanz)])
