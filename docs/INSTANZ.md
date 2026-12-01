@@ -114,6 +114,7 @@ Zuletzt geprobt:
 - Code-Rückweg am Kern für #4468 (2b0d7c4): am 30.11.2026 zurück 14:46:52Z, Health grün 14:46:59Z (ohne `transcribe`); wieder vor 14:47:07Z, Health grün 14:47:14Z (`transcribe.faehig: true`).
 - Code-Rückweg auf oneal: noch nicht geprobt.
 - `MANDANT_WEGE` am Kern: an seit 01.12.2026 09:57:54Z. Rückweg geprobt am 01.12.2026: Drop-in entfernt, Neustart 10:22:38Z, Health 200 um 10:22:43Z (Prozess ohne `MANDANT_WEGE`, also `beobachten`); wieder vor 10:22:56Z, Health 200 um 10:23:01Z (`an`). Neustarts nur in einer Lücke ohne `agy-als-dienst` bzw. `codex-als-alex text`, dabei kein 502/503.
+- Code-Rückweg am Kern für #4580 (117e9d1, PDF-Seiten): am 01.12.2026 zurück auf `api-ai-20261201-115513`, Health grün 11:02:09Z (`/health` ohne `pdf`); wieder vor, Health grün 11:02:27Z (`pdf.faehig: true`). Live-Probe davor: zweiseitige Test-PDF über `/ai/gemini` (hydrogen-low), beide Seiten gelesen, keine Seitenbilder zurückgeblieben.
 - Code-Rückweg am Kern für #4571 (90ff1f9): am 01.12.2026 zurück auf `api-ai-20261201-112059`, Health grün 10:22:01Z (`/ai/wege/ausfuehrbar` 404); wieder vor, Health grün 10:22:21Z (401 ohne Ausweis). `.env` unverändert (root 600).
 
 ## Bekannte Grenzen
