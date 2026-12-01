@@ -258,3 +258,11 @@ def test_pool_feld_aus_der_antwort(cloud):
     cloud["antwort"] = _Antwort(200, {"weg": "pool", "pool": "alle", "quelle": "mandant", "version": 1})
     w = _aufloesen("edera", "bild")
     assert w.weg == "pool" and w.pool == "alle" and w.tresor_verweis is None
+
+
+def test_ohne_schluessel_bleibt_grund(cloud):
+    """#4571: cloud-api weist einen api-Zugang ohne Tresor-Verweis mit 409 ohne_schluessel ab."""
+    cloud["antwort"] = _Antwort(409, {"detail": {"error": "zugang_nicht_nutzbar", "grund": "ohne_schluessel"}})
+    with pytest.raises(HTTPException) as e:
+        _aufloesen("lesser", "conversation")
+    assert e.value.status_code == 403 and e.value.detail["grund"] == "ohne_schluessel"

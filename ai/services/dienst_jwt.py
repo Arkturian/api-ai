@@ -18,6 +18,7 @@ bekommt fuer genau benannte Routen ein eigenes Recht, statt den geteilten
     POST /ai/jev                   -> `ai:jev` (#4279)
     POST /ai/gemini/vision         -> `ai:vision` (#4321)
     /ai/dialog/* (start, status, cancel, tempchunk, clear_temp) -> `ai:dialog` (#4321)
+    GET  /ai/wege/ausfuehrbar      -> `ai:wege:lesen` (#4571, cloud-api)
 
 Regeln (fail-closed):
 - Geprueft wird mit agentos_jwt (JWKS der auth-api, RS256, kid, Aussteller,
@@ -68,9 +69,10 @@ RECHT_DIALOG = "ai:dialog"              # #4321: /ai/dialog/*
 RECHT_VERARBEITUNG = "ai:verarbeitung"  # #4279 (service:project-api auf Instanzen)
 RECHT_JEV = "ai:jev"                    # #4279
 RECHT_DECISIONS = "ai:decisions"        # #4383 (service:storage-api, Missbrauchspruefung)
+RECHT_WEGE = "ai:wege:lesen"            # #4571 (cloud-api, GET /api/dienstwege/optionen)
 DIENST_RECHTE = frozenset({RECHT_TRANSCRIBE, RECHT_CHATGPT, RECHT_REALTIME, RECHT_NARRATE,
                            RECHT_TEXT, RECHT_VISION, RECHT_DIALOG, RECHT_VERARBEITUNG, RECHT_JEV,
-                           RECHT_DECISIONS})
+                           RECHT_DECISIONS, RECHT_WEGE})
 
 # Statische Geschwister von /ai/chatgpt/{request_id}, die keine Kennung sind.
 _CHATGPT_KEINE_KENNUNG = frozenset({"cost-status"})
@@ -151,6 +153,8 @@ def recht_fuer(methode: str, pfad: str) -> Optional[str]:
         return RECHT_DECISIONS
     if methode == "POST" and pfad == "/ai/gemini/vision":
         return RECHT_VISION
+    if methode == "GET" and pfad == "/ai/wege/ausfuehrbar":
+        return RECHT_WEGE
     if (methode, pfad) in _DIALOG_ROUTEN:
         return RECHT_DIALOG
     if methode == "POST" and pfad == "/ai/chatgpt":

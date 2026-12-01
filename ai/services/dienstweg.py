@@ -16,7 +16,8 @@ sonst die Vorgabe des Mandanten. Der Tresor-Verweis kommt nur bei einem Zugang
 
 Fehler fuer den Aufrufer (fail-closed, nie ein anderer Weg):
 - 403 `dienstweg_nicht_nutzbar` mit `grund`: `kein_dienstweg` (404 der cloud-api)
-  oder der Grund aus 409 (`inaktiv`, `nicht_freigegeben`, `fremder_mandant`, `unbekannt`).
+  oder der Grund aus 409 (`inaktiv`, `nicht_freigegeben`, `fremder_mandant`, `unbekannt`,
+  `ohne_schluessel` seit #4571).
 - 503 `dienstweg_nicht_lesbar` mit `grund`: Ausweis fehlt, cloud-api nicht
   erreichbar oder Abruf verweigert.
 
@@ -40,7 +41,7 @@ logger = logging.getLogger("api-ai.dienstweg")
 DIENSTE = ("conversation", "realtime", "bild", "video", "stt", "tts", "projektleitung", "prompt_agent")
 _MANDANT = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 _EMAIL = re.compile(r"^[^@\s]{1,64}@[^@\s]{1,190}\.[a-z]{2,}$")
-_GRUENDE_409 = ("inaktiv", "nicht_freigegeben", "fremder_mandant", "unbekannt")
+_GRUENDE_409 = ("inaktiv", "nicht_freigegeben", "fremder_mandant", "unbekannt", "ohne_schluessel")
 
 _CACHE: Dict[Tuple[str, str, str], Tuple[float, object]] = {}
 

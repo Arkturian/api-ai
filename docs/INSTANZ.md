@@ -34,6 +34,7 @@ Quelle je Wert. Geheimnisse stehen hier nur mit Namen.
 | `ton.modus` und weitere gemeinsame Parameter | Config-API, Datei `<API_STATE_DIR>/config-fakten/schnappschuss-api-ai.json` (ohne `API_STATE_DIR`: `/var/lib/api-ai/...`; `AGENTOS_CONFIG_DATEI` geht vor). Fehlt sie, gilt die Umgebung. |
 | KI-Wege (`KI_KETTE`, `KI_VERARBEITUNG`, `CLAUDE_ROUTE`) | systemd-Drop-ins am Kern (`ki-kette.conf`, `verarbeitung.conf`, `claude-route.conf`) |
 | Budgets und Deckel (`OPENAI_REALTIME_MONTHLY_BUDGET_EUR`, `GEMINI_MONTHLY_BUDGET_EUR`, `ELEVENLABS_MONTHLY_CHAR_CAP`, `REALTIME_SESSION_BUDGET_EUR*`) | Drop-ins (`shared_counter.conf`, `elevenlabs_cap.conf`, `realtime-session-budget.conf`) |
+| Ausführbare Wege für Kunden-Mandanten (`GET /ai/wege/ausfuehrbar`) | abgeleitet aus `mandant_wege.DIENST_JE_PFAD`, `pool_deckel` und `verarbeitung.KUNDEN_ANBIETER`, keine eigene Liste; Leser: cloud-api `service:cloud-api` mit Recht `ai:wege:lesen` (#4571) |
 | Sperre für Kunden-Mandanten (`MANDANT_WEGE` = aus / beobachten / an, Vorgabe beobachten) | Drop-in `mandant-wege.conf`; am Kern seit 01.12.2026 `an` (I5, Alex), auf den Kundeninstanzen nicht gesetzt, also `beobachten`. Pool-Deckel je Mandant und Dienst `MANDANT_POOL_TAG` (Vorgabe bild 50, video 10, sonst 200) |
 | Port, Arbeitsverzeichnis, Worker | Unit `api-ai.service` |
 | Kostenzähler und Auftragsdateien | `COST_TRACKER_DATA_DIR`, Vorgabe `/var/lib/api-ai` |
@@ -80,6 +81,11 @@ sudo tr '\0' '\n' < /proc/$PID/environ | grep -E '^VISION_LOKALE_WURZELN='
 curl -s -X POST http://127.0.0.1:8000/ai/chatgpt -H 'Content-Type: application/json' \
      -d '{"prompt":"x","image_paths":["/etc/hostname"]}'
 #   erwartet: local_path_rejected
+
+# Ausführbare Wege je Dienst für Kunden-Mandanten (#4571), ohne Ausweis 401
+curl -s 'http://127.0.0.1:8000/ai/wege/ausfuehrbar?dienst=bild'
+#   erwartet: operator_key_required; mit Dienst-JWT ai:wege:lesen (cloud-api) bzw.
+#   Instanzschlüssel: {"dienst":"bild","wege":[{"weg":"pool","status":"ausfuehrbar","deckel_tag":50}, …]}
 ```
 
 Die Isolationsprobe für Kundeninstanzen steht in `TENANT.md`.

@@ -549,6 +549,8 @@ from ai.routes import kette_routes  # noqa: E402
 app.include_router(kette_routes.router, prefix="/ai", tags=["Kette (#3658)"])
 from ai.routes import verarbeitung_routes  # noqa: E402
 app.include_router(verarbeitung_routes.router, prefix="/ai", tags=["Verarbeitung (#4095)"])
+from ai.routes import wege_routes  # noqa: E402  (#4571)
+app.include_router(wege_routes.router, prefix="/ai", tags=["Wege (#4571)"])
 from ai.routes import extern_routes  # noqa: E402
 app.include_router(extern_routes.router, prefix="/ai", tags=["Extern (#3656)"])
 from ai.routes import audio_mix_routes  # noqa: E402
