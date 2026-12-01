@@ -502,6 +502,8 @@ def _download_storage_images(prompt_text):
                         continue
                     if ist_video:
                         ext = {'video/quicktime': 'mov', 'video/webm': 'webm'}.get(ct.split(';')[0].strip(), 'mp4')
+                    elif ct.split(';')[0].strip() == 'application/pdf':
+                        ext = 'pdf'   # #4580: wird im agy-Weg in Seiten zerlegt
                     else:
                         ext = 'png' if 'png' in ct else ('webp' if 'webp' in ct else 'jpg')
                     p = os.path.join(img_dir, 'aiimg_' + uuid.uuid4().hex[:10] + '.' + ext)
@@ -2762,7 +2764,8 @@ def _lokale_medien_kopieren(pfade, ziel_dir: str):
             if not any(echt.startswith(w) for w in wurzeln):
                 raise ValueError(f"path_outside_allowed_roots: {q}")
             ext = os.path.splitext(echt)[1].lower()
-            if ext not in _MEDIEN_ENDUNGEN:
+            # #4580: PDF nur hier (agy-Weg); sie wird vor dem Aufruf in Seiten zerlegt.
+            if ext not in _MEDIEN_ENDUNGEN and ext != ".pdf":
                 raise ValueError(f"not_a_media_file: {q}")
             if not os.path.isfile(echt):
                 raise ValueError(f"file_not_found: {q}")
@@ -2807,6 +2810,32 @@ def _agy_arbeitsbereich(home: str, user: str) -> str:
         os.chown(d, pw.pw_uid, pw.pw_gid)
         os.chmod(d, 0o700)
     return pfad
+
+
+def _pdf_in_seiten(imgs):
+    """#4580: Jede PDF in imgs [(adresse, pfad)] wird durch ihre Seitenbilder ersetzt
+    (gleiche Adresse, mehrere Pfade). Fehler: alle Dateien loeschen, 422/503 mit Code."""
+    from ai.services import pdf_seiten
+    out = []
+    try:
+        for u, p in imgs:
+            if not pdf_seiten.ist_pdf(p):
+                out.append((u, p))
+                continue
+            seiten = pdf_seiten.zerlegen(p)
+            out.extend((u, s) for s in seiten)
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+    except pdf_seiten.PdfFehler as e:
+        for _u, q in list(imgs) + out:
+            try:
+                os.remove(q)
+            except OSError:
+                pass
+        raise HTTPException(status_code=e.status, detail={"error": e.code, **e.extra})
+    return out
 
 
 def _agy_bilder_uebergeben(imgs, home: str, user: str):
@@ -3069,12 +3098,16 @@ async def gemini_endpoint(
         _imgs = _download_storage_images(prompt_text)
         prompt_text = _mit_hinweis_unlesbar(prompt_text, _imgs)
         _imgs = list(_imgs) + list(_lokale_kopien)
+        _imgs = _pdf_in_seiten(_imgs)          # #4580: PDF -> Seitenbilder, sonst 422/503
         # agy laeuft als AGY_RUN_AS_USER (#2936): Bilder in dessen Arbeitsbereich.
         _agy_user, _agy_home = _agy_benutzer()
         if _agy_user and _imgs:
             _imgs = _agy_bilder_uebergeben(_imgs, _agy_home, _agy_user)
+        _gruppen: dict = {}
         for _u, _p in _imgs:
-            prompt_text = prompt_text.replace(_u, "@" + _p)
+            _gruppen.setdefault(_u, []).append("@" + _p)
+        for _u, _ps in _gruppen.items():
+            prompt_text = prompt_text.replace(_u, " ".join(_ps))
         if _imgs:
             logger.info("agy: localized %d storage image(s) -> @path" % len(_imgs))
         # Prompt ueber stdin, nicht als -p-Argument (#2937, Cloud 15.11.): sudo

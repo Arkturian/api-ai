@@ -742,6 +742,15 @@ def _transkription_zustand() -> dict:
         return {"faehig": False, "grund": "nicht_pruefbar", "fehlt": []}
 
 
+def _pdf_zustand() -> dict:
+    try:
+        from ai.services import pdf_seiten
+        return pdf_seiten.zustand()
+    except Exception as exc:
+        logger.warning(f"pdf-Zustand nicht pruefbar: {exc}")
+        return {"faehig": False, "grund": "nicht_pruefbar"}
+
+
 @app.get("/health")
 def health_check():
     """Health check endpoint"""
@@ -763,6 +772,8 @@ def health_check():
         # #4468: ohne ffprobe/ffmpeg kein Diktat; die cloud-api blendet
         # danach das Mikrofon aus.
         "transcribe": _transkription_zustand(),
+        # #4580: PDF-Seiten fuer den Bildweg von /ai/gemini (pdftoppm).
+        "pdf": _pdf_zustand(),
     }
 
 @app.get("/ai/wege", dependencies=[Depends(_ag.betreiber_oder_instanz)])

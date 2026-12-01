@@ -22,6 +22,7 @@ Ausgerollt wird nur über `./devops release` (dev → main → Actions). Ein Pus
 - **auth-api:** prüft JWTs (Dienst-JWT, Agenten-JWT) und stellt den Realtime-Tausch aus.
 - **Config-API:** Schnappschuss `schnappschuss-api-ai.json`, siehe unten.
 - **CLIs mit Abo-Anmeldung:** codex (als `CODEX_RUN_AS_USER`) und agy (als `AGY_RUN_AS_USER`). Text und Vision laufen über diese Abos. Fehlen die Anmeldungen, gibt es diese Wege auf dem Knoten nicht.
+- **pdftoppm** (Systempaket `poppler-utils`) im PATH des Dienstes: PDF-Seiten für den Bildweg von `/ai/gemini` (#4580, Belege). Fehlt es, meldet `/health` → `pdf.faehig: false` mit `grund: pdftoppm_fehlt`, und eine PDF im Bildweg gibt 503 `pdf_werkzeug_fehlt`. Bilder ohne PDF gehen weiter.
 - **ffmpeg und ffprobe** im PATH des Dienstes: Transkription (Format, Umwandlung, Dauer), TTS, Mischen, Abschrift. Fehlen sie, meldet `/health` → `transcribe.faehig: false` mit `grund: ffmpeg_fehlt`, und `/ai/transcribe` antwortet 503 `transcribe_nicht_bereit` (#4468). Die cloud-api blendet danach das Mikrofon aus.
 - **Anbieter mit Schlüssel:** OpenAI (TTS, STT, Realtime, Bild), ElevenLabs, MiniMax, Kling, Tencent Hunyuan, TypeSafe/Jev, useapi (Flow). Auf oneal sind alle Anbieterschlüssel leer.
 
@@ -39,6 +40,7 @@ Quelle je Wert. Geheimnisse stehen hier nur mit Namen.
 | Port, Arbeitsverzeichnis, Worker | Unit `api-ai.service` |
 | Kostenzähler und Auftragsdateien | `COST_TRACKER_DATA_DIR`, Vorgabe `/var/lib/api-ai` |
 | `VISION_LOKALE_WURZELN` | Umgebung des Knotens, siehe unten |
+| `VISION_PDF_MAX_SEITEN` (Vorgabe 20, sonst 422 `pdf_zu_viele_seiten`), `VISION_PDF_DPI` (Vorgabe 150) | Umgebung des Knotens, dienstlokal |
 | CLI-Homes (`CODEX_HOME`, `CLI_HOME`, `CLAUDE_CONFIG_DIR`, `HOME`) | Drop-ins `codex_home.conf`, `cli_home.conf`, `zzz-apiai.conf` |
 | Geheimnisse | `/etc/api-ai/secrets.env` (`00-secrets.conf`), `/etc/api-ai/dienst-ausweis.env`, `/etc/api-ai/typesafe.env`, `/etc/api-ai/useapi.env`, `.env` im Code-Ordner (`env-file.conf`) |
 
@@ -59,7 +61,7 @@ api-ai nimmt lokale Dateipfade (`image_paths`) nur von 127.0.0.1 an, ohne `X-Rea
 ## Einrichten
 
 1. Den Code über den Deploy-Job ausrollen, nicht von Hand kopieren.
-2. venv anlegen und `pip install -r requirements.txt`. `ffmpeg` (mit `ffprobe`) als Systempaket installieren.
+2. venv anlegen und `pip install -r requirements.txt`. `ffmpeg` (mit `ffprobe`) und `poppler-utils` (pdftoppm) als Systempakete installieren.
 3. Unit und Drop-ins anlegen, Geheimnisdateien mit 0600 ablegen.
 4. `VISION_LOKALE_WURZELN` auf den Upload-Ordner der lokalen storage-api setzen.
 5. CLI-Anmeldungen (codex, agy) für den Dienstbenutzer einrichten. Das macht ein Mensch, nie der Agent selbst.
@@ -72,6 +74,7 @@ api-ai nimmt lokale Dateipfade (`image_paths`) nur von 127.0.0.1 an, ohne `X-Rea
 curl -fsS http://127.0.0.1:8000/health
 #   Felder: status, version, clis (u. a. clis.codex), providers, realtime_auth, faehigkeiten,
 #   transcribe {faehig, grund (ffmpeg_fehlt | anbieter_fehlt | nicht_pruefbar), fehlt}
+#   pdf {faehig, max_seiten | grund (pdftoppm_fehlt | nicht_pruefbar)}
 
 # Umgebung im LAUFENDEN Prozess, nicht in der Datei
 PID=$(systemctl show -p MainPID --value api-ai)
