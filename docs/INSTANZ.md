@@ -45,12 +45,12 @@ Quelle je Wert. Geheimnisse stehen hier nur mit Namen.
 api-ai nimmt lokale Dateipfade (`image_paths`) nur von 127.0.0.1 an, ohne `X-Real-IP` und ohne `X-Forwarded-For`, und nur unter diesen Wurzeln. Beide Seiten werden per `realpath` aufgelöst, Symlinks stören also nicht. Ein Pfad außerhalb ergibt 422 `local_path_rejected` / `path_outside_allowed_roots`.
 
 - Die Vorgabe `/mnt/backup-disk/,/tmp/,/var/tmp/` entspricht dem Kern.
-- **Jeder Knoten, dessen storage-api ihre Uploads anderswo ablegt, muss den Ordner hier nennen.** Sonst scheitert jede Safety- und Vision-Prüfung der storage-api. Das fällt nur auf, wenn jemand `ai_mode` setzt. Auf oneal war das vom 25.08. bis zum 30.11. so (#4439).
+- **Jeder Knoten, dessen storage-api ihre Uploads oder Arbeitskopien anderswo ablegt, muss beide Ordner hier nennen.** Die storage-api übergibt für Safety und Vision oft eine Arbeitskopie (`tmp-ai/ai_images_<id>`, `tmp-ai/ai_thumbs_<id>`), nicht den Upload selbst. Sonst scheitert jede Safety- und Vision-Prüfung der storage-api. Das fällt nur auf, wenn jemand `ai_mode` setzt. Auf oneal war das vom 25.08. bis zum 30.11. so (#4439).
 
 | Knoten | Wert | Ort |
 |---|---|---|
 | arkserver | `/mnt/backup-disk/,/tmp/,/var/tmp/,/var/lib/storage-api-ai/` | Drop-in `vision-wurzeln.conf` |
-| oneal | `/var/lib/storage-api/uploads/,/tmp/,/var/tmp/` | `/var/code/api-ai/.env` (seit 30.11., OnealServ) |
+| oneal | `/var/lib/storage-api/uploads/,/var/lib/storage-api/tmp-ai/,/tmp/,/var/tmp/` | `/var/code/api-ai/.env` (seit 30.11., `tmp-ai` seit 01.12., OnealServ) |
 
 `VISION_LOKAL_MAX_MB` (Vorgabe 500) begrenzt die Dateigröße.
 
@@ -96,7 +96,7 @@ Die Isolationsprobe für Kundeninstanzen steht in `TENANT.md`.
 - **Umgebung:** die geänderte Zeile bzw. den Drop-in zurücknehmen, `systemctl daemon-reload` bei Drop-ins, dann neu starten und Health prüfen.
 
 Zuletzt geprobt:
-- `VISION_LOKALE_WURZELN` auf oneal: am 30.11.2026, zurück um 11:05:29Z und wieder vor um 11:05:33Z, beide Male Health 200 (OnealServ, #4439).
+- `VISION_LOKALE_WURZELN` auf oneal: zuletzt am 01.12.2026 mit `tmp-ai`, zurück um 06:06:17Z und wieder vor um 06:06:21Z, Health 200 (OnealServ, #4439/#4440). Davor am 30.11.2026, 11:05:29Z zurück und 11:05:33Z vor.
 - Code-Rückweg am Kern: am 30.11.2026 mit `rollback.sh` (#4441).
   - Zurück auf `api-ai-20261129-195200`, den Stand vor 326d587: Start 11:11:22Z, Health grün 11:11:57Z.
   - Wieder vor: Start 11:12:07Z, Health grün 11:12:15Z.
