@@ -99,6 +99,12 @@ def _verschluesselt_fuer_inhaberin(upload):
     assert "owner_email" not in d, d
     assert h.get("X-On-Behalf-Of") == INHABERIN, h
     assert h.get("X-API-KEY") == "ki-ablage-test", "eigener Schluessel mit Profil ki-ablage"
+    assert d.get("reuse_existing") == "false", d
+    # Positivliste des Profils ki-ablage (storage-api 7dcaf86)
+    erlaubt = {"context", "original_filename", "is_public", "private", "encrypted", "reuse_existing",
+               "ai_mode", "grant_scope"}
+    assert set(d) <= erlaubt, set(d) - erlaubt
+    assert set(h) == {"X-API-KEY", "X-On-Behalf-Of"}, h
 
 
 # --- 1-6: die sechs Ablagewege ----------------------------------------------

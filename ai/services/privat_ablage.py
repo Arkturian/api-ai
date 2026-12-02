@@ -30,7 +30,7 @@ from ai.services.privat_auftrag import Auftrag
 
 logger = logging.getLogger("api-ai.privat")
 
-_OFFEN_FELDER = ("owner_email", "owner_user_id")
+_ERLAUBT = ("context", "original_filename", "ai_mode")
 
 
 def auftrag_oder_kontext(auftrag: Optional[Auftrag]) -> Auftrag:
@@ -54,13 +54,21 @@ def vorbereiten(form: Dict[str, Any], koepfe: Dict[str, str], auftrag: Optional[
     scope = form.get("grant_scope")
     if scope and scope not in _scopes_des_agenten(a.agent):
         logger.info("privat_ablage: grant_scope ohne passenden Agenten verworfen")
-        form.pop("grant_scope", None)
-    for f in _OFFEN_FELDER:
-        form.pop(f, None)
+        scope = None
+    # Positivliste des Profils ki-ablage (storage-api 7dcaf86): alles andere
+    # (owner_email, collection_id, link_id, analyze, ttl_hours …) faellt weg.
+    behalten = {k: form[k] for k in _ERLAUBT if k in form}
+    form.clear()
+    form.update(behalten)
+    if scope:
+        form["grant_scope"] = scope
     form["encrypted"] = "true"
     form["private"] = "true"
     form["is_public"] = "false"
-    form["analyze"] = "false"
+    form["reuse_existing"] = "false"  # Pflicht: sonst koennte ein altes Objekt zurueckkommen
+    for k in list(koepfe):
+        if k.lower() not in ("x-api-key",):
+            koepfe.pop(k)  # keine Herkunft, kein Fokus: das Objekt gehoert der Inhaberin
     koepfe["X-API-KEY"] = schluessel
     koepfe["X-On-Behalf-Of"] = a.inhaber
     return True
