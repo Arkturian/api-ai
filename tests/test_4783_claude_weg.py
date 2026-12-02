@@ -244,3 +244,53 @@ def test_claude_resets_aus(text, soll):
 def test_claude_resets_unix_zeit():
     bis = kw.claude_resets_aus("Claude AI usage limit reached|1796220000")
     assert datetime.fromisoformat(bis).timestamp() == 1796220000
+
+
+# --------------------------------------------------------------- Tagesdeckel aus der Config-API
+
+def schnappschuss(tmp_path, monkeypatch, **werte):
+    p = tmp_path / "schnappschuss-api-ai.json"
+    p.write_text(json.dumps({"format": 1, "dienst": "api-ai", "werte": werte}))
+    monkeypatch.setenv("AGENTOS_CONFIG_DATEI", str(p))
+
+
+def _claude_ok(tmp_path, cli):
+    anmeldung(tmp_path)
+    cli.aus = json.dumps({"type": "result", "is_error": False, "result": "pong",
+                          "usage": {"input_tokens": 1, "output_tokens": 1}})
+
+
+def test_deckel_aus_schnappschuss_schlaegt_umgebung(client, monkeypatch, tmp_path, cli):
+    """ki.claude_tagesgrenze kommt als Text ("1") und gilt vor KETTE_CLAUDE_TAG_MAX."""
+    _claude_ok(tmp_path, cli)
+    monkeypatch.setenv("KETTE_CLAUDE_TAG_MAX", "100")
+    schnappschuss(tmp_path, monkeypatch, **{"ki.claude_tagesgrenze": "1"})
+    assert _kette_claude(client, monkeypatch).status_code == 200
+    r = _kette_claude(client, monkeypatch)
+    assert r.status_code == 429, r.text
+
+
+def test_deckel_ohne_schluessel_gilt_umgebung(client, monkeypatch, tmp_path, cli):
+    _claude_ok(tmp_path, cli)
+    monkeypatch.setenv("KETTE_CLAUDE_TAG_MAX", "1")
+    schnappschuss(tmp_path, monkeypatch, **{"ton.modus": "aus"})
+    assert _kette_claude(client, monkeypatch).status_code == 200
+    assert _kette_claude(client, monkeypatch).status_code == 429
+
+
+@pytest.mark.parametrize("roh", ["x", "-1", "1.5"])
+def test_deckel_ungueltig_gilt_vorgabe(monkeypatch, tmp_path, roh):
+    monkeypatch.setenv("KETTE_CLAUDE_TAG_MAX", "1")
+    schnappschuss(tmp_path, monkeypatch, **{"ki.claude_tagesgrenze": roh})
+    assert k.deckel("claude") == ("kette_claude", 100)
+
+
+def test_deckel_null_heisst_kein_deckel(monkeypatch, tmp_path):
+    schnappschuss(tmp_path, monkeypatch, **{"ki.claude_tagesgrenze": "0"})
+    assert k.deckel("claude") == ("kette_claude", 0)
+
+
+def test_andere_wege_lesen_den_schluessel_nicht(monkeypatch, tmp_path):
+    monkeypatch.setenv("KETTE_CODEX_TAG_MAX", "7")
+    schnappschuss(tmp_path, monkeypatch, **{"ki.claude_tagesgrenze": "1"})
+    assert k.deckel("codex") == ("kette_codex", 7)

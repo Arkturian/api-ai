@@ -69,8 +69,28 @@ def kette() -> List[str]:
     return out
 
 
+# #4783: gemeinsamer Parameter der Config-API (Schnappschuss) vor der Umgebung.
+DECKEL_CONFIG = {"claude": "ki.claude_tagesgrenze"}
+
+
 def deckel(weg: str) -> Tuple[str, int]:
+    """Tagesdeckel je Weg. Reihenfolge: Schnappschuss (nur fuer Wege in DECKEL_CONFIG),
+    dann Umgebung, dann Vorgabe. 0 = kein Deckel. Ein ungueltiger Wert im Schnappschuss
+    gilt nicht: dann die Vorgabe, mit einer Zeile im Journal."""
     name, env, vorgabe = DECKEL[weg]
+    schluessel = DECKEL_CONFIG.get(weg)
+    if schluessel:
+        from ai.services import config_schnappschuss as cs
+        roh = cs.wert(schluessel)
+        if roh is not None:
+            try:
+                wert = int(str(roh).strip())
+                if wert < 0:
+                    raise ValueError
+                return name, wert
+            except ValueError:
+                logger.error("kette: %s=%r ungueltig, Vorgabe %s gilt", schluessel, roh, vorgabe)
+                return name, vorgabe
     try:
         wert = int((os.getenv(env) or "").strip())
     except ValueError:
