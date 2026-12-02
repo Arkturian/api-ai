@@ -291,7 +291,18 @@ def auth_api(monkeypatch):
     except ImportError:
         pass
     _jwt(monkeypatch, {"tok-dienst": {"type": "service", "sub": "service:testdienst", "permissions": []}})
+    _schalter(monkeypatch, "an")
     return st
+
+
+def _schalter(monkeypatch, wert):
+    """Schnappschuss der api-ai mit funktion.private_konten (Config, wie storage-api N1)."""
+    import tempfile
+    d = tempfile.mkdtemp()
+    p = os.path.join(d, "schnappschuss-api-ai.json")
+    with open(p, "w") as f:
+        json.dump({"format": 1, "dienst": "api-ai", "werte": {"funktion.private_konten": wert}}, f)
+    monkeypatch.setenv("AGENTOS_CONFIG_DATEI", p)
 
 
 def test_dienst_jwt_unbekannter_mensch_gilt_als_privat_403(auth_api, monkeypatch, tmp_path):
@@ -324,6 +335,37 @@ def test_dienst_jwt_offener_mensch_kommt_durch(auth_api, monkeypatch, tmp_path):
     assert r.status_code == 422, r.text
 
 
+def test_schalter_aus_keine_auskunft_kein_fail_closed(auth_api, monkeypatch, tmp_path):
+    """Instanz ohne private Konten (funktion.private_konten=aus, alle Kundeninstanzen):
+    keine Auskunft, keine 403/503 aus fail-closed (AuthAPI 2860b2f08993)."""
+    monkeypatch.setenv("AUFRUFER_LOG_DIR", str(tmp_path / "aufrufer"))
+    _schalter(monkeypatch, "aus")
+    auth_api.status = 503
+    r = TestClient(main.app).post("/ai/audio/abschrift",
+                                  headers={"Authorization": "Bearer tok-dienst", "X-Auftrag-Mensch": "wer@example.org"},
+                                  json={})
+    assert r.status_code == 422, r.text
+    assert auth_api.fragen == []
+
+
+def test_schalter_aus_claim_privat_gilt_trotzdem(monkeypatch):
+    from ai.services.privat_auftrag import Ermittler
+
+    async def nie(art, wert):
+        raise AssertionError("keine Auskunft bei Schalter aus")
+    e = Ermittler(nie, schalter=lambda: False)
+    a = asyncio.run(e.ermitteln({"type": "agent", "agent_name": "A", "owner_email": INHABERIN, "privat": True}, None))
+    assert a.privat is True and a.inhaber == INHABERIN
+    assert asyncio.run(e.ermitteln({"type": "user", "email": "x@example.org"}, None)).privat is False
+    assert asyncio.run(e.ermitteln({"type": "service"}, "x@example.org")).privat is False
+
+
+def test_schalter_fehlt_heisst_pruefen(monkeypatch, tmp_path):
+    from ai.services import privat_auftrag as pa
+    monkeypatch.setenv("AGENTOS_CONFIG_DATEI", str(tmp_path / "gibt-es-nicht.json"))
+    assert pa.schalter_pruefen() is True
+
+
 def test_ermittler_regeln():
     from ai.services.privat_auftrag import Ermittler, StatusUnbekannt
 
@@ -333,7 +375,7 @@ def test_ermittler_regeln():
         if (art, wert) in antworten:
             return antworten[(art, wert)]
         raise StatusUnbekannt("404")
-    e = Ermittler(abfrage)
+    e = Ermittler(abfrage, schalter=lambda: True)
     lauf = lambda c, m=None: asyncio.run(e.ermitteln(c, m))
     assert lauf(None).privat is False                                          # kein Token
     assert lauf({"type": "service"}).privat is False                           # Dienst ohne Mensch
@@ -395,6 +437,7 @@ def test_journal_ohne_inhalt(privat_kontext, caplog):
 
 def test_devlog_ohne_feststellbares_konto_nicht_gespeichert(monkeypatch, tmp_path):
     from ai.routes import realtime_routes as rr
+    _schalter(monkeypatch, "an")
     monkeypatch.setattr(rr, "DEVLOG_ROOT", str(tmp_path / "devlogs"))
     monkeypatch.setattr(rr, "_pruefe_devlog_einwilligung", lambda c: None)
     grant = types.SimpleNamespace(sub="u-1", tenant_id="t", profile_id="p")

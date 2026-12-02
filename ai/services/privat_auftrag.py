@@ -71,12 +71,25 @@ def _sauber(wert: Optional[str]) -> Optional[str]:
     return w or None
 
 
+def schalter_pruefen() -> bool:
+    """Schalter `funktion.private_konten` aus dem Config-Schnappschuss der api-ai, wie in
+    der storage-api (N1): Nur ein ausdrueckliches `aus` schaltet Auskunft und fail-closed
+    ab. Fehlt der Schnappschuss oder der Wert, wird geprueft."""
+    from ai.services import config_schnappschuss as cs
+    return str(cs.wert("funktion.private_konten", "an")).strip().lower() != "aus"
+
+
 class Ermittler:
     """Beantwortet „privat?“ je Auftrag, mit kurzem Zwischenspeicher vor der auth-api.
-    „Unbekannt“ wird nie gemerkt."""
+    „Unbekannt“ wird nie gemerkt.
 
-    def __init__(self, abfrage: Abfrage, *, ttl: float = 60.0, uhr: Uhr = time.monotonic):
+    `schalter()` False (Instanz ohne private Konten): keine Auskunft, kein fail-closed.
+    Ein Claim `privat: true` im Token gilt trotzdem."""
+
+    def __init__(self, abfrage: Abfrage, *, ttl: float = 60.0, uhr: Uhr = time.monotonic,
+                 schalter: Callable[[], bool] = schalter_pruefen):
         self._abfrage = abfrage
+        self._schalter = schalter
         self._ttl = ttl
         self._uhr = uhr
         self._cache: Dict[Tuple[str, str], Tuple[bool, float]] = {}
@@ -92,6 +105,8 @@ class Ermittler:
         return privat
 
     async def _auskunft(self, art: str, wert: Optional[str], inhaber: Optional[str]) -> Auftrag:
+        if not self._schalter():
+            return Auftrag(False, inhaber, "schalter_aus")
         if not wert:
             return Auftrag(True, inhaber, "unbekannt")
         try:
@@ -124,7 +139,10 @@ class Ermittler:
 
 
 async def nachweislich_offen(art: str, wert: str) -> bool:
-    """True nur bei der Auskunft „nicht privat“; unbekannt oder Fehler: False."""
+    """True nur bei der Auskunft „nicht privat“; unbekannt oder Fehler: False.
+    Instanz ohne private Konten (Schalter aus): True."""
+    if not _schalter_sicher():
+        return True
     if not wert:
         return False
     try:
@@ -199,10 +217,12 @@ async def aus_koepfen(authorization: Optional[str], auftrag_mensch: Optional[str
     try:
         claims = await asyncio.to_thread(jwt_pruefung.pruefen, authorization)
     except HTTPException as e:
-        if e.status_code == 401:
-            return OFFEN  # abgelehnt: nennt niemanden
+        if e.status_code == 401 or not _schalter_sicher():
+            return OFFEN  # abgelehnt bzw. Instanz ohne private Konten: nennt niemanden
         return Auftrag(True, None, "unbekannt")  # gerade nicht pruefbar
     except Exception as e:
+        if not _schalter_sicher():
+            return OFFEN
         logger.warning("privat: Pruefung gescheitert (%s), gilt als privat", type(e).__name__)
         return Auftrag(True, None, "unbekannt")
     try:
@@ -210,6 +230,13 @@ async def aus_koepfen(authorization: Optional[str], auftrag_mensch: Optional[str
     except Exception as e:
         logger.warning("privat: Ermittlung gescheitert (%s), gilt als privat", type(e).__name__)
         return Auftrag(True, None, "unbekannt")
+
+
+def _schalter_sicher() -> bool:
+    try:
+        return schalter_pruefen()
+    except Exception:
+        return True  # Schalter nicht lesbar: pruefen
 
 
 from starlette.requests import Request  # noqa: E402
