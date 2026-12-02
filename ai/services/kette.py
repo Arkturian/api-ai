@@ -89,7 +89,8 @@ def einordnen(e: BaseException) -> Tuple[str, Optional[str]]:
             return "fehlt", None
         if fehler == "claude_account_unavailable":
             if d.get("grund") == "limit":
-                return "kontingent", d.get("resets")
+                # #4783: ISO aus resets_at; der Wortlaut in `resets` sperrte sonst 24 h.
+                return "kontingent", d.get("resets_at") or d.get("resets")
             return "fehlt", None
         if isinstance(e.detail, str) and "not installed" in e.detail:
             return "fehlt", None

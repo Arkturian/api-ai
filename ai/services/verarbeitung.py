@@ -13,6 +13,8 @@ Anbieter:
 
 - `hydrogen`: nur agy (Google-Abo), Vorgabe gemini-4-hydrogen-low. Betreiber.
 - `codex`:    nur codex (ChatGPT-Abo).
+- `claude`:   nur die Claude-CLI (Claude-Abo der Instanz, #4783), Vorgabe haiku;
+              erlaubt sind haiku und sonnet (das Abo teilt die Instanz mit ihren Agenten).
 - `kette`:    die Abo-Kette der Instanz in der Reihenfolge aus KI_KETTE.
 - `openai`:   OpenAI-Platform-Schluessel der Instanz (/ai/openai, #3640) mit
               dessen Tagesgrenze OPENAI_TEXT_DAILY_MAX_USD. Ohne sie 503.
@@ -40,11 +42,15 @@ ENV = "KI_VERARBEITUNG"
 ANBIETER = {
     "hydrogen": ("agy", "gemini-4-hydrogen-low"),
     "codex": ("codex", None),
+    "claude": ("claude", "haiku"),
     "kette": (None, None),
     "openai": (None, None),
 }
 
 _MODELL = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$")
+# #4783: Der Claude-Weg laeuft ueber das Abo der Instanz, das auch ihre Agenten tragen.
+# Darum keine Opus-Stufe: Ein Modellname muss eines dieser Woerter enthalten.
+CLAUDE_MODELLE = ("haiku", "sonnet")
 
 
 @dataclass(frozen=True)
@@ -83,6 +89,8 @@ def konfig() -> Konfig:
         if not isinstance(modell, str) or not _MODELL.match(modell.strip()):
             raise _ungueltig("modell_ungueltig")
         modell = modell.strip()
+        if anbieter == "claude" and not any(k in modell.lower() for k in CLAUDE_MODELLE):
+            raise _ungueltig("modell_ungueltig")
     return Konfig(anbieter=anbieter, modell=modell)
 
 

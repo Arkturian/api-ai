@@ -1183,6 +1183,11 @@ _CLAUDE_AUTH = re.compile(r"failed to authenticate|oauth token (revoked|expired|
 _CLAUDE_RESET = re.compile(r"resets? ([^\n]+?)(?:$|\n)", re.I)
 
 
+def _ki_wege_claude_resets(text: str):
+    from ai.services import ki_wege
+    return ki_wege.claude_resets_aus(text)
+
+
 def _claude_konto_pruefen(meldung) -> None:
     text = str(meldung or "")
     grund = "limit" if _CLAUDE_LIMIT.search(text) else "anmeldung" if _CLAUDE_AUTH.search(text) else None
@@ -1196,6 +1201,8 @@ def _claude_konto_pruefen(meldung) -> None:
                     if grund == "limit" else
                     "Kein Claude-Konto frei: Die Anmeldung hinter /ai/claude ist ungueltig."),
         "resets": reset.group(1).strip() if reset else None,
+        # #4783: dieselbe Zeit als ISO-8601, damit die Kette den Weg nur bis dahin sperrt.
+        "resets_at": _ki_wege_claude_resets(text) if grund == "limit" else None,
         "fallback": None,
         "upstream": text[:300],
     })
@@ -1593,6 +1600,7 @@ async def _claude_mit_rechten(
 
         # Track usage
         claude_cost_tracker.track_usage(cli_response)
+        _weg_ok("claude")   # #4783: /ai/wege zeigt den Claude-Weg danach als ok
 
         # Extract response text
         response_text = cli_response.get("result", "")

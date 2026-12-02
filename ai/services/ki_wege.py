@@ -240,6 +240,99 @@ def codex(cli_status: Callable[[str], dict]) -> dict:
     return _weg("fehler", grund=str(grund or "unbekannt")[:40])
 
 
+_CLAUDE_EPOCHE = re.compile(r"limit reached\|(\d{10})\b", re.I)
+_CLAUDE_RESETS = re.compile(r"\bresets?\s+(?:at\s+|on\s+)?([^\n|]{1,80})", re.I)
+_CLAUDE_UHR = re.compile(r"\b(\d{1,2})(?::(\d{2}))?\s*([ap]m)\b|\b(\d{1,2}):(\d{2})\b", re.I)
+_CLAUDE_ZONE = re.compile(r"\(([A-Za-z_]+(?:/[A-Za-z0-9_+-]+)+|UTC)\)")
+_WOCHENTAGE = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
+
+
+def claude_resets_aus(text: str, jetzt: Optional[datetime] = None) -> Optional[str]:
+    """#4783: Rueckkehr des Claude-Kontingents als ISO-8601, sonst None.
+
+    Die Claude-CLI nennt sie ohne Praeposition und meist ohne Minuten, etwa
+    „resets 3pm (Europe/Vienna)“, „resets Mon 9am“, „resets Dec 4, 2:30pm“ oder
+    aelter „usage limit reached|<Unix-Zeit>“. Ohne Zone gilt die Zeit des Hosts.
+    Was hier nicht passt, liest `resets_aus` (Dauern, „try again at …“)."""
+    t = text or ""
+    e = _CLAUDE_EPOCHE.search(t)
+    if e:
+        return datetime.fromtimestamp(int(e.group(1))).astimezone().replace(microsecond=0).isoformat()
+    m = _CLAUDE_RESETS.search(t)
+    uhr = _CLAUDE_UHR.search(m.group(1)) if m else None
+    if not uhr:
+        return resets_aus(t, jetzt)
+    rest = m.group(1)
+    try:
+        from zoneinfo import ZoneInfo
+        z = _CLAUDE_ZONE.search(rest)
+        zone = ZoneInfo(z.group(1)) if z else None
+        basis = (jetzt or datetime.now().astimezone()).replace(microsecond=0)
+        if zone is not None:
+            basis = basis.astimezone(zone)
+        if uhr.group(3):
+            std, mnt = int(uhr.group(1)), int(uhr.group(2) or 0)
+            ampm = uhr.group(3).lower()
+            if not 1 <= std <= 12:
+                return None
+            std = (std % 12) + (12 if ampm == "pm" else 0)
+        else:
+            std, mnt = int(uhr.group(4)), int(uhr.group(5))
+        if not (0 <= std <= 23 and 0 <= mnt <= 59):
+            return None
+        ziel = basis.replace(hour=std, minute=mnt, second=0)
+        datum = _DATUM.search(rest)
+        monat = _MONATE.get(datum.group(1).lower()[:3]) if datum else None
+        tag = re.search(r"\b(" + "|".join(_WOCHENTAGE) + r")[a-z]*\b", rest, re.I)
+        if monat:
+            jahr = int(datum.group(3)) if datum.group(3) else basis.year
+            ziel = ziel.replace(year=jahr, month=monat, day=int(datum.group(2)))
+            if not datum.group(3) and ziel < basis - timedelta(days=1):
+                ziel = ziel.replace(year=jahr + 1)
+        elif tag:
+            vor = (_WOCHENTAGE.index(tag.group(1).lower()) - basis.weekday()) % 7
+            ziel = ziel + timedelta(days=vor)
+            if ziel <= basis:
+                ziel += timedelta(days=7)
+        elif ziel <= basis:
+            ziel += timedelta(days=1)
+        return ziel.isoformat()
+    except (ValueError, OverflowError, KeyError, OSError):
+        return None
+
+
+def _claude_anmeldung() -> str:
+    return os.path.join(os.getenv("CLAUDE_CONFIG_DIR") or os.path.join(
+        os.getenv("HOME") or pwd.getpwuid(os.getuid()).pw_dir, ".claude"), ".credentials.json")
+
+
+def claude() -> dict:
+    """#4783: Claude-Abo der Instanz (CLI `claude`, eigene Anmeldung in CLAUDE_CONFIG_DIR).
+    Gelesen werden nur Schluesselnamen, nie ein Token."""
+    if not shutil.which("claude"):
+        return _weg("fehlt")
+    try:
+        with open(_claude_anmeldung(), encoding="utf-8") as f:
+            d = json.load(f)
+    except FileNotFoundError:
+        return _weg("nicht_angemeldet")
+    except PermissionError:
+        return _weg("fehler", grund="anmeldung_nicht_lesbar")
+    except (OSError, ValueError):
+        return _weg("fehler", grund="anmeldung_nicht_pruefbar")
+    if not isinstance(d, dict) or d.get("agentosNoAccount"):
+        return _weg("nicht_angemeldet", grund="kein_konto")
+    o = d.get("claudeAiOauth")
+    if not isinstance(o, dict) or not o.get("refreshToken"):
+        return _weg("nicht_angemeldet", grund="ohne_anmeldung")
+    try:
+        abgelaufen = float(o.get("expiresAt") or 0) / 1000 < time.time()
+    except (TypeError, ValueError):
+        abgelaufen = False
+    # Der Zugriffstoken laeuft regelmaessig ab, die CLI erneuert ihn beim naechsten Aufruf.
+    return _weg("angemeldet", grund="access_token_abgelaufen") if abgelaufen else _weg("angemeldet")
+
+
 def hydrogen_tag_max() -> int:
     """Tagesdeckel fuer /ai/claude ueber agy. Vorgabe 85 (Cloud, #3652): zusammen mit
     den 500 der Sprechstile deutlich unter der bekannten Grenze von rund 970."""
@@ -339,6 +432,8 @@ def _anmeldung_mtime(weg: str) -> Optional[float]:
     try:
         if weg == "agy":
             pfad = os.path.join(_agy_home(), *_AGY_TOKEN)
+        elif weg == "claude":
+            pfad = _claude_anmeldung()
         else:
             home = os.getenv("CODEX_HOME") or os.path.join(
                 os.getenv("CLI_HOME") or pwd.getpwuid(os.getuid()).pw_dir, ".codex")
@@ -397,4 +492,5 @@ def _mit_ausgang(weg: str, basis: dict) -> dict:
 def wege(cli_status: Callable[[str], dict]) -> dict:
     return {"wege": {"agy": _mit_ausgang("agy", agy()),
                      "codex": _mit_ausgang("codex", codex(cli_status)),
+                     "claude": _mit_ausgang("claude", claude()),
                      "openai_schluessel": openai_text.weg_zustand()}}
