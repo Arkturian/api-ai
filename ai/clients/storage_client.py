@@ -12,6 +12,7 @@ import os
 from typing import Optional, Dict, Any
 from pydantic import BaseModel
 from ai.services import aufruf as _aufruf  # noqa: E402  #4132
+from ai.services import privat_ablage as _privat_ablage  # noqa: E402  6701/I21
 
 
 class StorageObject(BaseModel):
@@ -91,6 +92,7 @@ async def save_file_and_record(
     private: bool = False,  # vertraulich: /storage/media liefert nur an Eigentuemer/Admin (403 sonst)
     grant_scope: Optional[str] = None,  # bindet das Objekt beim Upload an einen Scope (media_grants)
     ttl_hours: Optional[int] = None,  # Storage loescht das Objekt nach N Stunden selbst
+    auftrag=None,  # 6701/I21: privat_auftrag.Auftrag; None = Auftrag des laufenden Aufrufs
     reuse_existing: bool = False,  # AI-generated content is always a new work — storage's
     # filename-based reuse (its default!) silently OVERWRITES an earlier object when two
     # generations finish in the same second (timestamp filenames, Issue #512: two parallel
@@ -154,6 +156,10 @@ async def save_file_and_record(
     # owner_email entstand die Bindung (130174).
     if owner_email and not grant_scope:
         form_data["owner_email"] = owner_email
+    # 6701/I21: Auftrag eines privaten Kontos -> verschluesselt im Namen der Inhaberin.
+    koepfe = {"X-API-KEY": STORAGE_API_KEY, **_aufruf.herkunft_kopf()}  # #4132
+    privat = _privat_ablage.vorbereiten(form_data, koepfe, auftrag)
+    grant_scope = form_data.get("grant_scope")  # bei privat ggf. verworfen (fremder Agent)
 
     # Detect MIME type from filename extension
     mime_type, _ = mimetypes.guess_type(original_filename)
@@ -171,8 +177,9 @@ async def save_file_and_record(
             f"{STORAGE_API_URL}/storage/upload",
             files=files,
             data=form_data,
-            headers={"X-API-KEY": STORAGE_API_KEY, **_aufruf.herkunft_kopf()}  # #4132
+            headers=koepfe,
         )
+        _privat_ablage.antwort_pruefen(response, privat)
         response.raise_for_status()
 
         # Parse response

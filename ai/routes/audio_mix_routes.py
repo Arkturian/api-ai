@@ -248,7 +248,7 @@ async def audio_mix(req: MixRequest):
             if alt.get("payload_hash") != h:
                 raise HTTPException(status_code=409, detail={"error": "request_id_payload_mismatch", "request_id": rid})
             if alt.get("state") == "done":
-                out = dict(alt["result"]); out["replayed"] = True
+                out = nj.wiederholung(alt)  # 6701/I21: 410 bei privat
                 return out
             if alt.get("state") == "running" and not alt.get("stale"):
                 raise HTTPException(status_code=409, detail={"error": "mix_in_progress", "request_id": rid}, headers={"Retry-After": "5"})

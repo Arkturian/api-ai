@@ -25,6 +25,12 @@ Ausgerollt wird nur über `./devops release` (dev → main → Actions). Ein Pus
 - **pdftoppm** (Systempaket `poppler-utils`) im PATH des Dienstes: PDF-Seiten für den Bildweg von `/ai/gemini` (#4580, Belege). Fehlt es, meldet `/health` → `pdf.faehig: false` mit `grund: pdftoppm_fehlt`, und eine PDF im Bildweg gibt 503 `pdf_werkzeug_fehlt`. Bilder ohne PDF gehen weiter.
 - **ffmpeg und ffprobe** im PATH des Dienstes: Transkription (Format, Umwandlung, Dauer), TTS, Mischen, Abschrift. Fehlen sie, meldet `/health` → `transcribe.faehig: false` mit `grund: ffmpeg_fehlt`, und `/ai/transcribe` antwortet 503 `transcribe_nicht_bereit` (#4468). Die cloud-api blendet danach das Mikrofon aus.
 - **Vorlesen ohne Ablage** (`POST /ai/tts/sprechen`, #4475): OpenAI-TTS mit dem Schlüssel dieser Instanz, liefert `audio/mpeg` direkt, nichts im Storage, kein Text im Log. Leser ist die cloud-api (Vorlesen im Portal). Tor ist die Bezahlpfad-Middleware (`/ai/tts`): am Kern ohne Schlüssel wie `/ai/transcribe`, auf Kundeninstanzen `X-API-KEY` der Instanz. Vorher Monatstopf (`OPENAI_MONTHLY_BUDGET_EUR`, 429 `openai_monatsgrenze`), danach Buchung im Kostenbuch (`openai_tts`). `/health` → `tts.faehig` folgt `OPENAI_API_KEY`.
+- **Private Konten** (Projekt 39, 6701/I21): Ob ein Auftrag von einem privaten Konto kommt, liest api-ai aus dem geprüften JWT (Claim `privat`, Inhaberin `email` bzw. beim Agenten `owner_email`). Bei Dienst-JWT mit `X-Auftrag-Mensch` und bei Tokens ohne Claim fragt sie die auth-api (`GET /api/v1/auth/users/privat`, Recht `users:read-privat` für `service:api-ai-arkserver`, 60 s Zwischenspeicher). 404, Fehler oder ein gerade nicht prüfbares Token gelten als privat. Folgen bei privat:
+  - Ablage nur verschlüsselt im Namen der Inhaberin (`encrypted=true`, `X-On-Behalf-Of`) mit dem eigenen Storage-Schlüssel `ki-ablage`; Agenten-Bindung (`grant_scope`) nur an den Agenten der Inhaberin. Fehlt Schlüssel oder Inhaberin: 503, nie Klartext. Gilt für alle sechs Ablagewege (storage_client, flow, kling, hunyuan3d, narration_service; die Vision-Brücke legt dann gar nichts ab).
+  - Auftragsdateien ohne Ergebnis und ohne Nebendateien, Wiederholung derselben `request_id` 410 `privat_ohne_wiederholung`.
+  - Abschrift, Vorschläge, Fassung, Schnitt und Ton: 403 `privat_weg_nicht_verfuegbar` (sie legen Aufnahme und Wörter auf dem Rechner ab).
+  - Sprachprotokoll `/ai/realtime/devlog` speichert nur für nachweislich nicht private Konten.
+  - Journal: jede Zeile des Aufrufs nur als `[privat] <logger>.<funktion>`.
 - **Anbieter mit Schlüssel:** OpenAI (TTS, STT, Realtime, Bild), ElevenLabs, MiniMax, Kling, Tencent Hunyuan, TypeSafe/Jev, useapi (Flow). Auf oneal sind alle Anbieterschlüssel leer.
 
 ## Konfiguration
@@ -43,6 +49,10 @@ Quelle je Wert. Geheimnisse stehen hier nur mit Namen.
 | `VISION_LOKALE_WURZELN` | Umgebung des Knotens, siehe unten |
 | `VISION_PDF_MAX_SEITEN` (Vorgabe 20, sonst 422 `pdf_zu_viele_seiten`), `VISION_PDF_DPI` (Vorgabe 150) | Umgebung des Knotens, dienstlokal |
 | CLI-Homes (`CODEX_HOME`, `CLI_HOME`, `CLAUDE_CONFIG_DIR`, `HOME`) | Drop-ins `codex_home.conf`, `cli_home.conf`, `zzz-apiai.conf` |
+| Storage-Schlüssel `ki-ablage` (`STORAGE_KI_ABLAGE_SCHLUESSEL`) für private Konten | `/etc/api-ai/storage-ki-ablage.env` (0600), Drop-in `ki-ablage.conf` mit `EnvironmentFile=-`; ausgestellt von Storage (`scripts/service_keys.py`, Profil `ki-ablage`). Fehlt er, scheitern nur Ablagen privater Konten (503). |
+| Auskunft „privat?“ (`AUTH_API_URL`, sonst Ursprung von `API_AI_DIENST_TOKEN_URL`) | Dienstausweis `/etc/api-ai/dienst-ausweis.env` |
+| Akten privater Kling-/Hunyuan-Aufträge (`PRIVAT_AKTEN_DIR`, Vorgabe `/var/lib/api-ai/privat_auftraege`) | dienstlokal; Akten verfallen nach 7 Tagen |
+| Aufräumen im Takt (`AUFRAEUMEN_TAKT`, Vorgabe an; `aus` nur für Tests) | dienstlokal |
 | Geheimnisse | `/etc/api-ai/secrets.env` (`00-secrets.conf`), `/etc/api-ai/dienst-ausweis.env`, `/etc/api-ai/typesafe.env`, `/etc/api-ai/useapi.env`, `.env` im Code-Ordner (`env-file.conf`) |
 
 ### `VISION_LOKALE_WURZELN`
@@ -77,6 +87,13 @@ curl -fsS http://127.0.0.1:8000/health
 #   transcribe {faehig, grund (ffmpeg_fehlt | anbieter_fehlt | nicht_pruefbar), fehlt}
 #   pdf {faehig, max_seiten | grund (pdftoppm_fehlt | nicht_pruefbar)}
 #   tts {faehig, modelle | grund (openai_nicht_konfiguriert | nicht_pruefbar)}
+
+# Aufräumen im Takt (6701/I21): ein Durchgang kurz nach dem Start, danach alle 24 h
+sudo journalctl -u api-ai --since "-1 day" -o cat | grep "aufraeumen:"
+#   erwartet: aufraeumen: Takt gestartet … und aufraeumen: {'grabsteine': n, 'vision_kopien': n, …}
+
+# Private Konten (6701/I21): Dienst-JWT mit X-Auftrag-Mensch einer unbekannten Adresse
+#   -> gilt als privat -> 403 privat_weg_nicht_verfuegbar auf /ai/audio/abschrift
 
 # Umgebung im LAUFENDEN Prozess, nicht in der Datei
 PID=$(systemctl show -p MainPID --value api-ai)
@@ -129,7 +146,9 @@ Zuletzt geprobt:
 
 - Die Knoten haben verschiedene Layouts (Code-Pfad, Port, Benutzer, Upload-Ordner). Eine Vorgabe im Code passt nur zum Kern.
 - Text und Vision hängen an Abo-Anmeldungen der CLIs. Laufen sie ab, scheitern die Wege mit 502, bis ein Mensch neu anmeldet.
-- Die Auftragsdateien unter `/var/lib/api-ai/narrate_jobs` werden noch nicht aufgeräumt (#4410).
+- Aufräumen (6701/I21, ersetzt #4410): Nach 30 Tagen bleibt vom Auftrag nur ein Grabstein mit Steuerfeldern; Nebendateien (Alignment, Abschrift, Aufnahme) fallen weg. Bildkopien für CLI-Vision verfallen nach 1 h.
+- Private Konten: Das Modell selbst sieht den Inhalt weiter (Anbieter des Abos bzw. Schlüssels). Ein privates Konto, das die storage-api nicht kennt, bekommt keine Ablage (403 `unknown_principal` → 503). Ohne Ablage-Schlüssel `ki-ablage` gibt es für private Konten keine Ablage.
+- Uvicorn-Zugriffszeilen nennen Pfad und Status, keinen Inhalt; `print`-Ausgaben gehen am Journal-Filter vorbei, darum tragen sie keine Inhalte mehr.
 - Der Deploy-Job entpackt nur und löscht nichts. Dateien, die im Repo längst fehlen, bleiben im Serving-Ordner liegen, etwa `ai/routes/cost_routes.py` und `ai/services/cost_service.py` am Kern (Stand 30.11.).
 - Die Sperre für Kunden-Mandanten sieht nur Aufrufe mit geprüftem JWT eines Mandanten. Aufrufe nur mit `X-Agent-Name` oder ganz ohne Anmeldung erfasst sie nicht, das schließt erst das Kern-Tor (#1184, zurückgestellt).
 - Ohne Eintrag im Zugangsregister weist die Sperre einen Kunden-Mandanten mit 403 `kein_dienstweg` ab. Für edera fehlt am 01.12. noch die Bilder-Vorgabe (`weg: pool`), die nur der Owner von edera setzen kann.

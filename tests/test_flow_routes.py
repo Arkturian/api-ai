@@ -146,7 +146,7 @@ def test_gleichzeitige_abfragen_verklemmen_nicht_und_sichern_einmal(up, monkeypa
     _fertig(up)
     zaehler = {"n": 0}
 
-    async def langsam(url, c, l, name):
+    async def langsam(url, c, l, name, **ablage):  # 6701/I21: konto= kommt mit
         zaehler["n"] += 1
         await asyncio.sleep(0.8)
         return {"storage_object_id": 7, "storage_url": "u"}

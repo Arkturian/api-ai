@@ -96,7 +96,7 @@ def _job_vorab(rid: Optional[str], kind: str, nutzlast: dict):
         raise HTTPException(status_code=409, detail={"error": "request_id_payload_mismatch", "request_id": rid})
     st = alt.get("state")
     if st == "done":
-        out = dict(alt["result"]); out["replayed"] = True
+        out = nj.wiederholung(alt)  # 6701/I21: 410 bei privat
         return out
     if st == "running":
         raise HTTPException(status_code=409, detail={"error": f"{kind}_in_progress", "request_id": rid, "stale": bool(alt.get("stale"))},
@@ -170,7 +170,7 @@ async def generate_speech_endpoint(
         # CRITICAL VALIDATION: Prevent JSON from being synthesized (costs money!)
         if req.content and req.content.text and is_likely_json(req.content.text):
             print(f"🚫 TTS BLOCKED: Text looks like JSON structure!")
-            print(f"🚫 First 200 chars: {req.content.text[:200]}")
+            print(f"🚫 Text: {len(req.content.text)} Zeichen")  # 6701/I21: kein Inhalt ins Journal
             raise HTTPException(
                 status_code=400,
                 detail="TTS generation blocked: Text appears to be JSON. JSON should be parsed, not spoken."
@@ -273,7 +273,7 @@ async def generate_sfx_endpoint(
     try:
         from elevenlabs.client import AsyncElevenLabs
 
-        print(f"--- SFX Gen: Generating SFX for prompt: '{request.prompt[:80]}...'")
+        print(f"--- SFX Gen: Generating SFX ({len(request.prompt)} Zeichen Prompt)")  # 6701/I21
         from ai.services.elevenlabs_cost_tracker import elevenlabs_cost_tracker
         elevenlabs_cost_tracker.pre_check(0, endpoint="gensfx")
         if rid:

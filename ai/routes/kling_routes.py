@@ -32,6 +32,8 @@ import uuid
 from ai.clients.storage_client import storage_api_key
 from ai import auth_guard as _ag
 from ai.services import aufruf as _aufruf  # noqa: E402  #4132
+from ai.services import privat_ablage as _pab  # noqa: E402  6701/I21
+from ai.services import privat_auftrag as _pa  # noqa: E402  6701/I21
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -187,7 +189,7 @@ class KlingVideoRequest(BaseModel):
 
 
 async def _save_video_to_storage(url: str, collection_id: Optional[str],
-                                 link_id: Optional[str]) -> Dict[str, Any]:
+                                 link_id: Optional[str], konto=None) -> Dict[str, Any]:
     """Stream the finished video into storage-api (size-capped)."""
     import httpx
     storage_url = os.getenv("STORAGE_API_URL", "https://api-storage.arkturian.com")
@@ -212,12 +214,15 @@ async def _save_video_to_storage(url: str, collection_id: Optional[str],
                 data["collection_id"] = collection_id
             if link_id:
                 data["link_id"] = link_id
+            koepfe = {"X-API-KEY": storage_api_key(), **_aufruf.herkunft_kopf()}  # #4132
+            privat = _pab.vorbereiten(data, koepfe, konto)  # 6701/I21
             up = await client.post(
                 f"{storage_url}/storage/upload",
                 files={"file": (f"kling_{uuid.uuid4().hex[:8]}.mp4", bytes(buf), "video/mp4")},
                 data=data,
-                headers={"X-API-KEY": storage_api_key(), **_aufruf.herkunft_kopf()},  # #4132
+                headers=koepfe,
             )
+            _pab.antwort_pruefen(up, privat)
             up.raise_for_status()
             sid = up.json().get("id")
             logger.info(f"kling: saved video ({total} bytes) -> media/{sid}")
@@ -366,6 +371,8 @@ async def kling_image_to_video(request: KlingVideoRequest, api_key: str = Depend
     task_id = data.get("task_id")
     if not task_id:
         raise HTTPException(status_code=502, detail=f"Kling returned no task_id: {data}")
+    # 6701/I21: Wer den Auftrag erteilt hat, zaehlt auch bei einer spaeteren Statusabfrage.
+    _pa.merken("kling", task_id, _aufruf.privat())
     logger.info(f"kling: submitted task {task_id} (model={request.model_name or 'default'})")
 
     if not request.wait_for_result:
@@ -405,7 +412,8 @@ async def kling_image_to_video(request: KlingVideoRequest, api_key: str = Depend
 async def kling_status(task_id: str, save_to_storage: bool = False,
                        collection_id: Optional[str] = "ai-generated-video",
                        link_id: Optional[str] = None,
-                       api_key: str = Depends(get_api_key)):
+                       api_key: str = Depends(get_api_key),
+                       abfrager=Depends(_pa.aus_anfrage)):
     """Poll a Kling job. Optionally persist the video on success."""
     task = await _kling_call("GET", f"/v1/videos/image2video/{task_id}")
     status = task.get("task_status") or "unknown"
@@ -414,7 +422,8 @@ async def kling_status(task_id: str, save_to_storage: bool = False,
     if status == "failed":
         out["message"] = task.get("task_status_msg")
     if status == "succeed" and save_to_storage and video and video.get("url"):
-        out["saved"] = await _save_video_to_storage(video["url"], collection_id, link_id)
+        konto = _pa.strenger(_pa.wiederfinden("kling", task_id), abfrager)
+        out["saved"] = await _save_video_to_storage(video["url"], collection_id, link_id, konto)
     return out
 
 

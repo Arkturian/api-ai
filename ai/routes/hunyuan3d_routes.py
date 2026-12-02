@@ -30,6 +30,8 @@ import uuid
 from ai.clients.storage_client import storage_api_key
 from ai.provider_config import provider_missing
 from ai.services import aufruf as _aufruf  # noqa: E402  #4132
+from ai.services import privat_ablage as _pab  # noqa: E402  6701/I21
+from ai.services import privat_auftrag as _pa  # noqa: E402  6701/I21
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -165,7 +167,7 @@ def _recall_intent(job_id: str) -> dict:
 
 
 async def _save_files_to_storage(files: List[Dict[str, Any]], collection_id: Optional[str],
-                                 link_id: Optional[str]) -> List[Dict[str, Any]]:
+                                 link_id: Optional[str], konto=None) -> List[Dict[str, Any]]:
     """Download result files (size-capped) and persist them to storage-api."""
     import httpx
     storage_url = os.getenv("STORAGE_API_URL", "https://api-storage.arkturian.com")
@@ -212,12 +214,15 @@ async def _save_files_to_storage(files: List[Dict[str, Any]], collection_id: Opt
                     data["collection_id"] = collection_id
                 if link_id:
                     data["link_id"] = link_id
+                koepfe = {"X-API-KEY": storage_key, **_aufruf.herkunft_kopf()}  # #4132
+                privat = _pab.vorbereiten(data, koepfe, konto)  # 6701/I21
                 up = await client.post(
                     f"{storage_url}/storage/upload",
                     files={"file": (f"hunyuan3d_{uuid.uuid4().hex[:8]}.{ext}", bytes(buf), mime)},
                     data=data,
-                    headers={"X-API-KEY": storage_key, **_aufruf.herkunft_kopf()},  # #4132
+                    headers=koepfe,
                 )
+                _pab.antwort_pruefen(up, privat)
                 up.raise_for_status()
                 sid = up.json().get("id")
                 saved.append({
@@ -274,6 +279,8 @@ async def generate_3d(request: Gen3DRequest, api_key: str = Depends(get_api_key)
     if job_id:
         _remember_intent(job_id, request.save_to_storage,
                          request.collection_id, request.link_id)
+        # 6701/I21: Wer den Auftrag erteilt hat, zaehlt auch bei einer spaeteren Statusabfrage.
+        _pa.merken("gen3d", job_id, _aufruf.privat())
     if not job_id:
         raise HTTPException(status_code=502, detail=f"Hunyuan submit returned no JobId: {resp}")
     logger.info(f"gen3d: submitted job {job_id} "
@@ -311,7 +318,8 @@ async def generate_3d(request: Gen3DRequest, api_key: str = Depends(get_api_key)
 async def gen3d_status(job_id: str, save_to_storage: Optional[bool] = None,
                        collection_id: Optional[str] = None,
                        link_id: Optional[str] = None,
-                       api_key: str = Depends(get_api_key)):
+                       api_key: str = Depends(get_api_key),
+                       abfrager=Depends(_pa.aus_anfrage)):
     """Poll a Hunyuan 3D job; persist results on DONE.
 
     `save_to_storage` defaults to the intent recorded when the job was
@@ -333,7 +341,8 @@ async def gen3d_status(job_id: str, save_to_storage: Optional[bool] = None,
     coll = collection_id or intent.get("collection_id") or "ai-generated-3d"
     lid = link_id if link_id is not None else intent.get("link_id")
     if status == "DONE" and do_save and out["files"]:
-        out["saved"] = await _save_files_to_storage(out["files"], coll, lid)
+        konto = _pa.strenger(_pa.wiederfinden("gen3d", job_id), abfrager)
+        out["saved"] = await _save_files_to_storage(out["files"], coll, lid, konto)
     elif status == "DONE" and not do_save:
         # Sichtbar machen, dass NICHT gespeichert wurde — die Tencent-URLs
         # laufen ab, und ein stilles Nichts ist hier der teure Fall.

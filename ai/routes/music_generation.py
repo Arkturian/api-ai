@@ -16,7 +16,7 @@ from ai.provider_config import provider_missing
 
 async def generate_music_stable_audio(prompt: str, duration_ms: Optional[int] = 30000) -> dict:
     """Generate music using Stable Audio via AIMLAPI"""
-    print(f"--- Music Gen: Generating music with Stable Audio for prompt: '{prompt[:80]}...'")
+    print(f"--- Music Gen: Generating music with Stable Audio ({len(prompt)} Zeichen Prompt)")  # 6701/I21
 
     aimlapi_key = (os.getenv("AIMLAPI_KEY") or "").strip()
     if not aimlapi_key:
@@ -157,7 +157,7 @@ def plan_pruefen(plan) -> dict:
 async def generate_music_elevenlabs(prompt: str, duration_ms: Optional[int] = 30000,
                                     composition_plan: Optional[dict] = None) -> dict:
     """Generate music using ElevenLabs Music API"""
-    print(f"--- Music Gen (ElevenLabs): Generating music for prompt: '{prompt[:80]}...'")
+    print(f"--- Music Gen (ElevenLabs): Generating music ({len(prompt)} Zeichen Prompt)")  # 6701/I21
 
     eleven_key = (os.getenv("ELEVENLABS_API_KEY") or "").strip()
     if not eleven_key:

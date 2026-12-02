@@ -39,3 +39,11 @@ def herkunft_kopf(tenant: Optional[str] = None) -> Dict[str, str]:
     (lieber keine Herkunft als eine falsche)."""
     t = tenant if isinstance(tenant, str) and _MANDANT_RE.fullmatch(tenant or "") else mandant()
     return {"X-Caller-Tenant": t} if t else {}
+
+
+def privat():
+    """6701/I21: Auftrag des laufenden Aufrufs (privat_auftrag.Auftrag). Ausserhalb eines
+    POST /ai/* gibt es keinen: OFFEN. Wege ausserhalb (Statusabfragen) ermitteln selbst."""
+    from ai.services.privat_auftrag import OFFEN, Auftrag
+    a = (KONTEXT.get() or {}).get("privat")
+    return a if isinstance(a, Auftrag) else OFFEN

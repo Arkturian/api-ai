@@ -715,7 +715,7 @@ async def generate_gemini_tts(text: str, language: str, voice: str, speed: float
         # We will return a placeholder and implement the full logic in the next step in main.py
         
         # This is a conceptual placeholder.
-        print(f"--- INFO [Gemini TTS]: Simulating generation for text: '{text[:50]}...'")
+        print(f"--- INFO [Gemini TTS]: Simulating generation ({len(text)} Zeichen)")  # 6701/I21
         # In the real implementation in main.py, we will make the actual API call.
         # For now, returning empty bytes to signify success in this stage.
         

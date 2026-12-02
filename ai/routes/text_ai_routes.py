@@ -3391,6 +3391,10 @@ async def gemini_vision_endpoint(
         storage_key = storage_api_key()
 
         image_urls = []
+        _privat_bilder = None
+        if images_b64 and _aufruf.privat().privat:
+            import tempfile
+            _privat_bilder = tempfile.mkdtemp(prefix="vision-privat-", dir="/tmp")  # 0700, Wurzel /tmp/ erlaubt
         if images_b64:
             async with httpx.AsyncClient(timeout=30.0) as client:
                 for i, img_b64 in enumerate(images_b64):
@@ -3410,6 +3414,14 @@ async def gemini_vision_endpoint(
                             or img_bytes.startswith(b"GIF8")
                             or (img_bytes[:4] == b"RIFF" and img_bytes[8:12] == b"WEBP")):
                         raise HTTPException(status_code=422, detail={"error": "vision_not_an_image"})
+                    if _privat_bilder is not None:
+                        # 6701/I21: Bild eines privaten Kontos nie (oeffentlich) in den Storage;
+                        # lokal an gemini_endpoint, der es in seinen Arbeitsordner kopiert.
+                        _ziel = os.path.join(_privat_bilder, f"vision_{i}.{ext}")
+                        with open(_ziel, "wb") as _fh:
+                            _fh.write(img_bytes)
+                        image_urls.append(_ziel)
+                        continue
                     resp = await client.post(
                         f"{storage_url}/storage/upload",
                         files={"file": (f"vision_{uuid.uuid4().hex[:8]}_{i}.{ext}", img_bytes, mime_type)},
@@ -3427,7 +3439,12 @@ async def gemini_vision_endpoint(
         if model:
             logger.info(f"Vision: ignoring requested model={model!r}; gemini CLI uses its default")
         delegate = Prompt(prompt=prompt_text, system=prompt.system, image_paths=image_urls or None)
-        return await gemini_endpoint(delegate, model=None, api_key=api_key)
+        try:
+            return await gemini_endpoint(delegate, model=None, api_key=api_key)
+        finally:
+            if _privat_bilder is not None:
+                import shutil
+                shutil.rmtree(_privat_bilder, ignore_errors=True)
 
     except HTTPException:
         raise

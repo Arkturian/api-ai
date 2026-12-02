@@ -77,6 +77,8 @@ from ..services.realtime_budget_guard import (
 )
 from ai.provider_config import provider_missing
 from ai.services import auth_konfig
+from ai.services import aufruf as _aufruf_i21  # 6701/I21
+from ai.services import privat_auftrag as _privat_auftrag_i21  # 6701/I21
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -5936,6 +5938,18 @@ def _pruefe_devlog_einwilligung(consent: Optional[bool]) -> None:
     )
 
 
+async def _devlog_konto_offen(grant) -> bool:
+    """True nur, wenn das Konto des Grants nachweislich nicht privat ist (6701/I21).
+    Der Grant nennt nur die user_id (`sub`); gefragt wird die auth-api. Antwortet sie
+    nicht eindeutig (auch solange sie `user_id` nicht kennt), gilt: nicht ablegen."""
+    a = _aufruf_i21.privat()
+    if a.privat:
+        return False
+    if a.grund in ("claim", "auskunft"):
+        return True
+    return await _privat_auftrag_i21.nachweislich_offen("user_id", str(getattr(grant, "sub", "") or ""))
+
+
 @router.post("/realtime/devlog")
 async def realtime_devlog_upsert(
     body: DevlogUpsertRequest,
@@ -5959,6 +5973,13 @@ async def realtime_devlog_upsert(
     # trotzdem 500 gemeldet. Ein Riegel an derselben Stelle wäre ein
     # Riegel, der die Tür erst hinter dem Gast zuzieht.
     _pruefe_devlog_einwilligung(body.retention_consent)
+    # 6701/I21: Das Protokoll ist die Abschrift eines Sprachgespraechs. Abgelegt wird
+    # nur, wenn feststeht, dass das Konto nicht privat ist. Der Grant nennt weder
+    # E-Mail noch Claim `privat`; bis die auth-api nach user_id Auskunft gibt,
+    # ist der Status unbestimmbar, und es wird nichts gespeichert (fail-closed).
+    if not await _devlog_konto_offen(grant):
+        return {"ok": True, "gespeichert": False, "grund": "privat_status_unbestimmbar",
+                "voice_session_id": body.voice_session_id}
     # Stable-id owner bucket — Codex Punkt 5 (no email-as-primary-key).
     owner_key = f"{grant.sub}:{grant.tenant_id}:{grant.profile_id}"
     path = _devlog_path(owner_key, body.voice_session_id)

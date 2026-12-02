@@ -121,7 +121,7 @@ class AudioDramaGenerator:
         image_prompt_response = await model.generate_content_async(image_prompt_request)
         image_prompt = image_prompt_response.text.strip()
         
-        print(f"--- Audio Drama: Received image prompt: '{image_prompt}'")
+        print(f"--- Audio Drama: Received image prompt ({len(image_prompt or '')} Zeichen)")  # 6701/I21
         
         return await generate_image_endpoint(
             ImageGenRequest(prompt=image_prompt, link_id=self.request.id, owner_user_id=None),

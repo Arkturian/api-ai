@@ -163,7 +163,9 @@ def reservieren(request_id: str, hash_: str, kind: str = "narrate", extra: Optio
     d = {"request_id": request_id, "kind": kind, "state": "running", "payload_hash": hash_,
          "stage": "pre_tts", "created_at": datetime.now().isoformat(),
          "updated_at": datetime.now().isoformat()}
-    if extra:
+    if _privat():
+        d["privat"] = True  # 6701/I21: nur Steuerfelder, keine Zusatzangaben
+    elif extra:
         d.update(extra)
     with sperre(request_id):
         return d if _atomar_neu(request_id, d) else None
@@ -181,6 +183,8 @@ def uebernehmen(request_id: str, hash_: str, kind: str, erlaubt) -> Optional[dic
         d = {"request_id": request_id, "kind": kind, "state": "running", "payload_hash": hash_,
              "stage": "pre_tts", "created_at": alt.get("created_at") or datetime.now().isoformat(),
              "attempts": int(alt.get("attempts", 0)) + 1}
+        if _privat() or alt.get("privat"):
+            d["privat"] = True
         schreiben(d)
         return d
 
@@ -217,9 +221,32 @@ def stufe(request_id: str, stage: str) -> None:
 
 def abschliessen(request_id: str, result: dict) -> None:
     d = lesen(request_id) or {"request_id": request_id}
-    d.update({"state": "done", "result": result, "stage": "done"})
+    if d.get("privat") or _privat():
+        # 6701/I21: Das Ergebnis eines privaten Kontos bleibt nicht auf dem Rechner.
+        d.update({"state": "done", "stage": "done", "privat": True, "ergebnis": "nicht_aufbewahrt"})
+        d.pop("result", None)
+    else:
+        d.update({"state": "done", "result": result, "stage": "done"})
     d.pop("stale", None)
     schreiben(d)
+
+
+def wiederholung(alt: dict) -> dict:
+    """Ergebnis fuer eine Wiederholung derselben Kennung. Ein privater Auftrag hat
+    keins aufbewahrt: 410 privat_ohne_wiederholung."""
+    if alt.get("privat") or "result" not in alt:
+        from fastapi import HTTPException
+        raise HTTPException(status_code=410, detail={
+            "error": "privat_ohne_wiederholung", "request_id": alt.get("request_id"),
+            "hint": "Ergebnisse privater Konten werden nicht aufbewahrt. Fuer einen neuen Lauf eine neue request_id waehlen."})
+    out = dict(alt["result"])
+    out["replayed"] = True
+    return out
+
+
+def _privat() -> bool:
+    from ai.services import aufruf
+    return bool(aufruf.privat().privat)
 
 
 def scheitern(request_id: str, status_code: Optional[int], detail: Any) -> str:
@@ -272,8 +299,7 @@ def vorab(rid: Optional[str], kind: str, nutzlast: dict):
         raise HTTPException(status_code=409, detail={"error": "request_id_payload_mismatch", "request_id": rid})
     st = alt.get("state")
     if st == "done":
-        out = dict(alt["result"]); out["replayed"] = True
-        return out
+        return wiederholung(alt)
     if st == "running":
         raise HTTPException(status_code=409, detail={"error": f"{kind}_in_progress", "request_id": rid, "stale": bool(alt.get("stale"))},
                             headers={"Retry-After": "5"})
@@ -322,7 +348,10 @@ def _nebendatei_pfad(request_id: str, name: str) -> Path:
 def nebendatei_schreiben(request_id: str, name: str, data: Any) -> None:
     """Grosse Rohdaten (Zeichen-Alignment) neben dem Auftrag, nicht in der
     Antwort. Sie sind der Stoff, aus dem eine Korrektur OHNE Neusprechen
-    gemacht wird — Aufnahme 125030 (13.09.) hatte sie nicht mehr."""
+    gemacht wird — Aufnahme 125030 (13.09.) hatte sie nicht mehr.
+    6701/I21: Bei einem privaten Konto wird nichts abgelegt."""
+    if _privat():
+        return
     jobs_dir().mkdir(parents=True, exist_ok=True)
     ziel = _nebendatei_pfad(request_id, name)
     tmp = ziel.with_suffix(".tmp")
@@ -382,29 +411,59 @@ def korrigieren(request_id: str, result_neu: dict, aenderungen: list, quelle: st
         return d
 
 
-def aufraeumen() -> int:
-    """Nach TTL_DAYS wird das ERGEBNIS entfernt, die Kennung bleibt als
-    Grabstein (`tombstone: true`). Eine freigegebene Kennung koennte eine
-    alte Wiederholung neu bezahlen lassen (Review q-d98ba93140f0, Punkt 1)."""
-    grenze = time.time() - TTL_DAYS * 86400
+# 6701/I21 (ersetzt #4410): Was ein Grabstein behalten darf. Alles andere
+# (Ergebnis, Fehlertexte, Radio-Felder `text`, `eintraege`, `semantik`) faellt.
+STEUERFELDER = ("request_id", "kind", "state", "payload_hash", "stage", "created_at",
+                "updated_at", "attempts", "failed_stage", "aufrufer", "privat")
+
+
+def _json_oder_none(p: Path) -> Any:
+    if p.suffix != ".json":
+        return None
+    try:
+        return json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def _ist_auftrag(p: Path, d: Any) -> bool:
+    return isinstance(d, dict) and d.get("request_id") == p.name[:-len(".json")] and "state" in d
+
+
+def aufraeumen(jetzt: Optional[float] = None) -> int:
+    """Nach TTL_DAYS bleibt vom Auftrag nur ein Grabstein aus STEUERFELDERN
+    (`tombstone: true`). Eine freigegebene Kennung koennte eine alte
+    Wiederholung neu bezahlen lassen (Review q-d98ba93140f0, Punkt 1).
+    Nebendateien (Alignment, Abschrift, Aufnahme, Spitzenwerte, Vorschlaege)
+    aelter als TTL_DAYS werden geloescht. Rueckgabe: Zahl neuer Grabsteine."""
+    grenze = (time.time() if jetzt is None else jetzt) - TTL_DAYS * 86400
     n = 0
     try:
-        for p in jobs_dir().glob("*.json"):
-            if p.stat().st_mtime < grenze:
-                try:
-                    d = json.loads(p.read_text(encoding="utf-8"))
-                except (OSError, ValueError):
-                    continue
-                if d.get("tombstone"):
-                    continue
-                d.pop("result", None)
-                d.pop("result_original", None)
-                for name in NEBENDATEIEN:
-                    _nebendatei_pfad(d.get("request_id", p.stem), name).unlink(missing_ok=True)
-                d["tombstone"] = True
-                d["tombstoned_at"] = datetime.now().isoformat()
-                p.write_text(json.dumps(d, ensure_ascii=False), encoding="utf-8")
-                n += 1
+        dateien = list(jobs_dir().iterdir())
     except OSError:
-        pass
+        return 0
+    for p in dateien:
+        try:
+            if not p.is_file() or p.stat().st_mtime >= grenze:
+                continue
+            d = _json_oder_none(p)
+            if not _ist_auftrag(p, d):
+                p.unlink(missing_ok=True)  # Nebendatei oder Reste: weg
+                continue
+            if d.get("tombstone") and set(d) <= set(STEUERFELDER) | {"tombstone", "tombstoned_at"}:
+                continue
+            import glob as _glob
+            for q in jobs_dir().glob(_glob.escape(p.name[:-len(".json")]) + ".*"):
+                if q != p and not _ist_auftrag(q, _json_oder_none(q)):
+                    q.unlink(missing_ok=True)  # Nebendateien des Auftrags fallen mit
+            grab = {k: d[k] for k in STEUERFELDER if k in d}
+            grab["tombstone"] = True
+            grab["tombstoned_at"] = d.get("tombstoned_at") or datetime.now().isoformat()
+            tmp = p.with_suffix(".tmp")
+            tmp.write_text(json.dumps(grab, ensure_ascii=False), encoding="utf-8")
+            os.utime(tmp, (p.stat().st_atime, p.stat().st_mtime))
+            tmp.replace(p)
+            n += 1
+        except OSError:
+            continue
     return n

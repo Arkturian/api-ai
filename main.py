@@ -42,6 +42,8 @@ logging.basicConfig(
     format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
 )
 logger = logging.getLogger(__name__)
+from ai.services import privat_journal as _privat_journal  # noqa: E402  6701/I21
+_privat_journal.installieren("uvicorn", "uvicorn.error")
 from ai.clients.storage_abruf import AnfrageAusProtokoll  # noqa: E402
 logging.getLogger("httpx").addFilter(AnfrageAusProtokoll())
 
@@ -243,6 +245,16 @@ async def _aufrufer_protokoll(request, call_next):
                                  "jwt_typ": jwt_typ})
     except Exception as e:
         logging.getLogger("api-ai.aufrufer").warning("Aufrufer vorab: %s", type(e).__name__)
+    # 6701/I21: privates Konto? Eigener Schritt, der nie offen ausfaellt: aus_koepfen
+    # wirft nicht und ergibt im Zweifel privat.
+    from ai.services import aufruf as _af_p
+    from ai.services import privat_auftrag as _pa
+    _auftrag = await _pa.aus_koepfen(request.headers.get("authorization"),
+                                     request.headers.get("x-auftrag-mensch"))
+    if marke is None:
+        marke = _af_p.KONTEXT.set({"pfad": pfad, "aufrufer": caller, "quelle": quelle, "privat": _auftrag})
+    else:
+        _af_p.KONTEXT.get()["privat"] = _auftrag
     try:
         # 6586/I5: Kunden-Mandanten nie ueber Abos oder Schluessel des Betreibers
         # (ai/services/mandant_wege.py, MANDANT_WEGE beobachten|an|aus).
@@ -869,6 +881,14 @@ async def startup_event():
         import asyncio as _asyncio
         _asyncio.get_event_loop().create_task(codex_konten_routes.mess_schleife())
         logger.info("codex-konten: Messschleife gestartet")
+    # 6701/I21: Journal-Filter auch an Handlern, die uvicorn erst beim Start anlegt
+    _privat_journal.installieren("uvicorn", "uvicorn.error")
+    # 6701/I21 (ersetzt #4410): alte Auftragsdateien und Bildkopien im Takt aufraeumen
+    if (os.getenv("AUFRAEUMEN_TAKT") or "an").strip().lower() != "aus":
+        import asyncio as _asyncio
+        from ai.services import aufraeum_takt
+        _asyncio.get_event_loop().create_task(aufraeum_takt.schleife())
+        logger.info("aufraeumen: Takt gestartet (alle 24 h)")
     logger.info("✅ All AI services initialized")
 
 @app.on_event("shutdown")

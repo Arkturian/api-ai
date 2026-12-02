@@ -31,6 +31,7 @@ from pydantic import BaseModel, Field
 import google.generativeai as genai
 from ai.clients.storage_client import storage_api_key
 from ai.services import aufruf as _aufruf  # noqa: E402  #4132
+from ai.services import privat_ablage as _pab  # noqa: E402  6701/I21
 
 logger = logging.getLogger(__name__)
 
@@ -526,47 +527,23 @@ class NarrationService:
         storage_url = os.getenv("STORAGE_API_URL", "https://api-storage.arkturian.com")
         storage_key = storage_api_key()
 
-        boundary = "----NarrationUpload"
         filename = f"narration_{request.character.name}_{int(time.time())}.mp3"
-
-        body = (
-            f"--{boundary}\r\n"
-            f'Content-Disposition: form-data; name="file"; filename="{filename}"\r\n'
-            f"Content-Type: audio/mpeg\r\n\r\n"
-        ).encode() + audio_bytes + (
-            f"\r\n--{boundary}\r\n"
-            f'Content-Disposition: form-data; name="is_public"\r\n\r\n'
-            f'{str(request.save_options.get("is_public", True)).lower()}\r\n'
-            f"--{boundary}\r\n"
-            f'Content-Disposition: form-data; name="ai_mode"\r\n\r\nnone\r\n'
-        ).encode()
-
+        daten = {"is_public": str(request.save_options.get("is_public", True)).lower(), "ai_mode": "none"}
         if request.save_options.get("link_id"):
-            body += (
-                f"--{boundary}\r\n"
-                f'Content-Disposition: form-data; name="link_id"\r\n\r\n'
-                f'{request.save_options["link_id"]}\r\n'
-            ).encode()
-
+            daten["link_id"] = str(request.save_options["link_id"])
         if request.collection_id:
-            body += (
-                f"--{boundary}\r\n"
-                f'Content-Disposition: form-data; name="collection_id"\r\n\r\n'
-                f'{request.collection_id}\r\n'
-            ).encode()
-
-        body += f"--{boundary}--\r\n".encode()
+            daten["collection_id"] = str(request.collection_id)
+        koepfe = {"X-API-KEY": storage_key, **_aufruf.herkunft_kopf()}  # #4132
+        privat = _pab.vorbereiten(daten, koepfe)  # 6701/I21: privates Konto -> verschluesselt
 
         async with httpx.AsyncClient(timeout=30.0) as client:
             resp = await client.post(
                 f"{storage_url}/storage/upload",
-                content=body,
-                headers={
-                    "Content-Type": f"multipart/form-data; boundary={boundary}",
-                    "X-API-KEY": storage_key,
-                    **_aufruf.herkunft_kopf(),  # #4132
-                }
+                files={"file": (filename, audio_bytes, "audio/mpeg")},
+                data=daten,
+                headers=koepfe,
             )
+            _pab.antwort_pruefen(resp, privat)
             resp.raise_for_status()
             result = resp.json()
             storage_id = result.get("id")

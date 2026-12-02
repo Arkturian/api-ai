@@ -50,18 +50,26 @@ def test_ein_neuer_bezug_laesst_ihn_fehlschlagen(tmp_path):
     bei Baseline 0, sondern sobald etwas DAZUKOMMT. Ein Wächter, der
     einen wachsenden Berg nur meldet, gewöhnt seine Leser daran, dass
     er rot ist."""
-    ziel = os.path.join(WURZEL, "ai", "_leak_probe_tmp.py")
-    try:
-        with open(ziel, "w", encoding="utf-8") as f:
-            f.write("MARKE = \"O'Neal\"\n")
-        r = _lauf()
-        assert r.returncode == 1
-        assert "NEU HINZUGEKOMMEN" in r.stdout
-        assert "_leak_probe_tmp.py" in r.stdout
-    finally:
-        if os.path.exists(ziel):
-            os.remove(ziel)
-    assert _lauf().returncode == 0, "nach dem Aufräumen wieder grün"
+    # In einer Kopie, nie im echten Baum: Laufen die Tests in parallelen Teilen,
+    # sah test_set_auswahl die Probe-Datei und wurde rot (6701/I21, 02.12.2026).
+    import shutil
+    kopie = tmp_path / "kern"
+    shutil.copytree(os.path.join(WURZEL, "ai"), kopie / "ai",
+                    ignore=shutil.ignore_patterns("__pycache__"))
+    (kopie / "scripts").mkdir()
+    shutil.copy(SKRIPT, kopie / "scripts")
+    shutil.copy(os.path.join(WURZEL, "tenant-leak-baseline.txt"), kopie)
+    lauf = lambda: subprocess.run([sys.executable, str(kopie / "scripts" / "tenant_leak_check.py")],
+                                  capture_output=True, text=True, cwd=str(kopie))
+    assert lauf().returncode == 0, "die Kopie ist vorher gruen"
+    ziel = kopie / "ai" / "_leak_probe_tmp.py"
+    ziel.write_text("MARKE = \"O'Neal\"\n", encoding="utf-8")
+    r = lauf()
+    assert r.returncode == 1
+    assert "NEU HINZUGEKOMMEN" in r.stdout
+    assert "_leak_probe_tmp.py" in r.stdout
+    ziel.unlink()
+    assert lauf().returncode == 0, "nach dem Aufräumen wieder grün"
 
 
 def test_beseitigte_stellen_werden_gemeldet_nicht_verschwiegen():

@@ -76,7 +76,7 @@ class SpeechGenerator:
         image_prompt_response = await model.generate_content_async(image_prompt_request)
         image_prompt = image_prompt_response.text.strip()
 
-        print(f"--- Image Gen: Received prompt: '{image_prompt}'")
+        print(f"--- Image Gen: Received prompt ({len(image_prompt or '')} Zeichen)")  # 6701/I21
 
         # Generate image using the prompt
         try:

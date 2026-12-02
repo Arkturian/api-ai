@@ -34,6 +34,7 @@ from typing import Any, Dict, List, Optional
 import httpx
 from fastapi import APIRouter, Depends, Header, HTTPException
 from ai import auth_guard as _ag
+from ai.services import privat_ablage as _pab  # 6701/I21
 from pydantic import BaseModel, Field
 
 logger = logging.getLogger(__name__)
@@ -269,6 +270,20 @@ async def _bild_hochladen(wert: str) -> str:
 
 # --- Ergebnis sichern --------------------------------------------------------
 
+def _konto_fuer_akte() -> Dict[str, Any]:
+    """6701/I21: Ein privater Auftrag merkt sich Inhaberin und Status in der Akte,
+    denn das Video wird oft erst bei einer spaeteren Statusabfrage gesichert."""
+    from ai.services import aufruf
+    a = aufruf.privat()
+    return {"konto": a.fuer_akte()} if a.privat else {}
+
+
+def _konto_aus_akte(akte: Dict[str, Any]):
+    from ai.services.privat_auftrag import OFFEN, Auftrag
+    k = akte.get("konto")
+    return Auftrag.aus_akte(k) if isinstance(k, dict) else OFFEN
+
+
 async def _video_sichern(url: str, collection_id: Optional[str], link_id: Optional[str],
                          name: str, **ablage) -> Dict[str, Any]:
     return await _datei_sichern(url, None, "video/mp4", collection_id, link_id, name, **ablage)
@@ -277,7 +292,7 @@ async def _video_sichern(url: str, collection_id: Optional[str], link_id: Option
 async def _datei_sichern(url: Optional[str], inhalt: Optional[bytes], mime: str,
                          collection_id: Optional[str], link_id: Optional[str], name: str,
                          privat: bool = False, grant_scope: Optional[str] = None,
-                         mandant: Optional[str] = None) -> Dict[str, Any]:
+                         mandant: Optional[str] = None, konto=None) -> Dict[str, Any]:
     """Ergebnis von Google (Link oder Bytes) in den Storage legen.
 
     `mandant`: Herkunft fuer storage-api (#4132). Spaet gesicherte Videos nehmen
@@ -309,10 +324,14 @@ async def _datei_sichern(url: Optional[str], inhalt: Optional[bytes], mime: str,
                 daten["collection_id"] = collection_id
             if link_id:
                 daten["link_id"] = link_id
+            koepfe = {"X-API-KEY": storage_api_key(), **aufruf.herkunft_kopf(mandant)}
+            # 6701/I21: Auftrag eines privaten Kontos -> verschluesselt im Namen der Inhaberin.
+            # `konto` kommt bei spaet gesicherten Videos aus der Akte des Auftrags.
+            konto_privat = _pab.vorbereiten(daten, koepfe, konto)
             up = await c.post(f"{storage_url}/storage/upload",
                               files={"file": (name, bytes(buf), mime)},
-                              data=daten, headers={"X-API-KEY": storage_api_key(),
-                                                   **aufruf.herkunft_kopf(mandant)})
+                              data=daten, headers=koepfe)
+            _pab.antwort_pruefen(up, konto_privat)
             up.raise_for_status()
             antwort = up.json()
             sid = antwort.get("id")
@@ -355,7 +374,8 @@ async def _abschliessen(job_id: str, job: Dict[str, Any], *, sichern: bool,
                                                   akte.get("link_id", link_id), f"flow_{i}_{int(time.time())}.mp4",
                                                   **privat_ablage(bool(akte.get("private")),
                                                                   akte.get("agent") or "", akte.get("quelle") or ""),
-                                                  **({"mandant": akte["mandant"]} if akte.get("mandant") else {}))
+                                                  **({"mandant": akte["mandant"]} if akte.get("mandant") else {}),
+                                                  konto=_konto_aus_akte(akte))
         akte["gesichert"] = gesichert
         if not akte.get("gebucht") and _clips(job):
             from ai.services import bild_verbrauch as bv
@@ -477,6 +497,7 @@ async def flow_video(request: FlowVideoRequest,
         _schreiben(job_id, {"agent": agent, "quelle": quelle, "model": modell, "mandant": aufruf.mandant(),
                             "collection_id": request.collection_id, "link_id": request.link_id,
                             "private": bool(request.private),
+                            **_konto_fuer_akte(),
                             "angelegt": time.time(), "estimated_credits": schaetzung})
     logger.info("flow: Auftrag %s (%s, %ss, x%d) von %s", job_id, modell, request.duration,
                 request.count, agent)

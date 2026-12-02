@@ -26,6 +26,15 @@ from fastapi import HTTPException
 from ai.routes import realtime_routes as rr
 
 
+@pytest.fixture(autouse=True)
+def _konto_offen(monkeypatch):
+    """6701/I21: Abgelegt wird nur fuer ein nachweislich nicht privates Konto.
+    Diese Datei prueft die Einwilligung, nicht den Privat-Status."""
+    async def offen(grant):
+        return True
+    monkeypatch.setattr(rr, "_devlog_konto_offen", offen)
+
+
 def _grant():
     return SimpleNamespace(
         sub="11111111-2222-3333-4444-555555555555",

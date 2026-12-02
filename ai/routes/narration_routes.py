@@ -237,7 +237,7 @@ async def narrate(req: NarrationRequest, api_key: str = Depends(get_api_key)):
                     "error": "request_id_tombstoned", "request_id": rid,
                     "hint": "Ergebnis nach 30 Tagen entfernt; die Kennung bleibt belegt. Neue Kennung waehlen."})
             if st == "done":
-                r = NarrationResponse(**alt_eintrag["result"])
+                r = NarrationResponse(**narrate_jobs.wiederholung(alt_eintrag))  # 6701/I21: 410 bei privat
                 r.replayed = True
                 r.request_id = rid
                 return r

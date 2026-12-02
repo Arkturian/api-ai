@@ -133,3 +133,12 @@ def _kein_echter_config_schnappschuss(monkeypatch, tmp_path):
     """Seit #4270 liest die api-ai Werte wie ton.modus aus dem Schnappschuss der
     Config-API. Kein Test darf den echten unter /var/lib/api-ai lesen."""
     monkeypatch.setenv("AGENTOS_CONFIG_DATEI", str(tmp_path / "kein-schnappschuss.json"))
+
+
+@pytest.fixture(autouse=True)
+def _kein_aufraeum_takt_auf_echten_daten(monkeypatch, tmp_path):
+    """6701/I21: Der Start eines TestClient stoesst den Aufraeum-Takt an. Kein Test
+    darf ihn gegen /var/lib/api-ai laufen lassen: aus, Akten in tmp.
+    Tests des Takts schalten ihn selbst an."""
+    monkeypatch.setenv("AUFRAEUMEN_TAKT", "aus")
+    monkeypatch.setenv("PRIVAT_AKTEN_DIR", str(tmp_path / "privat-akten"))

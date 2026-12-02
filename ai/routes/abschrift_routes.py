@@ -27,7 +27,7 @@ import tempfile
 from pathlib import Path
 from typing import List, Optional
 
-from fastapi import APIRouter, Header, HTTPException, Request
+from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field, field_validator
 
@@ -35,7 +35,18 @@ from ai.services import abschrift_lang as al
 from ai.services import config_schnappschuss as cs
 
 logger = logging.getLogger("api-ai.abschrift")
-router = APIRouter()
+def _nicht_fuer_private_konten() -> None:
+    """6701/I21: Abschrift, Vorschlaege, Fassung, Schnitt und Ton legen Aufnahme,
+    Woerter und Semantik als Dateien neben dem Auftrag ab (narrate_jobs). Fuer ein
+    privates Konto gibt es diesen Weg deshalb nicht."""
+    from ai.services import aufruf
+    if aufruf.privat().privat:
+        raise HTTPException(status_code=403, detail={
+            "error": "privat_weg_nicht_verfuegbar",
+            "hint": "Dieser Weg legt Aufnahme und Abschrift auf dem Rechner ab und steht privaten Konten nicht zur Verfuegung."})
+
+
+router = APIRouter(dependencies=[Depends(_nicht_fuer_private_konten)])
 
 KIND = "abschrift"
 MAX_MB = int(os.getenv("ABSCHRIFT_MAX_MB", "1024"))

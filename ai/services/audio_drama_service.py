@@ -234,7 +234,7 @@ class AudioDramaGenerator(SpeechGenerator):
             except Exception:
                 pass
         except Exception as e:
-            print(f"DIALOG[{self.request.id}][ERROR]: {analyse_modell} call failed after {int((time.time()-t_start)*1000)}ms -> {e}")
+            print(f"DIALOG[{self.request.id}][ERROR]: {analyse_modell} call failed after {int((time.time()-t_start)*1000)}ms -> {type(e).__name__}")  # 6701/I21
             try:
                 from ai.routes.dialog_routes import set_dialog_status
                 set_dialog_status(self.request.id, phase="analyze", subphase="model_error", model=analyse_modell, error=str(e))
@@ -351,7 +351,7 @@ class AudioDramaGenerator(SpeechGenerator):
 
             return result
         except (json.JSONDecodeError, ValueError) as e:
-            print(f"DIALOG[{self.request.id}][ERROR]: Failed to parse Gemini response: {e}")
+            print(f"DIALOG[{self.request.id}][ERROR]: Failed to parse Gemini response: {type(e).__name__}")  # 6701/I21
             try:
                 from ai.routes.dialog_routes import set_dialog_status
                 set_dialog_status(self.request.id, phase="analyze", subphase="parse_error", error=str(e))
