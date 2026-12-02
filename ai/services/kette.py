@@ -75,8 +75,10 @@ DECKEL_CONFIG = {"claude": "ki.claude_tagesgrenze"}
 
 def deckel(weg: str) -> Tuple[str, int]:
     """Tagesdeckel je Weg. Reihenfolge: Schnappschuss (nur fuer Wege in DECKEL_CONFIG),
-    dann Umgebung, dann Vorgabe. 0 = kein Deckel. Ein ungueltiger Wert im Schnappschuss
-    gilt nicht: dann die Vorgabe, mit einer Zeile im Journal."""
+    dann Umgebung, dann Vorgabe. Im Schnappschuss gilt nur eine ganze Zahl ab 1 (die
+    Config-API liefert nie 0, #4784 53bd682); alles andere waere ein Defekt und oeffnet
+    den Deckel nicht: Vorgabe, mit einer Zeile im Journal. „Kein Deckel“ (0) gibt es nur
+    ueber die Umgebung des Knotens."""
     name, env, vorgabe = DECKEL[weg]
     schluessel = DECKEL_CONFIG.get(weg)
     if schluessel:
@@ -84,8 +86,10 @@ def deckel(weg: str) -> Tuple[str, int]:
         roh = cs.wert(schluessel)
         if roh is not None:
             try:
+                if isinstance(roh, bool):
+                    raise ValueError
                 wert = int(str(roh).strip())
-                if wert < 0:
+                if wert < 1:
                     raise ValueError
                 return name, wert
             except ValueError:

@@ -278,15 +278,17 @@ def test_deckel_ohne_schluessel_gilt_umgebung(client, monkeypatch, tmp_path, cli
     assert _kette_claude(client, monkeypatch).status_code == 429
 
 
-@pytest.mark.parametrize("roh", ["x", "-1", "1.5"])
+@pytest.mark.parametrize("roh", ["x", "-1", "1.5", "0", 0, True])
 def test_deckel_ungueltig_gilt_vorgabe(monkeypatch, tmp_path, roh):
+    """Die Config-API liefert nur ganze Zahlen ab 1; 0 im Schnappschuss oeffnet den Deckel nicht."""
     monkeypatch.setenv("KETTE_CLAUDE_TAG_MAX", "1")
     schnappschuss(tmp_path, monkeypatch, **{"ki.claude_tagesgrenze": roh})
     assert k.deckel("claude") == ("kette_claude", 100)
 
 
-def test_deckel_null_heisst_kein_deckel(monkeypatch, tmp_path):
-    schnappschuss(tmp_path, monkeypatch, **{"ki.claude_tagesgrenze": "0"})
+def test_deckel_null_nur_ueber_umgebung(monkeypatch, tmp_path):
+    monkeypatch.setenv("KETTE_CLAUDE_TAG_MAX", "0")
+    schnappschuss(tmp_path, monkeypatch, **{"ton.modus": "aus"})
     assert k.deckel("claude") == ("kette_claude", 0)
 
 
