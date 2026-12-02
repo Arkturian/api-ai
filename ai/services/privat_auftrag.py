@@ -72,11 +72,11 @@ def _sauber(wert: Optional[str]) -> Optional[str]:
 
 
 def schalter_pruefen() -> bool:
-    """Schalter `funktion.private_konten` aus dem Config-Schnappschuss der api-ai, wie in
-    der storage-api (N1): Nur ein ausdrueckliches `aus` schaltet Auskunft und fail-closed
-    ab. Fehlt der Schnappschuss oder der Wert, wird geprueft."""
+    """Schalter `ki.private_konten` aus dem Config-Schnappschuss der api-ai. Gleiche Regel
+    wie `funktion.private_konten` der storage-api (N1): Nur ein ausdrueckliches `aus`
+    schaltet Auskunft und fail-closed ab. Fehlt der Schnappschuss oder der Wert, wird geprueft."""
     from ai.services import config_schnappschuss as cs
-    return str(cs.wert("funktion.private_konten", "an")).strip().lower() != "aus"
+    return str(cs.wert("ki.private_konten", "an")).strip().lower() != "aus"
 
 
 class Ermittler:

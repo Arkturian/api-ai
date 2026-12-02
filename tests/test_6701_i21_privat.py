@@ -296,12 +296,12 @@ def auth_api(monkeypatch):
 
 
 def _schalter(monkeypatch, wert):
-    """Schnappschuss der api-ai mit funktion.private_konten (Config, wie storage-api N1)."""
+    """Schnappschuss der api-ai mit ki.private_konten (Config, wie storage-api N1)."""
     import tempfile
     d = tempfile.mkdtemp()
     p = os.path.join(d, "schnappschuss-api-ai.json")
     with open(p, "w") as f:
-        json.dump({"format": 1, "dienst": "api-ai", "werte": {"funktion.private_konten": wert}}, f)
+        json.dump({"format": 1, "dienst": "api-ai", "werte": {"ki.private_konten": wert}}, f)
     monkeypatch.setenv("AGENTOS_CONFIG_DATEI", p)
 
 
@@ -336,7 +336,7 @@ def test_dienst_jwt_offener_mensch_kommt_durch(auth_api, monkeypatch, tmp_path):
 
 
 def test_schalter_aus_keine_auskunft_kein_fail_closed(auth_api, monkeypatch, tmp_path):
-    """Instanz ohne private Konten (funktion.private_konten=aus, alle Kundeninstanzen):
+    """Instanz ohne private Konten (ki.private_konten=aus, alle Kundeninstanzen):
     keine Auskunft, keine 403/503 aus fail-closed (AuthAPI 2860b2f08993)."""
     monkeypatch.setenv("AUFRUFER_LOG_DIR", str(tmp_path / "aufrufer"))
     _schalter(monkeypatch, "aus")
