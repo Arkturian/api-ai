@@ -3,15 +3,24 @@
 # Einmalig als root auf arkserver, wiederholbar (Aktualisierung = erneut ausfuehren).
 # - eigene Programmkopie per npm unter /usr/local/lib/api-ai/claude-npm.XXXXXX,
 #   Verweis /usr/local/lib/api-ai/claude, Aufruf /usr/local/lib/api-ai/bin/claude
-# - Fassung = die der laufenden Agenten-CLI von alex (Verzeichnisname unter
-#   ~alex/.local/share/claude/versions, nur gelesen, nie ausgefuehrt)
+# - Fassung aus deploy/apiai/claude-fassung (eine Zeile, wandert mit dem Release der
+#   api-ai, #4784); CLAUDE_FASSUNG aus der Umgebung uebersteuert von Hand.
+#   --nur-fassung gibt nur die aufgeloeste Fassung aus und aendert nichts.
 # - root-eigen, fuer alle nur lesbar/ausfuehrbar; kein Home von alex im Pfad
 set -euo pipefail
 umask 077
 BASIS=/usr/local/lib/api-ai
 PROG=$BASIS/claude
-V=${CLAUDE_FASSUNG:-$(ls -1 /home/alex/.local/share/claude/versions 2>/dev/null | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1)}
+FASSUNG_DATEI="$(dirname "$(readlink -f "$0")")/claude-fassung"
+if [[ -n "${CLAUDE_FASSUNG:-}" ]]; then
+  V=$CLAUDE_FASSUNG
+elif [[ -r "$FASSUNG_DATEI" ]]; then
+  V=$(tr -d '[:space:]' < "$FASSUNG_DATEI")
+else
+  echo "Claude-Fassung fehlt: $FASSUNG_DATEI nicht lesbar" >&2; exit 1
+fi
 [[ "$V" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Claude-Fassung unklar: $V" >&2; exit 1; }
+if [[ "${1:-}" == "--nur-fassung" ]]; then echo "$V"; exit 0; fi
 IST=$(python3 -I -c 'import json,sys;print(json.load(open(sys.argv[1]))["version"])' "$PROG/package.json" 2>/dev/null || true)
 if [[ "$IST" != "$V" ]]; then
   NEU=$(mktemp -d "$BASIS/claude-npm.XXXXXX")
