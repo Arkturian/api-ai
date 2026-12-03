@@ -55,3 +55,46 @@ def test_ungueltige_datei_bricht_ab(tmp_path):
 
 def test_kein_home_von_alex_mehr():
     assert "/home/alex" not in SKRIPT.read_text()
+
+
+def _attrappen(bin_dir: Path):
+    """npm, sudo und install als Attrappen: npm legt nur package.json und cli.js an,
+    install laesst -o/-g weg (der Test laeuft nicht als root)."""
+    bin_dir.mkdir()
+    (bin_dir / "npm").write_text(
+        "#!/bin/bash\nset -eu\nwhile [[ $# -gt 0 ]]; do case $1 in --prefix) P=$2; shift 2;; "
+        "@anthropic-ai/claude-code@*) V=${1##*@}; shift;; *) shift;; esac; done\n"
+        "D=$P/lib/node_modules/@anthropic-ai/claude-code; mkdir -p \"$D\"\n"
+        "printf '{\"version\":\"%s\",\"bin\":{\"claude\":\"cli.js\"}}' \"$V\" > \"$D/package.json\"\n"
+        "printf '#!/bin/sh\\necho \"%s (Claude Code)\"\\n' \"$V\" > \"$D/cli.js\"; chmod 755 \"$D/cli.js\"\n")
+    (bin_dir / "sudo").write_text("#!/bin/bash\necho attrappe\n")
+    (bin_dir / "install").write_text(
+        "#!/bin/bash\nA=(); while [[ $# -gt 0 ]]; do case $1 in -o|-g) shift 2;; *) A+=(\"$1\"); shift;; esac; done\n"
+        "exec /usr/bin/install \"${A[@]}\"\n")
+    for f in ("npm", "sudo", "install"):
+        (bin_dir / f).chmod(0o755)
+
+
+def test_legt_fehlende_basis_an(tmp_path):
+    """hafner 03.12.: /usr/local/lib/api-ai fehlte, mktemp brach mit Exit 1 ab.
+    Kopie des Skripts mit BASIS in einem leeren Ordner, der noch nicht existiert."""
+    basis = tmp_path / "frisch" / "api-ai"
+    (tmp_path / "frisch").mkdir()
+    text = SKRIPT.read_text()
+    assert text.count("BASIS=/usr/local/lib/api-ai\n") == 1
+    kopie = tmp_path / "claude-einrichten.sh"
+    kopie.write_text(text.replace("BASIS=/usr/local/lib/api-ai\n", f"BASIS={basis}\n"))
+    shutil.copy(DATEI, tmp_path / "claude-fassung")
+    _attrappen(tmp_path / "bin")
+    env = {"PATH": f"{tmp_path / 'bin'}:/usr/bin:/bin", "HOME": "/nonexistent"}
+    r = subprocess.run(["bash", str(kopie)], capture_output=True, text=True, env=env, timeout=30)
+    assert r.returncode == 0, r.stderr
+    assert basis.is_dir() and oct(basis.stat().st_mode & 0o777) == "0o755"
+    aufruf = basis / "bin" / "claude"
+    assert os.access(aufruf, os.X_OK)
+    fassung = DATEI.read_text().strip()
+    assert subprocess.run([str(aufruf)], capture_output=True, text=True).stdout.strip() == f"{fassung} (Claude Code)"
+    # zweiter Lauf: Fassung stimmt schon, nichts neu installiert
+    r2 = subprocess.run(["bash", str(kopie)], capture_output=True, text=True, env=env, timeout=30)
+    assert r2.returncode == 0, r2.stderr
+    assert "installiert:" not in r2.stdout

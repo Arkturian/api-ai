@@ -1,6 +1,7 @@
 #!/bin/bash
 # #3658: Claude-CLI fuer den Dienst apiai, wie codex in 3165-einrichten.sh.
-# Einmalig als root auf arkserver, wiederholbar (Aktualisierung = erneut ausfuehren).
+# Als root am Kern und im Kundenlauf, wiederholbar (Aktualisierung = erneut ausfuehren);
+# legt /usr/local/lib/api-ai selbst an, wenn er fehlt.
 # - eigene Programmkopie per npm unter /usr/local/lib/api-ai/claude-npm.XXXXXX,
 #   Verweis /usr/local/lib/api-ai/claude, Aufruf /usr/local/lib/api-ai/bin/claude
 # - Fassung aus deploy/apiai/claude-fassung (eine Zeile, wandert mit dem Release der
@@ -21,6 +22,8 @@ else
 fi
 [[ "$V" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Claude-Fassung unklar: $V" >&2; exit 1; }
 if [[ "${1:-}" == "--nur-fassung" ]]; then echo "$V"; exit 0; fi
+# #4784: auf einer frischen Box fehlt $BASIS; mktemp legt nur das Blatt an
+install -d -m 0755 -o root -g root "$BASIS"
 IST=$(python3 -I -c 'import json,sys;print(json.load(open(sys.argv[1]))["version"])' "$PROG/package.json" 2>/dev/null || true)
 if [[ "$IST" != "$V" ]]; then
   NEU=$(mktemp -d "$BASIS/claude-npm.XXXXXX")
