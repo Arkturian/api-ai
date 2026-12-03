@@ -335,6 +335,35 @@ def urteil_sperre(mandant: Optional[str]) -> Optional[HTTPException]:
                                 "Es laeuft kein Schluessel des Betreibers.")
 
 
+async def urteil_kunde(mandant: Optional[str], x_dienst: Optional[str],
+                       jwt_typ: Optional[str]) -> Optional[MandantKonfig]:
+    """#4135 A1.4 Teil 2: Urteil eines Kunden-Mandanten mit seinem eigenen Schluessel.
+
+    None: kein Kunden-Mandant mit `urteil: openai` -- dann gilt urteil_pruefen() wie bisher
+    (Betreiber erlaubt, Kunde ohne Zuweisung bzw. mit `keine` gesperrt). Sonst der
+    Schluesselweg aus dem Dienstweg des aufrufenden Dienstes (Conversation 17550: Urteil und
+    Verarbeitung kommen vom selben Dienst, Dienstweg `conversation`). Ohne `X-Dienst` keine
+    Ableitung, sondern 422; ein Pool-Weg fuehrte zu den Schluesseln des Betreibers, darum 503."""
+    e = urteil_sperre(mandant)
+    if e is None or e.detail.get("error") != "urteil_konto_folgt":
+        return None
+    dienst = (x_dienst or "").strip().lower()
+    if not dienst:
+        raise _mandant_fehler(422, "urteil_dienst_fehlt", mandant,
+                              hint="Ein Urteil eines Kunden-Mandanten braucht X-Dienst (z. B. conversation); "
+                                   "der Dienst wird nicht erraten.")
+    if jwt_typ != "service":
+        raise _mandant_fehler(403, "urteil_nur_fuer_dienste", mandant,
+                              hint="X-Dienst gilt nur mit einem Dienst-JWT (type=service).")
+    if dienst not in VERARBEITUNG_DIENSTE:
+        raise _mandant_fehler(422, "dienst_ungueltig", mandant, erlaubt=list(VERARBEITUNG_DIENSTE))
+    mk = await mandant_weg(mandant, dienst, None)                 # 403/503 mit Grund
+    if mk is None:
+        raise _mandant_fehler(503, "urteil_pool_ohne_schluessel", mandant, dienst=dienst,
+                              hint="Urteile eines Kunden-Mandanten laufen nie ueber Schluessel des Betreibers.")
+    return mk
+
+
 def urteil_pruefen() -> None:
     """Wirft die Sperre aus urteil_sperre() fuer den Mandanten des laufenden Aufrufs."""
     from ai.services import aufruf

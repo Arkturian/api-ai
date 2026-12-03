@@ -301,10 +301,14 @@ def status() -> dict:
 
 # ── Aufruf ──────────────────────────────────────────────────────────────
 
-async def aufrufen(body: dict, timeout_s: float = 15.0, versuche: int = 3) -> tuple:
+async def aufrufen(body: dict, timeout_s: float = 15.0, versuche: int = 3,
+                   schluessel_wert: Optional[str] = None) -> tuple:
     """-> (status_code, json_body). 429 und 5xx mit Backoff (retry-after
-    beachtet); alles andere geht beim ersten Mal zurueck."""
-    key = schluessel()
+    beachtet); alles andere geht beim ersten Mal zurueck.
+
+    `schluessel_wert`: Schluessel eines Kunden-Mandanten aus dem Tresor (#4135 A1.4),
+    sonst gilt OPENAI_API_KEY des Dienstes."""
+    key = schluessel_wert or schluessel()
     if not key:
         return 0, None
     headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}

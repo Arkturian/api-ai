@@ -76,6 +76,11 @@ async def urteil_stand(mandant: Optional[str] = Query(default=None, pattern="^[a
     m = mandant or b["mandant"]
     e = _v.urteil_sperre(m)
     engine = (os.getenv("JEV_DEFAULT_ENGINE") or "jev").strip().lower()
+    if e is not None and e.detail.get("error") == "urteil_konto_folgt":
+        # #4135 A1.4 Teil 2: Urteil mit dem Schluessel des Mandanten (Dienstweg des Dienstes,
+        # X-Dienst Pflicht). Ob der Weg aufloest, zeigt erst der Aufruf; hier ohne Kosten.
+        return {"mandant": m, "betreiber": b, "zugelassen": True, "engine": "openai",
+                "konto": "schluessel_des_mandanten", "dienst_pflicht": True}
     out = {"mandant": m, "betreiber": b, "zugelassen": e is None, "engine": engine,
            "schluessel": {"typesafe": bool(s.schluessel()), "openai": bool(_ds.schluessel())}}
     if e is not None:
@@ -86,6 +91,7 @@ async def urteil_stand(mandant: Optional[str] = Query(default=None, pattern="^[a
 @router.post("/jev")
 async def jev_endpoint(req: JevRequest, x_agent_name: Optional[str] = Header(default=None, alias="X-Agent-Name"),
                        authorization: Optional[str] = Header(default=None),
+                       x_dienst: Optional[str] = Header(default=None, alias="X-Dienst"),
                        max_attempts: int = Query(default=3, ge=1, le=3,
                                                  description="Versuche bei Upstream-429/529; 1 = keine Wiederholung (kurze Client-Timeouts)."),
                        engine: Optional[str] = Query(default=None, pattern="^(jev|openai)$",
@@ -94,9 +100,16 @@ async def jev_endpoint(req: JevRequest, x_agent_name: Optional[str] = Header(def
     Antwort unveraendert, ergaenzt um cost_usd und latency_ms. X-Agent-Name
     (vom MCP-Gateway aus dem geprueften JWT) dient nur der Zuordnung im
     Nutzungslog, nie als Berechtigung."""
+    from ai.services import aufruf
     from ai.services import verarbeitung as _v
-    _v.urteil_pruefen()          # #4135: Kunden-Mandant nie ueber den Schluessel des Betreibers
+    # #4135 A1.4 Teil 2: Kunden-Mandant mit `urteil: openai` -> sein Schluessel, immer ueber
+    # die Decisions-Engine (TypeSafe gehoert dem Betreiber). Sonst die bisherige Sperre.
+    mk = await _v.urteil_kunde(aufruf.mandant(), x_dienst, aufruf.jwt_typ())
+    if mk is None:
+        _v.urteil_pruefen()      # #4135: Kunden-Mandant nie ueber den Schluessel des Betreibers
     _pruefen(req)
+    if mk is not None:
+        return await _kunde_ueber_decisions(req, mk, authorization, x_agent_name, max_attempts)
     # Ohne Angabe entscheidet der Betreiber je Host: so laesst sich der
     # Motor fuer ALLE Aufrufer umschalten, ohne MCP-Werkzeug oder Clients
     # anzufassen — und genauso zurueck.
@@ -158,6 +171,17 @@ async def jev_endpoint(req: JevRequest, x_agent_name: Optional[str] = Header(def
     logger.info("jev ok caller=%s model=%s in=%s out=%s %dms", caller, data.get("model"),
                 usage.get("input_tokens"), usage.get("output_tokens"), latenz)
     return {**data, "cost_usd": kosten, "latency_ms": latenz}
+
+
+async def _kunde_ueber_decisions(req: JevRequest, mk, authorization, x_agent_name, max_attempts) -> dict:
+    """#4135 A1.4 Teil 2: Jev-Body -> Decisions mit dem Schluessel des Kunden-Mandanten."""
+    from ai.routes import decisions_routes as d
+    from ai.services import decisions_service as ds
+    body = ds.jev_zu_decisions(req.state, req.questions)
+    roh = await d.ausfuehren_kunde(body, d.aufrufer(authorization, x_agent_name), mk,
+                                   versuche=max_attempts if isinstance(max_attempts, int) else 3)
+    return {**ds.decisions_zu_jev(roh), "engine": "openai", "konto": roh.get("konto"),
+            "cost_usd": roh.get("cost_usd"), "latency_ms": roh.get("latency_ms")}
 
 
 async def _ueber_decisions(req: JevRequest, authorization, x_agent_name, max_attempts) -> dict:

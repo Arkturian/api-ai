@@ -525,18 +525,20 @@ DEC_RUMPF = {"input": "x", "questions": [{"name": "q", "type": "predicate", "ins
 
 @pytest.mark.parametrize("pfad,rumpf", [("/ai/jev", JEV_RUMPF), ("/ai/jev?engine=openai", JEV_RUMPF),
                                         ("/ai/decisions", DEC_RUMPF)])
-@pytest.mark.parametrize("zuweisung,fehler", [
-    (None, "urteil_nicht_zugewiesen"),
-    ({"verarbeitung": "keine", "urteil": "keine"}, "urteil_keine"),
+@pytest.mark.parametrize("zuweisung,status,fehler", [
+    (None, 503, "urteil_nicht_zugewiesen"),
+    ({"verarbeitung": "keine", "urteil": "keine"}, 503, "urteil_keine"),
+    # Seit A1.4 Teil 2 laeuft `urteil: openai` mit dem Schluessel des Mandanten, aber nur mit
+    # X-Dienst (test_4135_urteil_kunde.py); ohne ihn Absage statt Raten, nie der Betreiberschluessel.
     ({"verarbeitung": {"anbieter": "openai", "verweis": "v"}, "urteil": "openai",
-      "deckel": {"tag_usd": 1, "monat_usd": 2}}, "urteil_konto_folgt"),
+      "deckel": {"tag_usd": 1, "monat_usd": 2}}, 422, "urteil_dienst_fehlt"),
 ])
 def test_urteil_eines_kunden_nie_ueber_betreiberschluessel(client, urteil_wege, umgebung, pfad, rumpf,
-                                                           zuweisung, fehler):
+                                                           zuweisung, status, fehler):
     if zuweisung:
         _zuweisen(umgebung, "lesser", zuweisung)
     r = client.post(pfad, json=rumpf, headers={"Authorization": "Bearer lesser"})
-    assert r.status_code == 503, r.text
+    assert r.status_code == status, r.text
     assert r.json()["detail"]["error"] == fehler
 
 

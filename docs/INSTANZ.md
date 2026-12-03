@@ -32,6 +32,7 @@ Ausgerollt wird nur über `./devops release` (dev → main → Actions). Ein Pus
   - Abschrift, Vorschläge, Fassung, Schnitt und Ton: 403 `privat_weg_nicht_verfuegbar` (sie legen Aufnahme und Wörter auf dem Rechner ab).
   - Sprachprotokoll `/ai/realtime/devlog` speichert nur für nachweislich nicht private Konten.
   - Journal: jede Zeile des Aufrufs nur als `[privat] <logger>.<funktion>`.
+- **Urteile von Kunden-Mandanten am Kern** (#4135, A1.4): `/ai/jev` und `/ai/decisions` laufen für einen Mandanten ungleich `BETREIBER_MANDANT` nie über TypeSafe oder den OpenAI-Schlüssel des Betreibers. Ohne Zuweisung 503 `urteil_nicht_zugewiesen`, mit `urteil: keine` 503 `urteil_keine`. Mit `urteil: openai` (Zuweisung `PUT /ai/mandanten/{m}/ki`) braucht der Aufruf ein Dienst-JWT und `X-Dienst` (z. B. `conversation`). Ohne `X-Dienst` kommt 422 `urteil_dienst_fehlt`, mit einem Agenten-JWT 403. Den Schlüssel liest api-ai dann aus dem Dienstweg dieses Dienstes (cloud-api, nur `weg: api`, openai) und aus dem Tresor (Zweck `urteil`). Ein Pool-Weg gibt 503 `urteil_pool_ohne_schluessel`. Gerechnet wird immer über die Decisions-Engine. Reserviert und gebucht wird in denselben Tages- und Monatszählern des Mandanten wie `/ai/verarbeitung`, das ist ein Budget. Im Kostenbuch steht es als `decisions_kunde`/`kunde_geld`. `/ai/urteil/stand?mandant=…` zeigt den Weg ohne Kosten.
 - **Anbieter mit Schlüssel:** OpenAI (TTS, STT, Realtime, Bild), ElevenLabs, MiniMax, Kling, Tencent Hunyuan, TypeSafe/Jev, useapi (Flow). Auf oneal sind alle Anbieterschlüssel leer.
 
 ## Konfiguration
