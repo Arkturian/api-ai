@@ -16,6 +16,8 @@ das Token steht nie in einer Antwort oder einem Protokoll.
 """
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import json
 import logging
 import os
@@ -187,16 +189,32 @@ def _vorgang_lesen() -> dict:
         return {}
 
 
+@contextlib.contextmanager
+def _sperre():
+    """Eine Sperre fuer jedes Lesen-Aendern-Schreiben von vorgang.json, ueber Worker und
+    Hilfsprozesse hinweg. Sonst schreibt ein beendeter Helfer seinen alten Stand ueber den
+    eben angelegten neuen Vorgang (Release-Suite 03.12., 409 vorgang_ersetzt)."""
+    _vorgang_dir().mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd = os.open(_vorgang_dir() / ".vorgang.lock", os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
 def _vorgang_schreiben(d: dict) -> None:
-    _atomar(_vorgang_dir() / "vorgang.json", json.dumps(d, ensure_ascii=False))
+    with _sperre():
+        _atomar(_vorgang_dir() / "vorgang.json", json.dumps(d, ensure_ascii=False))
 
 
 def _vorgang_setzen(vid: str, **neu) -> None:
-    d = _vorgang_lesen()
-    if d.get("vorgang") != vid:
-        return                              # ein neuerer Vorgang hat uebernommen
-    d.update(neu)
-    _vorgang_schreiben(d)
+    with _sperre():
+        d = _vorgang_lesen()
+        if d.get("vorgang") != vid:
+            return                          # ein neuerer Vorgang hat uebernommen
+        d.update(neu)
+        _atomar(_vorgang_dir() / "vorgang.json", json.dumps(d, ensure_ascii=False))
 
 
 def _ist_helfer(pid) -> bool:

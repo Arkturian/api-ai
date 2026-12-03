@@ -239,3 +239,29 @@ def test_401_macht_token_ungueltig_bis_zur_neuen_anmeldung(client, lauf):
     _anmelden(client)
     assert not ca.merker_pfad().exists()
     assert _wege(client)["zustand"] in ("angemeldet", "ok")
+
+
+def test_alter_helfer_ueberschreibt_neuen_vorgang_nicht(monkeypatch):
+    """Release-Suite 03.12.: Der beendete Helfer las den alten Stand, der neue Start schrieb
+    seinen Vorgang, dann schrieb der Helfer den alten zurueck (409 vorgang_ersetzt).
+    Hier genau diese Reihenfolge: der neue Vorgang wird geschrieben, waehrend der alte
+    Helfer zwischen Lesen und Schreiben steht."""
+    import threading
+    ca._vorgang_schreiben({"vorgang": "a" * 16, "zustand": "wartet_auf_code"})
+    echt = ca._vorgang_lesen
+    neu = {"vorgang": "b" * 16, "zustand": "startet"}
+    faden = []
+
+    def lesen_mit_einschub():
+        d = echt()
+        if not faden:
+            t_ = threading.Thread(target=ca._vorgang_schreiben, args=(neu,))
+            faden.append(t_)
+            t_.start()
+            time.sleep(0.3)             # der neue Start kommt jetzt dazwischen
+        return d
+    monkeypatch.setattr(ca, "_vorgang_lesen", lesen_mit_einschub)
+    ca._vorgang_setzen("a" * 16, zustand="beendet")
+    faden[0].join(5)
+    monkeypatch.setattr(ca, "_vorgang_lesen", echt)
+    assert ca._vorgang_lesen()["vorgang"] == "b" * 16
