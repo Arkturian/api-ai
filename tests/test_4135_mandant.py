@@ -267,8 +267,8 @@ TOKENS = {
                               "mandant_rechte": {"lesser": ["ai:zuweisung:verwalten"]}},
     "Bearer kosten": {"sub": "agent:AiApi", "type": "agent", "permissions": ["ai:kosten:lesen"]},
 }
-ZUWEISUNG = {"verarbeitung": {"anbieter": "openai", "verweis": "lesser-openai-2026", "modell": "gpt-5.4-mini"},
-             "urteil": "openai", "deckel": {"tag_usd": 1.0, "monat_usd": 20.0}}
+# #4858: Konto und Modell kommen aus dem Dienstweg; hier nur Wahl, Urteil und Deckel.
+ZUWEISUNG = {"verarbeitung": "dienstweg", "urteil": "openai", "deckel": {"tag_usd": 1.0, "monat_usd": 20.0}}
 
 
 @pytest.fixture
@@ -290,8 +290,8 @@ def test_admin_des_mandanten_setzt_und_verarbeitung_liest_es(client, rechte, weg
     r = _put(client, "Bearer admin-lesser")
     assert r.status_code == 200, r.text
     d = r.json()
-    assert d["zugewiesen"] and d["verarbeitung"]["anbieter"] == "openai" and d["deckel"]["tag_usd"] == 1.0
-    assert d["verarbeitung"]["verweis"] == "lesser-opena…"          # nur gekuerzt
+    assert d["zugewiesen"] and d["verarbeitung"] == "dienstweg" and d["urteil"] == "openai"
+    assert d["deckel"]["tag_usd"] == 1.0 and "verweis" not in json.dumps(d)
     # Der Deckel wirkt, der Weg kommt aus dem Dienstweg: Conversation von lesser bekommt
     # den Schluesselweg, nicht die Kern-Abos
     register["weg"] = _weg()
@@ -324,8 +324,10 @@ def test_betreiber_ist_nicht_zuweisbar(client, rechte, monkeypatch):
 
 
 @pytest.mark.parametrize("body,fehler", [
-    ({"verarbeitung": {"anbieter": "openai", "verweis": "x"}}, "deckel_pflicht"),
+    ({}, "deckel_pflicht"),                                      # Vorgabe dienstweg braucht Deckel
+    ({"verarbeitung": "dienstweg"}, "deckel_pflicht"),
     ({"verarbeitung": "keine", "urteil": "openai"}, "urteil_ohne_konto"),
+    ({"deckel": {"tag_usd": 5, "monat_usd": 2}}, "deckel_ungueltig"),
 ])
 def test_regeln_der_zuweisung(client, rechte, body, fehler):
     r = _put(client, "Bearer admin-lesser", body=body)
@@ -333,6 +335,9 @@ def test_regeln_der_zuweisung(client, rechte, body, fehler):
 
 
 @pytest.mark.parametrize("body", [
+    # #4858: das alte Feld mit Konto und Verweis gibt es nicht mehr
+    {"verarbeitung": {"anbieter": "openai", "verweis": "x"}, "deckel": {"tag_usd": 1, "monat_usd": 2}},
+    {"verarbeitung": "dienstweg", "verweis": "x", "deckel": {"tag_usd": 1, "monat_usd": 2}},
     {"verarbeitung": {"anbieter": "hydrogen", "verweis": "x"}, "deckel": {"tag_usd": 1, "monat_usd": 2}},
     {"verarbeitung": {"anbieter": "openai", "verweis": "x", "schluessel": "sk-…"},
      "deckel": {"tag_usd": 1, "monat_usd": 2}},

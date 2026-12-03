@@ -20,7 +20,7 @@ import logging
 import os
 import re
 from datetime import datetime
-from typing import Literal, Optional, Union
+from typing import Literal, Optional
 
 from fastapi import APIRouter, Header, HTTPException
 from fastapi.responses import JSONResponse
@@ -35,13 +35,6 @@ RECHT_ZUWEISUNG = "ai:zuweisung:verwalten"
 _MANDANT_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 
 
-class KontoWahl(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    anbieter: Literal["openai"]
-    verweis: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
-    modell: Optional[str] = Field(default=None, pattern=r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$")
-
-
 class Deckel(BaseModel):
     model_config = ConfigDict(extra="forbid")
     tag_usd: float = Field(gt=0, le=1000)
@@ -49,9 +42,11 @@ class Deckel(BaseModel):
 
 
 class Zuweisung(BaseModel):
-    """Ohne Konto keine KI. `deckel` ist Pflicht, sobald ein Konto genannt ist."""
+    """#4858: Konto und Modell kommen aus dem Dienstweg der cloud-api (6586/I5). Hier stehen
+    nur die Wahl "keine KI", das Urteil und die Deckel des Mandanten, nie ein Konto oder
+    Verweis (extra=forbid: das alte Feld mit `verweis` ergibt 422)."""
     model_config = ConfigDict(extra="forbid")
-    verarbeitung: Union[Literal["keine"], KontoWahl]
+    verarbeitung: Literal["dienstweg", "keine"] = "dienstweg"
     urteil: Literal["openai", "keine"] = "keine"
     deckel: Optional[Deckel] = None
 
@@ -147,15 +142,10 @@ def _ansicht(tenant: str, d: Optional[dict]) -> dict:
     if d is None:
         return {"mandant": tenant, "betreiber": False, "zugewiesen": False, "verarbeitung": None,
                 "urteil": "keine", "deckel": None, "verbrauch": _verbrauch(tenant)}
-    vb = d.get("verarbeitung")
-    konto = None
-    if isinstance(vb, dict):
-        verweis = str(vb.get("verweis") or "")
-        # Nur der Verweis (kein Geheimnis), gekuerzt; der Wert liegt im Tresor.
-        konto = {"anbieter": vb.get("anbieter"), "modell": vb.get("modell"),
-                 "verweis": verweis[:12] + ("…" if len(verweis) > 12 else "")}
+    # #4858: nur noch die Wahl; Konto und Modell zeigt der Dienstweg der cloud-api.
+    vb = "keine" if d.get("verarbeitung") == "keine" else "dienstweg"
     return {"mandant": tenant, "betreiber": False, "zugewiesen": True,
-            "verarbeitung": "keine" if vb == "keine" else konto,
+            "verarbeitung": vb,
             "urteil": d.get("urteil") or "keine", "deckel": d.get("deckel"),
             "geaendert_am": d.get("geaendert_am"), "geaendert_von": d.get("geaendert_von"),
             "verbrauch": _verbrauch(tenant)}
@@ -180,11 +170,16 @@ async def mandant_ki_setzen(tenant: str, body: Zuweisung, authorization: Optiona
         raise HTTPException(status_code=422, detail={
             "error": "betreiber_nicht_zuweisbar",
             "hint": "Fuer den Betreiber gilt KI_VERARBEITUNG der Instanz."})
-    if isinstance(body.verarbeitung, KontoWahl) and body.deckel is None:
+    if body.urteil == "openai" and body.verarbeitung == "keine":
+        raise HTTPException(status_code=422, detail={
+            "error": "urteil_ohne_konto",
+            "hint": "Urteile laufen ueber das Konto des Dienstwegs; mit 'keine KI' gibt es keins."})
+    if (body.verarbeitung == "dienstweg" or body.urteil == "openai") and body.deckel is None:
         raise HTTPException(status_code=422, detail={"error": "deckel_pflicht",
-                                                     "hint": "Mit Konto sind tag_usd und monat_usd Pflicht."})
-    if body.urteil == "openai" and not isinstance(body.verarbeitung, KontoWahl):
-        raise HTTPException(status_code=422, detail={"error": "urteil_ohne_konto"})
+                                                     "hint": "Mit KI sind tag_usd und monat_usd Pflicht."})
+    if body.deckel is not None and body.deckel.monat_usd < body.deckel.tag_usd:
+        raise HTTPException(status_code=422, detail={"error": "deckel_ungueltig",
+                                                     "hint": "monat_usd muss mindestens tag_usd sein."})
     import asyncio
     daten = body.model_dump(mode="json")
     daten.update(geaendert_am=datetime.now().astimezone().isoformat(timespec="seconds"), geaendert_von=wer[:64])
@@ -197,9 +192,9 @@ async def mandant_ki_setzen(tenant: str, body: Zuweisung, authorization: Optiona
         os.replace(tmp, p)
         with open(p.parent / "protokoll.jsonl", "a", encoding="utf-8") as f:
             f.write(json.dumps({"ts": daten["geaendert_am"], "mandant": tenant, "von": daten["geaendert_von"],
-                                "verarbeitung": "keine" if body.verarbeitung == "keine" else "openai",
+                                "verarbeitung": body.verarbeitung,
                                 "urteil": body.urteil}, ensure_ascii=False) + "\n")
     await asyncio.to_thread(schreiben)
-    logger.info("mandant %s: KI-Zuweisung gesetzt von %s (%s)", tenant, wer[:64],
-                "keine" if body.verarbeitung == "keine" else "openai")
+    logger.info("mandant %s: KI-Zuweisung gesetzt von %s (%s, urteil %s)", tenant, wer[:64],
+                body.verarbeitung, body.urteil)
     return JSONResponse(await asyncio.to_thread(_ansicht, tenant, daten), headers={"Cache-Control": "no-store"})
