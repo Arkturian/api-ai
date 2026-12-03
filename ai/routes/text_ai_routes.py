@@ -1193,6 +1193,10 @@ def _claude_konto_pruefen(meldung) -> None:
     grund = "limit" if _CLAUDE_LIMIT.search(text) else "anmeldung" if _CLAUDE_AUTH.search(text) else None
     if not grund:
         return
+    if grund == "anmeldung":
+        # #4794: Lag ein Token aus `setup-token`, ist es abgelaufen oder widerrufen.
+        from ai.services import claude_anmeldung
+        claude_anmeldung.token_ungueltig_melden()
     reset = _CLAUDE_RESET.search(text) if grund == "limit" else None
     raise HTTPException(status_code=503, headers={"Retry-After": "1800"}, detail={
         "error": "claude_account_unavailable",
@@ -1314,6 +1318,9 @@ def _claude_konto_vorab() -> None:
     """Login schreibt ohne freies Konto {"agentosNoAccount": true, "reason": ...}
     in die Credentials-Datei (30.10.): dann gar nicht erst die CLI starten."""
     import json as _j
+    from ai.services import claude_anmeldung
+    if claude_anmeldung.token_lesen():
+        return                       # #4794: Token aus setup-token, .credentials.json zaehlt nicht
     pfad = Path(os.getenv("CLAUDE_CONFIG_DIR") or Path.home() / ".claude") / ".credentials.json"
     try:
         d = _j.loads(pfad.read_text())
@@ -1525,6 +1532,13 @@ async def _claude_mit_rechten(
 
             # IMPORTANT: Remove ANTHROPIC_API_KEY so Claude CLI uses OAuth credentials
             env.pop("ANTHROPIC_API_KEY", None)
+            # #4794: Token aus `setup-token` nur fuer diesen Aufruf, nie in der Unit.
+            from ai.services import claude_anmeldung
+            _tok = claude_anmeldung.token_lesen()
+            if _tok:
+                env["CLAUDE_CODE_OAUTH_TOKEN"] = _tok
+            else:
+                env.pop("CLAUDE_CODE_OAUTH_TOKEN", None)
 
             # Run claude in its own process-group so timeout cleanup
             # can take out helper procs alongside the main CLI. See

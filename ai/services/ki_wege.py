@@ -311,6 +311,12 @@ def claude() -> dict:
     Gelesen werden nur Schluesselnamen, nie ein Token."""
     if not shutil.which("claude"):
         return _weg("fehlt")
+    # #4794: Ein Token aus `setup-token` hat Vorrang vor .credentials.json.
+    from ai.services import claude_anmeldung
+    tok = claude_anmeldung.zustand()
+    if tok is not None:
+        z = tok.pop("zustand")
+        return _weg(z, **tok)
     try:
         with open(_claude_anmeldung(), encoding="utf-8") as f:
             d = json.load(f)
@@ -433,7 +439,9 @@ def _anmeldung_mtime(weg: str) -> Optional[float]:
         if weg == "agy":
             pfad = os.path.join(_agy_home(), *_AGY_TOKEN)
         elif weg == "claude":
-            pfad = _claude_anmeldung()
+            from ai.services import claude_anmeldung
+            pfad = str(claude_anmeldung.token_pfad()) if claude_anmeldung.mtime() is not None \
+                else _claude_anmeldung()
         else:
             home = os.getenv("CODEX_HOME") or os.path.join(
                 os.getenv("CLI_HOME") or pwd.getpwuid(os.getuid()).pw_dir, ".codex")
