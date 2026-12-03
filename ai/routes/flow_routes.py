@@ -630,7 +630,12 @@ async def flow_image(request: FlowImageRequest,
         body[f"reference_{i}"] = await _bild_hochladen(str(ref))
 
     from ai.services import bild_verbrauch as bv
+    from ai.services import dienst_jwt
     agent, quelle = bv.aufrufer(authorization, x_agent_name)
+    dienst = dienst_jwt.AKTUELL.get()
+    if dienst and dienst.get("recht") == dienst_jwt.RECHT_BILD_FLOW:
+        agent, quelle = dienst["sub"], "dienst"       # #4912: Verbrauch auf den Dienst
+    dienst_jwt.flow_bilder_buchen(request.count)      # 429 ueber der Tagesgrenze, vor Flow
     antwort = await _flow("POST", "/images", json_body=body, timeout=240.0)  # sync, meist 10-20 s
     job_id = antwort.get("jobId") or antwort.get("jobid")
     bilder = []

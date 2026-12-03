@@ -53,6 +53,8 @@ Quelle je Wert. Geheimnisse stehen hier nur mit Namen.
 | `VISION_LOKALE_WURZELN` | Umgebung des Knotens, siehe unten |
 | `VISION_PDF_MAX_SEITEN` (Vorgabe 20, sonst 422 `pdf_zu_viele_seiten`), `VISION_PDF_DPI` (Vorgabe 150) | Umgebung des Knotens, dienstlokal |
 | CLI-Homes (`CODEX_HOME`, `CLI_HOME`, `CLAUDE_CONFIG_DIR`, `HOME`) | Drop-ins `codex_home.conf`, `cli_home.conf`, `zzz-apiai.conf` |
+| Dienstrechte je Route (`ai:transcribe`, `ai:chatgpt`, `ai:text`, …, seit #4912 `ai:bild:flow` für `POST /ai/genimage/flow`) | Code `ai/services/dienst_jwt.py`; eingetragen werden sie je Dienst bei der auth-api |
+| Tagesgrenzen je Dienst (`DIENST_TAGESGRENZEN`, JSON je `sub`; Vorgaben im Code, etwa `flow_bilder` 5 Bilder am Tag, gezählt je Bild vor Flow) | dienstlokal, Drop-in |
 | Frist eines Anmeldevorgangs (`CLAUDE_ANMELDUNG_FRIST_S`, Vorgabe 600, 60 bis 3600) | dienstlokal |
 | Claude-Token aus `setup-token` (Geheimnis, nur mit Namen) | `$CLAUDE_CONFIG_DIR/.agentos-oauth-token`, geschrieben von der api-ai selbst; keine Datei im Kundenlauf |
 | Storage-Schlüssel `ki-ablage` (`STORAGE_KI_ABLAGE_SCHLUESSEL`) für private Konten | `/etc/api-ai/storage-ki-ablage.env` (0600), Drop-in `ki-ablage.conf` mit `EnvironmentFile=-`; ausgestellt von Storage (`scripts/service_keys.py`, Profil `ki-ablage`). Fehlt er, scheitern nur Ablagen privater Konten (503). |

@@ -19,6 +19,7 @@ bekommt fuer genau benannte Routen ein eigenes Recht, statt den geteilten
     POST /ai/gemini/vision         -> `ai:vision` (#4321)
     /ai/dialog/* (start, status, cancel, tempchunk, clear_temp) -> `ai:dialog` (#4321)
     GET  /ai/wege/ausfuehrbar      -> `ai:wege:lesen` (#4571, cloud-api)
+    POST /ai/genimage/flow         -> `ai:bild:flow` (#4912, service:beitragswerkstatt), je Bild gezaehlt
 
 Regeln (fail-closed):
 - Geprueft wird mit agentos_jwt (JWKS der auth-api, RS256, kid, Aussteller,
@@ -70,9 +71,10 @@ RECHT_VERARBEITUNG = "ai:verarbeitung"  # #4279 (service:project-api auf Instanz
 RECHT_JEV = "ai:jev"                    # #4279
 RECHT_DECISIONS = "ai:decisions"        # #4383 (service:storage-api, Missbrauchspruefung)
 RECHT_WEGE = "ai:wege:lesen"            # #4571 (cloud-api, GET /api/dienstwege/optionen)
+RECHT_BILD_FLOW = "ai:bild:flow"        # #4912 (service:beitragswerkstatt): Titelbilder ueber Flow
 DIENST_RECHTE = frozenset({RECHT_TRANSCRIBE, RECHT_CHATGPT, RECHT_REALTIME, RECHT_NARRATE,
                            RECHT_TEXT, RECHT_VISION, RECHT_DIALOG, RECHT_VERARBEITUNG, RECHT_JEV,
-                           RECHT_DECISIONS, RECHT_WEGE})
+                           RECHT_DECISIONS, RECHT_WEGE, RECHT_BILD_FLOW})
 
 # Statische Geschwister von /ai/chatgpt/{request_id}, die keine Kennung sind.
 _CHATGPT_KEINE_KENNUNG = frozenset({"cost-status"})
@@ -84,14 +86,16 @@ VORGABE_GRENZEN = {"transcribe_minuten": 120, "chatgpt_anfragen": 200,
                    # #4321: Text und Vision laufen über Abos (kein Geld), Dialog vertont.
                    "text_anfragen": 500, "vision_anfragen": 300, "dialog_starts": 50,
                    # #4279: project-api der Instanz (Konten der Instanz).
-                   "verarbeitung_anfragen": 500, "jev_anfragen": 2000}
+                   "verarbeitung_anfragen": 500, "jev_anfragen": 2000,
+                   # #4912: Flow-Bilder je Tag (Abo, je Bild eine Captcha-Loesung).
+                   "flow_bilder": 5}
 
 _DIALOG_ROUTEN = {("POST", "/ai/dialog/start"), ("GET", "/ai/dialog/status"), ("POST", "/ai/dialog/cancel"),
                   ("GET", "/ai/dialog/tempchunk"), ("POST", "/ai/dialog/clear_temp")}
 # Routen, die vor #4321 keinen Dienst-Weg hatten: Dienst-JWTs ohne jedes ai:-Recht
 # laufen dort weiter über den bisherigen Weg (Schlüssel, Herkunft), statt 403.
 _OHNE_AI_RECHT_UNVERAENDERT = frozenset({RECHT_TEXT, RECHT_VISION, RECHT_DIALOG, RECHT_VERARBEITUNG, RECHT_JEV,
-                                         RECHT_DECISIONS})
+                                         RECHT_DECISIONS, RECHT_BILD_FLOW})
 # /ai/decisions hat keinen Zaehler hier: Grenze je Host und Kennung in decisions_service
 # (DECISIONS_DAILY_MAX_USD / _REQUESTS), wie vor #4279.
 # Je Recht: (Zähler, POST-Pfade, die zählen). Statusabfragen zählen nicht.
@@ -155,6 +159,8 @@ def recht_fuer(methode: str, pfad: str) -> Optional[str]:
         return RECHT_VISION
     if methode == "GET" and pfad == "/ai/wege/ausfuehrbar":
         return RECHT_WEGE
+    if methode == "POST" and pfad == "/ai/genimage/flow":
+        return RECHT_BILD_FLOW
     if (methode, pfad) in _DIALOG_ROUTEN:
         return RECHT_DIALOG
     if methode == "POST" and pfad == "/ai/chatgpt":
@@ -335,6 +341,15 @@ def narrate_buchen(zeichen: int) -> None:
     if not erg or erg.get("recht") != RECHT_NARRATE:
         return
     buchen(erg["sub"], "narrate_zeichen", max(0, int(zeichen)), grenzen(erg["sub"])["narrate_zeichen"])
+
+
+def flow_bilder_buchen(anzahl: int) -> None:
+    """#4912: aus /ai/genimage/flow, nach der Pruefung der Eingaben und VOR Flow.
+    Gezaehlt werden Bilder, nicht Anfragen (count bis 4). Kein Dienst-Aufruf: nichts."""
+    erg = AKTUELL.get()
+    if not erg or erg.get("recht") != RECHT_BILD_FLOW:
+        return
+    buchen(erg["sub"], "flow_bilder", max(1, int(anzahl)), grenzen(erg["sub"])["flow_bilder"])
 
 
 def transcribe_buchen(dauer_sekunden: Optional[float]) -> None:
