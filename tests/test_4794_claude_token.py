@@ -41,7 +41,9 @@ w("Paste\x1b[1Ccode\x1b[1Chere\x1b[1Cif\x1b[1Cprompted\x1b[1C>\x1b[1C")
 sys.stdout.flush()
 code = sys.stdin.readline().strip()
 if code != "%GUT%":
-    w("\r\n\x1b[31mOAuth error: Invalid code\x1b[39m\r\n"); sys.stdout.flush(); sys.exit(1)
+    # wie 2.1.330 am Kern (03.12.): Meldung, dann wartet die CLI weiter
+    w("\r\n \u2718\x1b[1COAuth\x1b[1Cerror:\x1b[1CThat\x1b[1Ccode\x1b[1Cwasn't\x1b[1Caccepted.\r\n\r\n Press\x1b[1CEnter\x1b[1Cto\x1b[1Cretry")
+    sys.stdout.flush(); sys.stdin.readline(); time.sleep(600)
 w("\r\n\x1b[32mLong-lived authentication token created successfully!\x1b[39m\r\n\r\nYour OAuth token (valid for 1 year):\r\n\r\n\x1b[1m")
 w(TOKEN[:50]); sys.stdout.flush(); time.sleep(0.6)
 w(TOKEN[50:] + "\x1b[22m\r\n\r\nStore this token securely.\r\n"); sys.stdout.flush()

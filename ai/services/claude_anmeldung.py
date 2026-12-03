@@ -51,6 +51,9 @@ _VORGANG_RE = re.compile(r"[0-9a-f]{16}")
 # Jede Steuerfolge wird zu einem Leerzeichen: so klebt das Token nie an Text danach.
 _STEUER_RE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-9;?<>=]*[ -/]*[@-~]|\x1b[@-Z\\-_]|[\x00-\x08\x0b-\x1f\x7f]")
 _OFFEN = ("startet", "wartet_auf_code", "code_eingegangen")
+# 2.1.330 nach einem falschen Code (am Kern 03.12.): "OAuth error: That code wasn't accepted. …
+# Press Enter to retry" -- die CLI laeuft danach weiter, endet also nicht von selbst.
+_ABGELEHNT_RE = re.compile(r"OAuth\s*error|Press\s*Enter\s*to\s*retry", re.I)
 
 
 # ------------------------------------------------------------------ Ablage
@@ -409,6 +412,9 @@ def lauf(vid: str) -> int:
                     if tok:
                         token_schreiben(tok.group(0))
                         _vorgang_setzen(vid, zustand="angemeldet", geaendert_am=_jetzt_z())
+                        return 0
+                    if _ABGELEHNT_RE.search(text):
+                        _vorgang_setzen(vid, zustand="code_abgelehnt", geaendert_am=_jetzt_z())
                         return 0
             if zustand_jetzt == "wartet_auf_code" and code_datei.exists():
                 try:
