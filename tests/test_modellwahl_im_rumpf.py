@@ -26,7 +26,7 @@ def test_prompt_kennt_das_feld():
 
 @pytest.mark.parametrize("funktion", [
     t._claude_mit_rechten, t._chatgpt_einmal, t.grok_endpoint,
-    t.gemini_endpoint, t.gemini_vision_endpoint, t.m3_endpoint,
+    t._gemini_einmal, t.gemini_vision_endpoint, t.m3_endpoint,
     t.deepseek_endpoint,
 ])
 def test_jeder_endpunkt_loest_die_modellwahl_auf(funktion):
@@ -38,7 +38,7 @@ def test_jeder_endpunkt_loest_die_modellwahl_auf(funktion):
 
 @pytest.mark.parametrize("funktion", [
     t._claude_mit_rechten, t._chatgpt_einmal, t.grok_endpoint,
-    t.gemini_endpoint, t.gemini_vision_endpoint, t.m3_endpoint,
+    t._gemini_einmal, t.gemini_vision_endpoint, t.m3_endpoint,
     t.deepseek_endpoint,
 ])
 def test_abfrageparameter_behaelt_vorrang(funktion):

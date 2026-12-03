@@ -498,7 +498,10 @@ def _mit_ausgang(weg: str, basis: dict) -> dict:
 
 
 def wege(cli_status: Callable[[str], dict]) -> dict:
-    return {"wege": {"agy": _mit_ausgang("agy", agy()),
+    from ai.services import agy_rueckfall          # #4990: nur, wenn konfiguriert oder vermerkt
+    rf = agy_rueckfall.stand()
+    rf = rf if (rf["rueckfall"] or rf["gruppen_erschoepft"]) else {}
+    return {"wege": {"agy": {**_mit_ausgang("agy", agy()), **rf},
                      "codex": _mit_ausgang("codex", codex(cli_status)),
                      "claude": _mit_ausgang("claude", claude()),
                      "openai_schluessel": openai_text.weg_zustand()}}

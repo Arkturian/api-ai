@@ -1,0 +1,176 @@
+"""#4990: Rueckfall innerhalb von agy, wenn die Gemini-Gruppe ihr Kontingent erschoepft hat.
+
+Am echten Aufrufpfad (REST: /ai/gemini, /ai/claude ueber hydrogen, /ai/verarbeitung) mit einer
+Attrappe fuer den agy-Lauf: Gemini-Modelle melden "Individual quota reached", Claude-Modelle
+antworten. Kein Konto, kein Netz."""
+import asyncio
+import json
+import subprocess
+from datetime import datetime, timedelta
+
+import pytest
+from fastapi.testclient import TestClient
+
+import main
+from ai.routes import text_ai_routes as t
+from ai.services import agy_rueckfall as ar
+from ai.services import ki_wege as kw
+
+QUOTA = "Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 42h15m28s."
+RUECKFALL = json.dumps({"gemini": ["claude-sonnet-5-5-{effort}"], "vorgabe": ["claude-sonnet-5-5-low"]})
+
+
+@pytest.fixture(autouse=True)
+def umgebung(monkeypatch, tmp_path):
+    def verboten(*a, **k):
+        raise AssertionError("CLI gestartet")
+
+    async def verboten_async(*a, **k):
+        raise AssertionError("CLI gestartet")
+    monkeypatch.setattr(subprocess, "Popen", verboten)
+    monkeypatch.setattr(subprocess, "run", verboten)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", verboten_async)
+    for n in ("REALTIME_AUTH_ISSUER", "REALTIME_AUTH_JWKS_URL", "REALTIME_AUTH_GRANT_URL", "API_ACCESS_KEY",
+              "CLAUDE_ROUTE", "GEMINI_FORWARD_URL", "AGY_RUN_AS_USER", ar.ENV, "KI_KETTE",
+              "KETTE_AGY_TAG_MAX", "CLAUDE_ROUTE_HYDROGEN_TAG_MAX"):
+        monkeypatch.delenv(n, raising=False)
+    monkeypatch.setenv("REALTIME_GRANT_SERVICE_KEY", "dienst")
+    monkeypatch.setenv("VERBRAUCH_DIR", str(tmp_path / "verbrauch"))
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex"))
+    monkeypatch.setenv("CLI_HOME", str(tmp_path / "home"))
+    monkeypatch.setattr(kw.shutil, "which", lambda n: f"/usr/local/bin/{n}")
+
+
+@pytest.fixture
+def client():
+    return TestClient(main.app, raise_server_exceptions=False)
+
+
+@pytest.fixture
+def agy(monkeypatch):
+    class Agy:
+        modelle = []
+        claude_leer = False
+
+    def lauf(cmd, env=None, timeout=300, cwd="/", input=None, phasen=None):
+        assert cmd[0] == "agy", cmd
+        m = cmd[cmd.index("--model") + 1] if "--model" in cmd else None
+        Agy.modelle.append(m)
+        leer = (m or "").startswith("claude") and Agy.claude_leer or not (m or "").startswith("claude")
+        if leer:
+            out = json.dumps({"status": "ERROR", "error": QUOTA, "response": ""})
+        else:
+            out = json.dumps({"status": "SUCCESS", "response": "pong",
+                              "usage": {"input_tokens": 10, "output_tokens": 2}})
+        return subprocess.CompletedProcess(cmd, 0, out, "")
+    monkeypatch.setattr(t, "_run_cli_with_pgid", lauf)
+    return Agy
+
+
+def _gemini(client, modell="gemini-4-hydrogen-low"):
+    return client.post("/ai/gemini", json={"prompt": "x", "model": modell})
+
+
+def test_ohne_konfiguration_wie_bisher(client, agy):
+    r = _gemini(client)
+    assert r.status_code == 502 and r.json()["detail"]["error"] == "kontingent", r.text
+    assert agy.modelle == ["gemini-4-hydrogen-low"]
+
+
+def test_rueckfall_auf_claude_in_agy(client, agy, monkeypatch):
+    monkeypatch.setenv(ar.ENV, RUECKFALL)
+    r = _gemini(client)
+    assert r.status_code == 200, r.text
+    d = r.json()
+    assert d["response"] == "pong" and d["model"] == "claude-sonnet-5-5-low"
+    assert d["model_fallback"] is True and d["model_requested"] == "gemini-4-hydrogen-low"
+    rf = d["modell_rueckfall"]
+    assert rf["von"] == "gemini-4-hydrogen-low" and rf["nach"] == "claude-sonnet-5-5-low"
+    assert rf["grund"] == "kontingent"
+    bis = datetime.fromisoformat(rf["bis"])
+    assert timedelta(hours=42) < bis - datetime.now().astimezone() < timedelta(hours=43)
+    assert agy.modelle == ["gemini-4-hydrogen-low", "claude-sonnet-5-5-low"]
+
+
+def test_zweiter_aufruf_gleich_rueckfall(client, agy, monkeypatch):
+    monkeypatch.setenv(ar.ENV, RUECKFALL)
+    _gemini(client)
+    agy.modelle.clear()
+    r = _gemini(client, "gemini-4-hydrogen-high")
+    assert r.status_code == 200, r.text
+    assert r.json()["modell_rueckfall"]["grund"] == "kontingent_vermerkt"
+    assert agy.modelle == ["claude-sonnet-5-5-high"]          # Stufe uebernommen, Gemini nicht erneut
+
+
+def test_nach_dem_reset_wieder_gemini(client, agy, monkeypatch):
+    monkeypatch.setenv(ar.ENV, RUECKFALL)
+    _gemini(client)
+    p = ar._pfad()
+    d = json.loads(p.read_text())
+    d["gemini"]["bis"] = (datetime.now().astimezone() - timedelta(minutes=1)).isoformat()
+    p.write_text(json.dumps(d))
+    agy.modelle.clear()
+    _gemini(client)
+    assert agy.modelle[0] == "gemini-4-hydrogen-low"
+
+
+def test_rueckfall_auch_leer(client, agy, monkeypatch):
+    monkeypatch.setenv(ar.ENV, RUECKFALL)
+    agy.claude_leer = True
+    r = _gemini(client)
+    assert r.status_code == 502, r.text
+    d = r.json()["detail"]
+    assert d["error"] == "kontingent" and d["rueckfall_versucht"] == ["claude-sonnet-5-5-low"]
+    agy.modelle.clear()
+    r = _gemini(client)
+    assert r.status_code == 502 and agy.modelle == []          # beide vermerkt: kein Lauf
+
+
+def test_kaputte_konfiguration_kein_rueckfall(client, agy, monkeypatch):
+    monkeypatch.setenv(ar.ENV, "{kein json")
+    assert _gemini(client).status_code == 502
+    assert agy.modelle == ["gemini-4-hydrogen-low"]
+
+
+def test_ohne_modell_gruppe_vorgabe(client, agy, monkeypatch):
+    monkeypatch.setenv(ar.ENV, RUECKFALL)
+    r = client.post("/ai/gemini", json={"prompt": "x"})
+    assert r.status_code == 200, r.text
+    assert r.json()["modell_rueckfall"]["von"] == "agy-vorgabe"
+    assert agy.modelle == [None, "claude-sonnet-5-5-low"]
+
+
+def test_claude_ueber_hydrogen(client, agy, monkeypatch):
+    """n8n-Mail-Analyse: /ai/claude mit CLAUDE_ROUTE=hydrogen stand mit 502."""
+    monkeypatch.setenv("CLAUDE_ROUTE", "hydrogen")
+    monkeypatch.setenv(ar.ENV, RUECKFALL)
+    r = client.post("/ai/claude", json={"prompt": "x"})
+    assert r.status_code == 200, r.text
+    d = r.json()
+    assert d["routed_to"] == "agy" and d["modell_rueckfall"]["nach"].startswith("claude-sonnet-5-5")
+
+
+def test_verarbeitung_trotz_gesperrtem_agy(client, agy, monkeypatch):
+    """conversation-api/issue-api: /ai/verarbeitung uebersprang agy (gesperrt) und gab 429."""
+    monkeypatch.setenv("KI_VERARBEITUNG", json.dumps({"anbieter": "hydrogen", "modell": "gemini-4-hydrogen-low"}))
+    kw.ausgang("agy", "kontingent", (datetime.now().astimezone() + timedelta(days=4)).isoformat())
+    monkeypatch.setenv(ar.ENV, RUECKFALL)
+    r = client.post("/ai/verarbeitung", json={"prompt": "Ordne ein: Login kaputt"})
+    assert r.status_code == 200, r.text
+    assert "claude-sonnet-5-5-low" in agy.modelle
+
+
+def test_verarbeitung_ohne_rueckfall_weiter_429(client, agy, monkeypatch):
+    monkeypatch.setenv("KI_VERARBEITUNG", json.dumps({"anbieter": "hydrogen", "modell": "gemini-4-hydrogen-low"}))
+    kw.ausgang("agy", "kontingent", (datetime.now().astimezone() + timedelta(days=4)).isoformat())
+    r = client.post("/ai/verarbeitung", json={"prompt": "Ordne ein: Login kaputt"})
+    assert r.status_code == 429, r.text
+    assert agy.modelle == []
+
+
+def test_wege_zeigt_rueckfall(client, agy, monkeypatch):
+    monkeypatch.setenv(ar.ENV, RUECKFALL)
+    _gemini(client)
+    w = client.get("/ai/wege", headers={"X-API-KEY": "dienst"}).json()["wege"]["agy"]
+    assert w["rueckfall"]["gemini"] == ["claude-sonnet-5-5-{effort}"]
+    assert "gemini" in w["gruppen_erschoepft"]

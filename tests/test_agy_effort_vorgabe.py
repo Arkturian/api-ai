@@ -107,7 +107,7 @@ def test_variable_ist_vor_jeder_verzweigung_gebunden():
     """
     import inspect
 
-    quelle = inspect.getsource(t.gemini_endpoint)
+    quelle = inspect.getsource(t._gemini_einmal)
     zuweisung = quelle.index("_effort_nachgereicht: Optional[str] = None")
     erste_lesung = quelle.index("effort_applied=_effort_nachgereicht")
     assert zuweisung < erste_lesung

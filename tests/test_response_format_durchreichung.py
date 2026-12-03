@@ -127,7 +127,7 @@ def test_cli_pfade_ohne_feld_lassen_durch():
         (t._claude_mit_rechten, "claude"),
         (t._chatgpt_einmal, "chatgpt"),
         (t.grok_endpoint, "grok"),
-        (t.gemini_endpoint, "gemini"),
+        (t._gemini_einmal, "gemini"),
     ],
 )
 def test_cli_endpunkte_rufen_die_abweisung_auf(funktion, endpunkt):

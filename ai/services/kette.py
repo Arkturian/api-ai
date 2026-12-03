@@ -19,7 +19,7 @@ from typing import Awaitable, Callable, Dict, List, Optional, Tuple
 
 from fastapi import HTTPException
 
-from ai.services import ki_wege
+from ai.services import agy_rueckfall, ki_wege
 
 logger = logging.getLogger("api-ai.kette")
 
@@ -165,14 +165,15 @@ async def laufen(rufen: Rufer, wahl: Dict[str, dict], budget_s: float, nur_erste
         if rest < _MINDESTREST_S:
             budget_aus = True
             break
+        modell = (wahl.get(weg) or {}).get("model") or VORGABE[weg][0]
+        effort = (wahl.get(weg) or {}).get("effort") or VORGABE[weg][1]
         gesperrt, bis = ki_wege.gesperrt(weg)
-        if gesperrt:
+        # #4990: agy mit Rueckfall fuer diese Modellgruppe ist nicht gesperrt, nur sein Modell.
+        if gesperrt and not (weg == "agy" and agy_rueckfall.ziele(modell, effort)):
             versucht.append({"weg": weg, "code": "kontingent", "uebersprungen": True})
             if bis:
                 bis_liste.append(bis)
             continue
-        modell = (wahl.get(weg) or {}).get("model") or VORGABE[weg][0]
-        effort = (wahl.get(weg) or {}).get("effort") or VORGABE[weg][1]
         marke = None
         try:
             name, tag_max = deckel(weg)

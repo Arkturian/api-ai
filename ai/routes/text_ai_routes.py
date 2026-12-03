@@ -946,6 +946,9 @@ class AIResponse(BaseModel):
     # Aufruf serverseitig auf einem anderen Anbieter lief; `model` ist dann
     # das tatsaechliche Modell, model_requested das angefragte.
     routed_to: Optional[str] = None
+    # #4990: Rueckfall innerhalb von agy {von, nach, grund, bis}, wenn die Modellgruppe
+    # ihr Kontingent erschoepft hat (Betreiber-Konfiguration AGY_RUECKFALL).
+    modell_rueckfall: Optional[Dict[str, Any]] = None
 
     def __init__(self, **data):
         super().__init__(**data)
@@ -2949,6 +2952,66 @@ async def gemini_endpoint(
     prompt: Prompt,
     model: Optional[str] = None,
     api_key: str = Depends(get_api_key),
+    request: Request = None,
+):
+    """agy-Weg mit Rueckfall (#4990). Einziger Eingang fuer /ai/gemini, /ai/claude ueber
+    hydrogen, /ai/verarbeitung und den agy-Schritt der Kette.
+
+    Ist die Modellgruppe (gemini, claude, vorgabe) als erschoepft vermerkt, laeuft gleich das
+    Rueckfallmodell aus AGY_RUECKFALL; sonst das angefragte Modell, und erst bei `kontingent`
+    der Rueckfall. Die Antwort traegt dann `modell_rueckfall`. Ohne AGY_RUECKFALL: wie vorher."""
+    from ai.services import agy_rueckfall as ar
+    angefragt = model or prompt.model
+    ziele = ar.ziele(angefragt, prompt.effort)
+    if ziele:
+        bis = ar.erschoepft_bis(angefragt)
+        if bis:
+            return await _gemini_rueckfall(prompt, angefragt, ziele, "kontingent_vermerkt", bis, api_key, request)
+    try:
+        return await _gemini_einmal(prompt, model, api_key, request)
+    except HTTPException as e:
+        d = e.detail if isinstance(e.detail, dict) else {}
+        if not ziele or d.get("error") != "kontingent" or d.get("weg") != "agy":
+            raise
+        bis = ar.vermerken(angefragt, d.get("resets_at"))
+        return await _gemini_rueckfall(prompt, angefragt, ziele, "kontingent", bis, api_key, request)
+
+
+async def _gemini_rueckfall(prompt: Prompt, angefragt: Optional[str], ziele: List[str], grund: str,
+                            bis: Optional[str], api_key, request) -> "AIResponse":
+    """Die Rueckfallmodelle der Reihe nach; erschoepfte Gruppen werden uebersprungen."""
+    from ai.services import agy_rueckfall as ar
+    letzte_bis = [bis] if bis else []
+    for ziel in ziele:
+        z_bis = ar.erschoepft_bis(ziel)
+        if z_bis:
+            letzte_bis.append(z_bis)
+            continue
+        try:
+            out = await _gemini_einmal(prompt, ziel, api_key, request)
+        except HTTPException as e:
+            d = e.detail if isinstance(e.detail, dict) else {}
+            if d.get("error") == "kontingent" and d.get("weg") == "agy":
+                letzte_bis.append(ar.vermerken(ziel, d.get("resets_at")))
+                continue
+            raise
+        out.model_requested = angefragt or "agy-vorgabe"
+        out.model_fallback = True
+        out.modell_rueckfall = {"von": angefragt or "agy-vorgabe", "nach": ziel, "grund": grund, "bis": bis}
+        logger.warning("agy modell_rueckfall von=%s nach=%s grund=%s bis=%s",
+                       angefragt or "agy-vorgabe", ziel, grund, bis)
+        return out
+    frueh = min(letzte_bis) if letzte_bis else None
+    raise HTTPException(status_code=502, detail={
+        "error": "kontingent", "weg": "agy", "resets_at": frueh,
+        "hint": "Das angefragte Modell und alle Rueckfallmodelle in agy sind erschoepft.",
+        "rueckfall_versucht": ziele})
+
+
+async def _gemini_einmal(
+    prompt: Prompt,
+    model: Optional[str] = None,
+    api_key: str = "placeholder",
     request: Request = None,
 ):
     """
