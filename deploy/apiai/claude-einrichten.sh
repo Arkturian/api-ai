@@ -36,4 +36,7 @@ install -d -m 0755 -o root -g root "$BASIS/bin"
 B=$(python3 -I -c 'import json,sys;b=json.load(open(sys.argv[1])).get("bin");print(b["claude"] if isinstance(b,dict) else b)' "$PROG/package.json")
 ln -sfn "$PROG/$B" "$BASIS/bin/claude.neu" && mv -Tf "$BASIS/bin/claude.neu" "$BASIS/bin/claude"
 echo "Aufruf: $BASIS/bin/claude -> $(readlink -f "$BASIS/bin/claude")"
-echo "Fassung als apiai: $(sudo -n -u apiai env -i HOME=/var/lib/api-ai PATH=$BASIS/bin:/usr/bin:/bin "$BASIS/bin/claude" --version 2>&1 | tail -1)"
+# Probe als Benutzer der Unit (Kern: apiai; Kundenbox ohne User= in der Unit: root, #4784)
+DU=$(systemctl show -p User --value api-ai 2>/dev/null || true); DU=${DU:-root}
+DH=$(getent passwd "$DU" | cut -d: -f6 || true)
+echo "Fassung als $DU: $(sudo -n -u "$DU" env -i HOME="${DH:-/nonexistent}" PATH=$BASIS/bin:/usr/bin:/bin "$BASIS/bin/claude" --version 2>&1 | tail -1)"

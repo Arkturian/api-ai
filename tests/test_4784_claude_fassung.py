@@ -67,11 +67,12 @@ def _attrappen(bin_dir: Path):
         "D=$P/lib/node_modules/@anthropic-ai/claude-code; mkdir -p \"$D\"\n"
         "printf '{\"version\":\"%s\",\"bin\":{\"claude\":\"cli.js\"}}' \"$V\" > \"$D/package.json\"\n"
         "printf '#!/bin/sh\\necho \"%s (Claude Code)\"\\n' \"$V\" > \"$D/cli.js\"; chmod 755 \"$D/cli.js\"\n")
-    (bin_dir / "sudo").write_text("#!/bin/bash\necho attrappe\n")
+    (bin_dir / "sudo").write_text("#!/bin/bash\n[[ $1 == -n ]] && shift; [[ $1 == -u ]] && shift 2; exec \"$@\"\n")
+    (bin_dir / "systemctl").write_text("#!/bin/bash\nprintf '%s\\n' \"${ATTRAPPE_USER:-}\"\n")
     (bin_dir / "install").write_text(
         "#!/bin/bash\nA=(); while [[ $# -gt 0 ]]; do case $1 in -o|-g) shift 2;; *) A+=(\"$1\"); shift;; esac; done\n"
         "exec /usr/bin/install \"${A[@]}\"\n")
-    for f in ("npm", "sudo", "install"):
+    for f in ("npm", "sudo", "install", "systemctl"):
         (bin_dir / f).chmod(0o755)
 
 
@@ -94,7 +95,22 @@ def test_legt_fehlende_basis_an(tmp_path):
     assert os.access(aufruf, os.X_OK)
     fassung = DATEI.read_text().strip()
     assert subprocess.run([str(aufruf)], capture_output=True, text=True).stdout.strip() == f"{fassung} (Claude Code)"
+    # Unit ohne User= (hafner 03.12.): Probe als root, nicht als apiai
+    assert f"Fassung als root: {fassung} (Claude Code)" in r.stdout, r.stdout
     # zweiter Lauf: Fassung stimmt schon, nichts neu installiert
     r2 = subprocess.run(["bash", str(kopie)], capture_output=True, text=True, env=env, timeout=30)
     assert r2.returncode == 0, r2.stderr
     assert "installiert:" not in r2.stdout
+
+
+def test_probe_als_benutzer_der_unit(tmp_path):
+    """Kern: Unit mit User=apiai -> die Schlusszeile probt als apiai."""
+    basis = tmp_path / "b"
+    kopie = tmp_path / "claude-einrichten.sh"
+    kopie.write_text(SKRIPT.read_text().replace("BASIS=/usr/local/lib/api-ai\n", f"BASIS={basis}\n"))
+    shutil.copy(DATEI, tmp_path / "claude-fassung")
+    _attrappen(tmp_path / "bin")
+    env = {"PATH": f"{tmp_path / 'bin'}:/usr/bin:/bin", "HOME": "/nonexistent", "ATTRAPPE_USER": "apiai"}
+    r = subprocess.run(["bash", str(kopie)], capture_output=True, text=True, env=env, timeout=30)
+    assert r.returncode == 0, r.stderr
+    assert "Fassung als apiai: " in r.stdout, r.stdout
