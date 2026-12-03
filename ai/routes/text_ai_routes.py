@@ -2963,12 +2963,18 @@ async def gemini_endpoint(
     from ai.services import agy_rueckfall as ar
     angefragt = model or prompt.model
     ziele = ar.ziele(angefragt, prompt.effort)
+    vermerkt = None
     if ziele:
-        bis = ar.erschoepft_bis(angefragt)
-        if bis:
-            return await _gemini_rueckfall(prompt, angefragt, ziele, "kontingent_vermerkt", bis, api_key, request)
+        vermerkt = ar.erschoepft_bis(angefragt)
+        # Alle PROBE_S versucht genau ein Aufrufer das angefragte Modell (Zweitpruefung N1).
+        if vermerkt and not ar.probe_jetzt(angefragt):
+            return await _gemini_rueckfall(prompt, angefragt, ziele, "kontingent_vermerkt", vermerkt,
+                                           api_key, request)
     try:
-        return await _gemini_einmal(prompt, model, api_key, request)
+        out = await _gemini_einmal(prompt, model, api_key, request)
+        if vermerkt:
+            ar.freigeben(angefragt)
+        return out
     except HTTPException as e:
         d = e.detail if isinstance(e.detail, dict) else {}
         if not ziele or d.get("error") != "kontingent" or d.get("weg") != "agy":

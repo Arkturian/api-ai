@@ -51,12 +51,13 @@ def agy(monkeypatch):
     class Agy:
         modelle = []
         claude_leer = False
+        gemini_leer = True
 
     def lauf(cmd, env=None, timeout=300, cwd="/", input=None, phasen=None):
         assert cmd[0] == "agy", cmd
         m = cmd[cmd.index("--model") + 1] if "--model" in cmd else None
         Agy.modelle.append(m)
-        leer = (m or "").startswith("claude") and Agy.claude_leer or not (m or "").startswith("claude")
+        leer = Agy.claude_leer if (m or "").startswith("claude") else Agy.gemini_leer
         if leer:
             out = json.dumps({"status": "ERROR", "error": QUOTA, "response": ""})
         else:
@@ -174,3 +175,53 @@ def test_wege_zeigt_rueckfall(client, agy, monkeypatch):
     w = client.get("/ai/wege", headers={"X-API-KEY": "dienst"}).json()["wege"]["agy"]
     assert w["rueckfall"]["gemini"] == ["claude-sonnet-5-5-{effort}"]
     assert "gemini" in w["gruppen_erschoepft"]
+
+
+def test_verarbeitung_traegt_den_vermerk(client, agy, monkeypatch):
+    """Zweitpruefung M1: /ai/verarbeitung baute eine eigene Antwort ohne modell_rueckfall."""
+    monkeypatch.setenv("KI_VERARBEITUNG", json.dumps({"anbieter": "hydrogen", "modell": "gemini-4-hydrogen-low"}))
+    monkeypatch.setenv(ar.ENV, RUECKFALL)
+    r = client.post("/ai/verarbeitung", json={"prompt": "Ordne ein: Login kaputt"})
+    assert r.status_code == 200, r.text
+    d = r.json()
+    assert d["model_fallback"] is True and d["modell"] == "claude-sonnet-5-5-low"
+    assert d["modell_rueckfall"]["von"] == "gemini-4-hydrogen-low"
+
+
+def test_probe_bringt_gemini_zurueck(client, agy, monkeypatch):
+    """Zweitpruefung N1: Kommt das Kontingent frueher zurueck (oder ein anderes Konto), nimmt
+    der Weg nach der naechsten Probe wieder Gemini, nicht erst am gemeldeten Reset."""
+    monkeypatch.setenv(ar.ENV, RUECKFALL)
+    _gemini(client)                                      # vermerkt bis +42 h
+    agy.gemini_leer = False                              # Kontingent wieder da
+    agy.modelle.clear()
+    _gemini(client)
+    assert agy.modelle == ["claude-sonnet-5-5-low"]      # vor der Probe: gleich Rueckfall
+    p = ar._pfad()
+    d = json.loads(p.read_text())
+    d["gemini"]["probe_ab"] = (datetime.now().astimezone() - timedelta(seconds=1)).isoformat()
+    p.write_text(json.dumps(d))
+    agy.modelle.clear()
+    r = _gemini(client)
+    assert r.status_code == 200 and r.json().get("modell_rueckfall") is None, r.text
+    assert agy.modelle == ["gemini-4-hydrogen-low"]
+    assert "gemini" not in json.loads(p.read_text())     # Vermerk aufgehoben
+    agy.modelle.clear()
+    _gemini(client)
+    assert agy.modelle == ["gemini-4-hydrogen-low"]
+
+
+def test_probe_nur_ein_aufrufer_je_fenster(agy, monkeypatch):
+    monkeypatch.setenv(ar.ENV, RUECKFALL)
+    ar.vermerken("gemini-4-hydrogen-low", None)
+    p = ar._pfad()
+    d = json.loads(p.read_text())
+    d["gemini"]["probe_ab"] = (datetime.now().astimezone() - timedelta(seconds=1)).isoformat()
+    p.write_text(json.dumps(d))
+    assert ar.probe_jetzt("gemini-4-hydrogen-high") is True
+    assert ar.probe_jetzt("gemini-4-hydrogen-low") is False
+
+
+def test_bis_hat_eine_obergrenze(monkeypatch):
+    bis = ar.vermerken("gemini-4-hydrogen-low", (datetime.now().astimezone() + timedelta(days=40)).isoformat())
+    assert datetime.fromisoformat(bis) - datetime.now().astimezone() <= timedelta(days=8, seconds=5)

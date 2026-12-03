@@ -163,6 +163,11 @@ async def verarbeitung_endpoint(body: VerarbeitungRumpf,
 
     text = getattr(out, "response", None) or ""
     antwort = {"text": text, "anbieter": kf.anbieter, "weg": weg, "modell": modell}
+    # #4990 (Zweitpruefung M1): Rueckfall innerhalb von agy nie still, auch hier nicht.
+    rueckfall = getattr(out, "modell_rueckfall", None)
+    if rueckfall:
+        antwort["modell_rueckfall"] = rueckfall
+        antwort["model_fallback"] = True
     if versucht is not None:
         antwort["versucht"] = versucht
     if nicht:
@@ -174,7 +179,8 @@ async def verarbeitung_endpoint(body: VerarbeitungRumpf,
             logger.info("verarbeitung: caller=%s anbieter=%s antwort_kein_json %s", aufrufer, kf.anbieter, e)
             raise HTTPException(status_code=502, detail={
                 "error": "antwort_kein_json", "grund": str(e), "anbieter": kf.anbieter,
-                "weg": weg, "modell": modell, "text": text[:2000]}) from None
-    logger.info("verarbeitung: caller=%s mandant=%s anbieter=%s weg=%s model=%s", aufrufer, mandant or "-",
-                kf.anbieter, weg, modell)
+                "weg": weg, "modell": modell, "text": text[:2000],
+                **({"modell_rueckfall": rueckfall} if rueckfall else {})}) from None
+    logger.info("verarbeitung: caller=%s mandant=%s anbieter=%s weg=%s model=%s%s", aufrufer, mandant or "-",
+                kf.anbieter, weg, modell, " modell_rueckfall" if rueckfall else "")
     return antwort

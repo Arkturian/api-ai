@@ -35,6 +35,12 @@ logger = logging.getLogger("api-ai.agy_rueckfall")
 ENV = "AGY_RUECKFALL"
 OHNE_BIS_ENV = "AGY_RUECKFALL_OHNE_BIS_S"
 OHNE_BIS_VORGABE_S = 3600
+# Zweitpruefung N1: hoechstens so lange vermerken (gegen ein falsch gelesenes "Resets in"),
+# und alle PROBE_S einmal das angefragte Modell versuchen (Kontowechsel, fruehere Rueckkehr).
+HOECHSTENS_ENV = "AGY_RUECKFALL_HOECHSTENS_S"
+HOECHSTENS_VORGABE_S = 8 * 86400
+PROBE_ENV = "AGY_RUECKFALL_PROBE_S"
+PROBE_VORGABE_S = 1800
 _EFFORTS = ("low", "medium", "high")
 _SLUG = re.compile(r"[a-z0-9][a-z0-9.-]{1,79}")
 
@@ -121,23 +127,26 @@ def erschoepft_bis(modell: Optional[str]) -> Optional[str]:
     return bis.isoformat() if bis > datetime.now().astimezone() else None
 
 
-def vermerken(modell: Optional[str], bis: Optional[str]) -> str:
-    """Gruppe bis `bis` (sonst jetzt + Vorgabe) als erschoepft vermerken. Gibt das bis zurueck."""
-    if not bis:
-        try:
-            sek = max(60, int(os.getenv(OHNE_BIS_ENV) or OHNE_BIS_VORGABE_S))
-        except ValueError:
-            sek = OHNE_BIS_VORGABE_S
-        bis = (datetime.now().astimezone().replace(microsecond=0) + timedelta(seconds=sek)).isoformat()
+def _sek(env: str, vorgabe: int, mindestens: int = 60) -> int:
+    try:
+        return max(mindestens, int(os.getenv(env) or vorgabe))
+    except ValueError:
+        return vorgabe
+
+
+def _aendern(aenderung) -> object:
+    """Lesen-Aendern-Schreiben unter Sperre. `aenderung(d)` aendert d und gibt ein Ergebnis zurueck.
+    Scheitert das Schreiben, gilt das Ergebnis trotzdem (der Merker ist nur eine Abkuerzung)."""
     p = _pfad()
     tmp = None
+    erg = None
     try:
         p.parent.mkdir(parents=True, exist_ok=True)
         fd = os.open(p.parent / ".agy_gruppen.lock", os.O_RDWR | os.O_CREAT, 0o600)
         with os.fdopen(fd, "r+") as sperre:
             fcntl.flock(sperre, fcntl.LOCK_EX)
             d = _lesen()
-            d[gruppe(modell)] = {"bis": bis, "seit": datetime.now().astimezone().isoformat(timespec="seconds")}
+            erg = aenderung(d)
             wfd, tmp = tempfile.mkstemp(dir=p.parent, prefix=".agy_gruppen.")
             with os.fdopen(wfd, "w") as f:
                 json.dump(d, f)
@@ -152,7 +161,63 @@ def vermerken(modell: Optional[str], bis: Optional[str]) -> str:
                 os.unlink(tmp)
             except OSError:
                 pass
-    return bis
+    return erg
+
+
+def vermerken(modell: Optional[str], bis: Optional[str]) -> str:
+    """Gruppe bis `bis` (sonst jetzt + Vorgabe, hoechstens HOECHSTENS_S) als erschoepft
+    vermerken; die naechste Probe des angefragten Modells in PROBE_S. Gibt das bis zurueck."""
+    jetzt = datetime.now().astimezone().replace(microsecond=0)
+    grenze = jetzt + timedelta(seconds=_sek(HOECHSTENS_ENV, HOECHSTENS_VORGABE_S))
+    try:
+        ziel = datetime.fromisoformat(bis) if bis else None
+        if ziel is not None and ziel.tzinfo is None:
+            ziel = ziel.astimezone()
+    except ValueError:
+        ziel = None
+    if ziel is None:
+        ziel = jetzt + timedelta(seconds=_sek(OHNE_BIS_ENV, OHNE_BIS_VORGABE_S))
+    ziel = min(ziel, grenze)
+    eintrag = {"bis": ziel.isoformat(), "seit": jetzt.isoformat(),
+               "probe_ab": (jetzt + timedelta(seconds=_sek(PROBE_ENV, PROBE_VORGABE_S))).isoformat()}
+
+    def setzen(d):
+        d[gruppe(modell)] = eintrag
+    _aendern(setzen)
+    return ziel.isoformat()
+
+
+def probe_jetzt(modell: Optional[str]) -> bool:
+    """True fuer genau einen Aufrufer je PROBE_S: Er versucht das angefragte Modell, obwohl die
+    Gruppe vermerkt ist. Die naechste Probe wird dabei sofort weitergeschoben."""
+    g = gruppe(modell)
+
+    def pruefen(d):
+        e = d.get(g)
+        if not isinstance(e, dict):
+            return False
+        try:
+            ab = datetime.fromisoformat(str(e.get("probe_ab")))
+        except (TypeError, ValueError):
+            ab = None
+        jetzt = datetime.now().astimezone()
+        if ab is not None and (ab if ab.tzinfo else ab.astimezone()) > jetzt:
+            return False
+        e["probe_ab"] = (jetzt.replace(microsecond=0) + timedelta(seconds=_sek(PROBE_ENV, PROBE_VORGABE_S))).isoformat()
+        return True
+    return bool(_aendern(pruefen))
+
+
+def freigeben(modell: Optional[str]) -> bool:
+    """Das angefragte Modell lief wieder: Vermerk der Gruppe loeschen. True, wenn einer stand."""
+    g = gruppe(modell)
+
+    def loeschen(d):
+        return d.pop(g, None) is not None
+    war = bool(_aendern(loeschen))
+    if war:
+        logger.warning("agy modell_rueckfall beendet: gruppe=%s wieder frei", g)
+    return war
 
 
 def stand() -> dict:
