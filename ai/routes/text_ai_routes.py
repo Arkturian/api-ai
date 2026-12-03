@@ -2977,7 +2977,15 @@ async def gemini_endpoint(
         return out
     except HTTPException as e:
         d = e.detail if isinstance(e.detail, dict) else {}
-        if not ziele or d.get("error") != "kontingent" or d.get("weg") != "agy":
+        ist_kontingent = d.get("error") == "kontingent" and d.get("weg") == "agy"
+        if vermerkt and not ist_kontingent:
+            # Die Probe ist unsere Entscheidung, nicht die des Aufrufers (Nachpruefung
+            # Cloud-worker2): scheitert sie anders, bleibt der Vermerk und der Rueckfall bedient.
+            logger.warning("agy modell_rueckfall probe gescheitert: status=%s fehler=%s",
+                           e.status_code, d.get("error") or type(e.detail).__name__)
+            return await _gemini_rueckfall(prompt, angefragt, ziele, "kontingent_vermerkt", vermerkt,
+                                           api_key, request)
+        if not ziele or not ist_kontingent:
             raise
         bis = ar.vermerken(angefragt, d.get("resets_at"))
         return await _gemini_rueckfall(prompt, angefragt, ziele, "kontingent", bis, api_key, request)

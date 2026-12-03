@@ -52,12 +52,15 @@ def agy(monkeypatch):
         modelle = []
         claude_leer = False
         gemini_leer = True
+        gemini_kaputt = False
 
     def lauf(cmd, env=None, timeout=300, cwd="/", input=None, phasen=None):
         assert cmd[0] == "agy", cmd
         m = cmd[cmd.index("--model") + 1] if "--model" in cmd else None
         Agy.modelle.append(m)
         leer = Agy.claude_leer if (m or "").startswith("claude") else Agy.gemini_leer
+        if Agy.gemini_kaputt and not (m or "").startswith("claude"):
+            return subprocess.CompletedProcess(cmd, 1, "", "agy: interner Fehler")
         if leer:
             out = json.dumps({"status": "ERROR", "error": QUOTA, "response": ""})
         else:
@@ -225,3 +228,22 @@ def test_probe_nur_ein_aufrufer_je_fenster(agy, monkeypatch):
 def test_bis_hat_eine_obergrenze(monkeypatch):
     bis = ar.vermerken("gemini-4-hydrogen-low", (datetime.now().astimezone() + timedelta(days=40)).isoformat())
     assert datetime.fromisoformat(bis) - datetime.now().astimezone() <= timedelta(days=8, seconds=5)
+
+
+def test_probe_mit_anderem_fehler_bedient_der_rueckfall(client, agy, monkeypatch):
+    """Nachpruefung Cloud-worker2: Scheitert die Probe nicht am Kontingent (CLI-Fehler,
+    Zeitueberschreitung), bekam der Aufrufer den Fehler, obwohl der Rueckfall ihn bedienen kann."""
+    monkeypatch.setenv(ar.ENV, RUECKFALL)
+    _gemini(client)                                      # vermerkt
+    p = ar._pfad()
+    d = json.loads(p.read_text())
+    d["gemini"]["probe_ab"] = (datetime.now().astimezone() - timedelta(seconds=1)).isoformat()
+    p.write_text(json.dumps(d))
+    agy.gemini_leer = False
+    agy.gemini_kaputt = True
+    agy.modelle.clear()
+    r = _gemini(client)
+    assert r.status_code == 200, r.text
+    assert r.json()["modell_rueckfall"]["grund"] == "kontingent_vermerkt"
+    assert agy.modelle == ["gemini-4-hydrogen-low", "claude-sonnet-5-5-low"]
+    assert "gemini" in json.loads(p.read_text())         # Vermerk bleibt
