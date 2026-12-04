@@ -423,17 +423,23 @@ class NarrationService:
             text=request.text,
         )
 
-        modell = os.getenv("NARRATE_PREP_MODEL", "gpt-5.6-sol")
+        # #4852: kein festes Modell im Code. Ohne NARRATE_PREP_MODEL gilt die Vorgabe von
+        # /ai/chatgpt (Katalog bzw. config.toml der Instanz); gpt-5.6-sol wurde am
+        # 03.12. aus dem codex-Katalog genommen und lieferte dann 422.
+        modell = (os.getenv("NARRATE_PREP_MODEL") or "").strip() or None
         effort = os.getenv("NARRATE_PREP_EFFORT", "medium")
+        rumpf = {"prompt": prompt, "max_tokens": 4000, "effort": effort,
+                 # Fremder Text in einer werkzeugfaehigen CLI: nur lesen.
+                 "sandbox": "read-only"}
+        if modell:
+            rumpf["model"] = modell
         fehler = None
         try:
             import httpx
             async with httpx.AsyncClient(timeout=float(os.getenv("NARRATE_PREP_TIMEOUT_S", "180"))) as client:
                 resp = await client.post(
                     "http://localhost:8000/ai/chatgpt",
-                    json={"prompt": prompt, "max_tokens": 4000, "model": modell, "effort": effort,
-                          # Fremder Text in einer werkzeugfaehigen CLI: nur lesen.
-                          "sandbox": "read-only"},
+                    json=rumpf,
                     headers={"X-API-Key": os.getenv("API_KEY", "")},
                 )
             if resp.status_code != 200:
@@ -446,7 +452,7 @@ class NarrationService:
                 result = result[:-3].strip()
             if not result:
                 raise RuntimeError("leere Antwort der Aufbereitung")
-            echtes_modell = data.get("model") or modell
+            echtes_modell = data.get("model") or modell or "vorgabe"
             return result, f"chatgpt:{echtes_modell}", echtes_modell
         except Exception as e:
             fehler = e
@@ -454,7 +460,7 @@ class NarrationService:
             raise HTTPException(status_code=502, detail={
                 "error": "preparation_failed",
                 "hint": "Aufbereitung angefordert und gescheitert; nicht gesprochen, keine Zeichen verbraucht.",
-                "source": f"chatgpt:{modell}", "exc": str(fehler)[:300]})
+                "source": f"chatgpt:{modell or 'vorgabe'}", "exc": str(fehler)[:300]})
         logger.warning(f"[Narration] Preprocessing failed, using original text (legacy fallback): {fehler}")
         return request.text, "legacy_fallback_original_text", None
 

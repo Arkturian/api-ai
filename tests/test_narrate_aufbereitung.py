@@ -116,3 +116,32 @@ async def test_vorschau_zeigt_herkunft_und_achtet_strikt(monkeypatch):
     with pytest.raises(HTTPException) as exc:
         await r.narrate_preview(_req(strikt=True), api_key="x")
     assert exc.value.status_code == 502 and exc.value.detail["error"] == "preparation_failed"
+
+
+def _chatgpt_merkt(monkeypatch, gesehen):
+    import json as _json
+
+    def handler(request):
+        gesehen.append(_json.loads(request.content))
+        return httpx.Response(200, json={"response": "Mira ... trat durch das Tor.", "model": "gpt-6.1-terra"})
+    monkeypatch.setattr(httpx, "AsyncClient", lambda *a, **k: _ECHTER_CLIENT(transport=httpx.MockTransport(handler), **{x: y for x, y in k.items() if x != "transport"}))
+
+
+@pytest.mark.asyncio
+async def test_ohne_einstellung_kein_festes_modell(monkeypatch):
+    """#4852: Die feste Vorgabe gpt-5.6-sol war seit dem Katalogwechsel 03.12. 422.
+    Ohne NARRATE_PREP_MODEL schickt die Aufbereitung kein Modell, /ai/chatgpt nimmt
+    die Vorgabe der Instanz; die Herkunft nennt das Modell, das wirklich lief."""
+    gesehen = []; _chatgpt_merkt(monkeypatch, gesehen); z = {}; _tts(monkeypatch, z)
+    out = await n.NarrationService().generate(_req(strikt=True))
+    assert "model" not in gesehen[0], gesehen[0]
+    assert gesehen[0]["sandbox"] == "read-only"
+    assert out.preparation_source == "chatgpt:gpt-6.1-terra" and out.prepared is True
+
+
+@pytest.mark.asyncio
+async def test_eingestelltes_modell_wird_geschickt(monkeypatch):
+    monkeypatch.setenv("NARRATE_PREP_MODEL", "gpt-6.2-astra")
+    gesehen = []; _chatgpt_merkt(monkeypatch, gesehen); z = {}; _tts(monkeypatch, z)
+    await n.NarrationService().generate(_req())
+    assert gesehen[0]["model"] == "gpt-6.2-astra"
