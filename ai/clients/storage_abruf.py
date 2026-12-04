@@ -148,6 +148,9 @@ def signatur_urspruenge() -> set:
     Signatur im Hash, und der Neuanlauf von arkturian-daily-2026-11-14-bild
     scheiterte an request_id_payload_mismatch (Post 5771)."""
     urspruenge = set(_storage_urspruenge())
+    b = _oeffentliche_basis()
+    if b is not None:
+        urspruenge.add(b[:2])
     roh = os.getenv("STORAGE_SIGNATUR_HOSTS", "api-storage.arkturian.com") or ""
     for eintrag in roh.split(","):
         eintrag = eintrag.strip()
@@ -442,12 +445,61 @@ def _aufloesen(host: str, port: int) -> list:
     return list(dict.fromkeys(i[4][0] for i in infos))
 
 
+OEFFENTLICH_ENV = "STORAGE_PUBLIC_URL"
+
+
+def _oeffentliche_basis() -> Optional[tuple]:
+    """(Host, Port, Pfadpraefix) der oeffentlichen Storage-Adresse dieser Instanz, oder None.
+    Nur https; derselbe Wert wie `STORAGE_PUBLIC_URL` der cloud-api (Kundenlauf)."""
+    roh = (os.getenv(OEFFENTLICH_ENV) or "").strip()
+    if not roh:
+        return None
+    o = urlsplit(roh)
+    if (o.scheme or "").lower() != "https" or not o.hostname:
+        return None
+    try:
+        port = o.port or 443
+    except ValueError:
+        return None
+    return (o.hostname.lower(), port, (o.path or "").rstrip("/"))
+
+
+def lokal_statt_oeffentlich(url: str) -> Optional[str]:
+    """#5109: Eine Adresse des EIGENEN Storage unter seinem oeffentlichen Namen.
+
+    Auf Kundeninstanzen lautet sie `https://<instanz>/svc/storage/storage/media/<id>…`. Der Name
+    zeigt auf den Hub (eigener Knoten), die Ziel-Sperre wies sie deshalb mit `own_node_address`
+    ab, auch signierte Links aus `assets_download`. Solche Adressen gehen jetzt direkt an den
+    Storage dieser Instanz (`STORAGE_API_URL`), Query samt Signatur unveraendert. Nur Pfade unter
+    `<praefix>/storage/`, ohne Punkt-Segmente; der Schluessel richtet sich weiter nach der
+    Adresse des Aufrufers (signiert oder fremd: nie). Sonst None."""
+    b = _oeffentliche_basis()
+    if b is None:
+        return None
+    p = urlsplit(url or "")
+    if (p.scheme or "").lower() != "https" or not p.hostname:
+        return None
+    try:
+        port = p.port or 443
+    except ValueError:
+        return None
+    host, b_port, praefix = b
+    pfad = p.path or "/"
+    if (p.hostname.lower(), port) != (host, b_port) or not pfad.startswith(praefix + "/storage/") \
+            or not _pfad_sauber(pfad):
+        return None
+    intern = os.getenv("STORAGE_API_URL", "https://api-storage.arkturian.com").rstrip("/")
+    return intern + pfad[len(praefix):] + (f"?{p.query}" if p.query else "")
+
+
 def ziel_pruefen(url: str) -> tuple:
     """-> (verbinden_mit_url, kopfzeilen, extensions). Raises ZielGesperrt.
 
     Freigegeben: beliebiges Ziel, aber mit der aufgeloesten IP verbunden.
     Sonst: nur https, und JEDE aufgeloeste Adresse muss oeffentlich sein
-    (eine gemischte Antwort ist ein Rebinding-Versuch)."""
+    (eine gemischte Antwort ist ein Rebinding-Versuch). Die oeffentliche Adresse
+    des eigenen Storage geht an den Storage dieser Instanz (#5109)."""
+    url = lokal_statt_oeffentlich(url) or url
     p = urlsplit(url or "")
     scheme = (p.scheme or "").lower()
     host = p.hostname

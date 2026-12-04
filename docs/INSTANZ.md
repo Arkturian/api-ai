@@ -43,6 +43,7 @@ Quelle je Wert. Geheimnisse stehen hier nur mit Namen.
 | Wert | Quelle |
 |---|---|
 | `ton.modus` und weitere gemeinsame Parameter | Config-API, Datei `<API_STATE_DIR>/config-fakten/schnappschuss-api-ai.json` (ohne `API_STATE_DIR`: `/var/lib/api-ai/...`; `AGENTOS_CONFIG_DATEI` geht vor). Fehlt sie, gilt die Umgebung. |
+| Öffentliche Storage-Adresse der Instanz (`STORAGE_PUBLIC_URL`, nur https, z. B. `https://<instanz>/svc/storage`): Adressen darunter mit `/storage/` holt die api-ai direkt beim eigenen Storage (`STORAGE_API_URL`), Query und Signatur unverändert, ohne Schlüssel (#5109). Ohne Wert sperrt die Ziel-Sperre solche Adressen als eigenen Knoten. | Kundenlauf, derselbe Wert wie `STORAGE_PUBLIC_URL` der cloud-api; am Kern nicht gesetzt (dort `AI_REFERENZ_FREIGABE`) |
 | KI-Wege (`KI_KETTE`, `KI_VERARBEITUNG`, `CLAUDE_ROUTE`) | systemd-Drop-ins am Kern (`ki-kette.conf`, `verarbeitung.conf`, `claude-route.conf`) |
 | Rückfall innerhalb von agy bei erschöpfter Modellgruppe (`AGY_RUECKFALL`, JSON Gruppe → geordnete agy-Modelle, `{effort}` übernimmt die Stufe; ohne Wert kein Rückfall; `AGY_RUECKFALL_OHNE_BIS_S` Vorgabe 3600) | Drop-in `agy-rueckfall.conf` am Kern (#4990); Merker `VERBRAUCH_DIR/agy_gruppen.json` bis zum Reset aus der Meldung |
 | Ziel `codex` bzw. `codex:<modell>` in `AGY_RUECKFALL`: Rückfall über das ChatGPT-Abo (`/ai/chatgpt` ohne Werkzeuge, ohne Modell die Vorgabe der Instanz) | Drop-in `agy-rueckfall.conf` am Kern (#5044) |
