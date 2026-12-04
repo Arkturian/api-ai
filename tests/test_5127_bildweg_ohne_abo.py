@@ -145,3 +145,12 @@ def test_abo_weg_startet_codex_ohne_api_schluessel(home, monkeypatch):
     with pytest.raises(HTTPException):
         asyncio.run(c.generate_with_codex_imagegen(prompt="ein Tor", collection_id="t", link_id=None))
     assert "env" in gesehen and "OPENAI_API_KEY" not in gesehen["env"]
+
+
+def test_feldbeschreibung_nennt_jedes_bezahlte_bild():
+    """Beifund Cloud-worker2: Das Feld sagte nur „Required true for MiniMax models“."""
+    client = TestClient(main.app)
+    schema = client.get("/openapi.json").json()["components"]["schemas"]["ImageGenRequest"]
+    text = schema["properties"]["confirm_api_billing"]["description"]
+    assert "EVERY paid image" in text and "api_billing_confirmation_required" in text
+    assert "OpenAI" in text and "MiniMax" in text
