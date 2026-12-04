@@ -91,7 +91,29 @@ def konfig() -> Konfig:
         modell = modell.strip()
         if anbieter == "claude" and not any(k in modell.lower() for k in CLAUDE_MODELLE):
             raise _ungueltig("modell_ungueltig")
+    if anbieter == "claude":
+        modell = _claude_modell_aus_config() or modell
     return Konfig(anbieter=anbieter, modell=modell)
+
+
+#: #5104: Modell des Claude-Wegs aus der Config-API (Wahl haiku | sonnet). Der Kundenlauf schreibt
+#: KI_VERARBEITUNG nur als Wort, ein JSON mit `modell` kommt dort nicht an.
+MODELL_CONFIG = "ki.verarbeitung_modell"
+
+
+def _claude_modell_aus_config() -> Optional[str]:
+    """Schnappschuss vor Umgebung. Ein anderer Wert als haiku oder sonnet gilt nicht: dann das
+    Modell aus KI_VERARBEITUNG bzw. die Vorgabe, mit einer Zeile im Journal (wie der Tagesdeckel)."""
+    from ai.services import config_schnappschuss as cs
+    roh = cs.wert(MODELL_CONFIG)
+    if roh is None:
+        return None
+    w = str(roh).strip().lower() if isinstance(roh, str) else ""
+    if w in CLAUDE_MODELLE:
+        return w
+    logger.error("verarbeitung: %s=%r ungueltig (nur %s), es gilt KI_VERARBEITUNG bzw. die Vorgabe",
+                 MODELL_CONFIG, roh, "|".join(CLAUDE_MODELLE))
+    return None
 
 
 def schema_anweisung(schema: dict) -> str:
@@ -138,6 +160,8 @@ def stand() -> dict:
     out = {"konfiguriert": True, "gueltig": True, "anbieter": kf.anbieter,
            "modell": kf.modell or vorgabe, "modell_aus_konfig": kf.modell is not None,
            "betreiber": betreiber_stand()}
+    if kf.anbieter == "claude":
+        out["modell_aus_config"] = _claude_modell_aus_config() is not None     # #5104
     if kf.anbieter == "openai":
         out["openai"] = {"schluessel": ot.schluessel() is not None, "tagesgrenze_usd": ot.grenze_usd()}
     elif kf.anbieter == "kette":
