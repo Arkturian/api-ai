@@ -2993,33 +2993,73 @@ async def gemini_endpoint(
 
 async def _gemini_rueckfall(prompt: Prompt, angefragt: Optional[str], ziele: List[str], grund: str,
                             bis: Optional[str], api_key, request) -> "AIResponse":
-    """Die Rueckfallmodelle der Reihe nach; erschoepfte Gruppen werden uebersprungen."""
+    """Die Rueckfallziele der Reihe nach; erschoepfte Gruppen werden uebersprungen, ebenso
+    Gruppen unter ihrer Untergrenze (#5044) und ein gesperrter codex-Weg."""
     from ai.services import agy_rueckfall as ar
+    from ai.services import ki_wege
     letzte_bis = [bis] if bis else []
+    uebersprungen = []
     for ziel in ziele:
-        z_bis = ar.erschoepft_bis(ziel)
-        if z_bis:
-            letzte_bis.append(z_bis)
-            continue
-        try:
-            out = await _gemini_einmal(prompt, ziel, api_key, request)
-        except HTTPException as e:
-            d = e.detail if isinstance(e.detail, dict) else {}
-            if d.get("error") == "kontingent" and d.get("weg") == "agy":
-                letzte_bis.append(ar.vermerken(ziel, d.get("resets_at")))
+        if ar.ist_codex(ziel):
+            gesperrt, c_bis = ki_wege.gesperrt("codex")
+            if gesperrt:
+                uebersprungen.append({"ziel": ziel, "grund": "kontingent"})
+                if c_bis:
+                    letzte_bis.append(c_bis)
                 continue
-            raise
+            try:
+                out = await _rueckfall_codex(prompt, ar.codex_modell(ziel))
+            except HTTPException as e:
+                d = e.detail if isinstance(e.detail, dict) else {}
+                if d.get("error") == "kontingent" or e.status_code == 429:
+                    uebersprungen.append({"ziel": ziel, "grund": "kontingent"})
+                    if d.get("resets_at"):
+                        letzte_bis.append(d["resets_at"])
+                    continue
+                raise
+            nach = f"codex:{getattr(out, 'model', None) or 'vorgabe'}"
+        else:
+            z_bis = ar.erschoepft_bis(ziel)
+            if z_bis:
+                letzte_bis.append(z_bis)
+                uebersprungen.append({"ziel": ziel, "grund": "kontingent"})
+                continue
+            unter = await ar.unter_grenze(ziel)
+            if unter:
+                uebersprungen.append({"ziel": ziel, "grund": "untergrenze", **unter})
+                logger.warning("agy modell_rueckfall ueberspringt %s: untergrenze gruppe=%s grenze=%s rest=%s",
+                               ziel, unter["gruppe"], unter["grenze"], unter["wochenrest"])
+                continue
+            try:
+                out = await _gemini_einmal(prompt, ziel, api_key, request)
+            except HTTPException as e:
+                d = e.detail if isinstance(e.detail, dict) else {}
+                if d.get("error") == "kontingent" and d.get("weg") == "agy":
+                    letzte_bis.append(ar.vermerken(ziel, d.get("resets_at")))
+                    uebersprungen.append({"ziel": ziel, "grund": "kontingent"})
+                    continue
+                raise
+            nach = ziel
         out.model_requested = angefragt or "agy-vorgabe"
         out.model_fallback = True
-        out.modell_rueckfall = {"von": angefragt or "agy-vorgabe", "nach": ziel, "grund": grund, "bis": bis}
+        out.modell_rueckfall = {"von": angefragt or "agy-vorgabe", "nach": nach, "grund": grund, "bis": bis}
+        if uebersprungen:
+            out.modell_rueckfall["uebersprungen"] = uebersprungen
         logger.warning("agy modell_rueckfall von=%s nach=%s grund=%s bis=%s",
-                       angefragt or "agy-vorgabe", ziel, grund, bis)
+                       angefragt or "agy-vorgabe", nach, grund, bis)
         return out
     frueh = min(letzte_bis) if letzte_bis else None
     raise HTTPException(status_code=502, detail={
         "error": "kontingent", "weg": "agy", "resets_at": frueh,
-        "hint": "Das angefragte Modell und alle Rueckfallmodelle in agy sind erschoepft.",
-        "rueckfall_versucht": ziele})
+        "hint": "Das angefragte Modell und alle Rueckfallziele sind erschoepft oder unter ihrer Untergrenze.",
+        "rueckfall_versucht": ziele, "uebersprungen": uebersprungen})
+
+
+async def _rueckfall_codex(prompt: Prompt, modell: Optional[str]) -> "AIResponse":
+    """#5044: Rueckfall ueber das ChatGPT-Abo, wie der codex-Schritt der Kette (ohne Werkzeuge).
+    Ohne Modell die Vorgabe der Instanz; eine feste Nummer veraltet mit dem Katalog (#4852)."""
+    p = prompt.model_copy(update={"tools": False, "model": None})
+    return await chatgpt_endpoint(p, model=modell, api_key="placeholder", request=None, x_api_key=None)
 
 
 async def _gemini_einmal(

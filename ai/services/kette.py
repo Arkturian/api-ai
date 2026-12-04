@@ -147,6 +147,18 @@ async def laufen(rufen: Rufer, wahl: Dict[str, dict], budget_s: float, nur_erste
                  frist_setzen: Callable[[Optional[float]], object],
                  frist_zuruecksetzen: Callable[[object], None],
                  reihe: Optional[List[str]] = None) -> dict:
+    """Huelle um _laufen: stellt den Rueckfall-Schalter von agy danach wieder her (#5044)."""
+    marke = agy_rueckfall.OHNE_RUECKFALL.set(agy_rueckfall.OHNE_RUECKFALL.get())
+    try:
+        return await _laufen(rufen, wahl, budget_s, nur_erster_weg, frist_setzen, frist_zuruecksetzen, reihe)
+    finally:
+        agy_rueckfall.OHNE_RUECKFALL.reset(marke)
+
+
+async def _laufen(rufen: Rufer, wahl: Dict[str, dict], budget_s: float, nur_erster_weg: bool,
+                  frist_setzen: Callable[[Optional[float]], object],
+                  frist_zuruecksetzen: Callable[[object], None],
+                  reihe: Optional[List[str]] = None) -> dict:
     """Geht die Kette durch. Gibt {"out", "weg", "model", "versucht"} zurueck oder wirft
     die feste Endantwort (429 kontingent, 503 wege_fehler/cli_fehlt, 504 budget) bzw.
     den Fehler der Anfrage (4xx) unveraendert.
@@ -160,7 +172,11 @@ async def laufen(rufen: Rufer, wahl: Dict[str, dict], budget_s: float, nur_erste
     versucht: List[dict] = []
     bis_liste: List[str] = []
     budget_aus = False
-    for weg in reihe:
+    vorher = agy_rueckfall.OHNE_RUECKFALL.get()
+    for i, weg in enumerate(reihe):
+        # #5044: Folgt nach agy noch ein eigener Weg, nimmt agy keinen Rueckfall (kein Claude in
+        # agy vor ChatGPT); die Kette geht in ihrer Reihenfolge weiter (Alex #3658).
+        agy_rueckfall.OHNE_RUECKFALL.set(vorher or (weg == "agy" and i + 1 < len(reihe)))
         rest = ende - _uhr()
         if rest < _MINDESTREST_S:
             budget_aus = True

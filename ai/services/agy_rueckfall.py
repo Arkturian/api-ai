@@ -13,6 +13,17 @@ Konfiguration (Drop-in, wie KI_KETTE und KI_VERARBEITUNG):
   angefragten Modells (low, medium, high; xhigh wird high), ohne Stufe `low`.
 - Ohne AGY_RUECKFALL gibt es keinen Rueckfall: alles bleibt wie vorher.
 
+#5044 (Cloud 15bc6390): Ein Ziel darf auch `codex` oder `codex:<modell>` sein, also der Weg
+ueber das ChatGPT-Abo (/ai/chatgpt ohne Werkzeuge; ohne Modell die Vorgabe der Instanz).
+Untergrenze je Gruppe:
+
+    AGY_RUECKFALL_UNTERGRENZE={"claude": 0.25}
+
+Ein Rueckfallziel einer Gruppe mit Untergrenze laeuft nur, solange ihr Wochenrest
+(agy_fuellstand) bekannt und mindestens so hoch ist. Unbekannt heisst: nicht nehmen.
+Die Kette (/ai/kette mit einem spaeteren Weg) nimmt den Rueckfall gar nicht, sie geht
+in ihrer Reihenfolge weiter (OHNE_RUECKFALL).
+
 Merker: Meldet agy fuer eine Gruppe `kontingent`, steht sie bis `resets_at` (aus der Meldung,
 sonst RUECKFALL_OHNE_BIS_S) in VERBRAUCH_DIR/agy_gruppen.json. Solange laeuft gleich der
 Rueckfall, danach wieder das angefragte Modell.
@@ -26,6 +37,7 @@ import os
 import re
 import tempfile
 import time
+from contextvars import ContextVar
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import List, Optional
@@ -43,6 +55,32 @@ PROBE_ENV = "AGY_RUECKFALL_PROBE_S"
 PROBE_VORGABE_S = 1800
 _EFFORTS = ("low", "medium", "high")
 _SLUG = re.compile(r"[a-z0-9][a-z0-9.-]{1,79}")
+UNTERGRENZE_ENV = "AGY_RUECKFALL_UNTERGRENZE"
+CODEX = "codex"
+# Gesetzt von kette.laufen, solange nach agy noch ein eigener Weg der Kette folgt.
+OHNE_RUECKFALL: ContextVar[bool] = ContextVar("agy_ohne_rueckfall", default=False)
+
+
+def _gueltig(ziel: str) -> bool:
+    z = ziel.strip().lower()
+    if z == CODEX:
+        return True
+    if z.startswith(CODEX + ":"):
+        return bool(_SLUG.fullmatch(z[len(CODEX) + 1:]))
+    return bool(_SLUG.fullmatch(z.replace("{effort}", "low")))
+
+
+def ist_codex(ziel: str) -> bool:
+    z = (ziel or "").strip().lower()
+    return z == CODEX or z.startswith(CODEX + ":")
+
+
+def codex_modell(ziel: str) -> Optional[str]:
+    """`codex:<modell>` -> Modell; `codex` -> None (Vorgabe der Instanz, #4852)."""
+    z = (ziel or "").strip()
+    if ":" not in z:
+        return None
+    return z.split(":", 1)[1].strip() or None
 
 
 def gruppe(modell: Optional[str]) -> str:
@@ -85,18 +123,62 @@ def plan() -> dict:
         liste = [v] if isinstance(v, str) else v
         if not isinstance(liste, list):
             continue
-        gut = [x.strip() for x in liste if isinstance(x, str) and _SLUG.fullmatch(x.strip().replace("{effort}", "low"))]
+        gut = [x.strip() for x in liste if isinstance(x, str) and _gueltig(x)]
         if gut:
             out[str(k).strip().lower()] = gut
     return out
 
 
 def ziele(modell: Optional[str], prompt_effort: Optional[str] = None) -> List[str]:
-    """Rueckfallmodelle fuer dieses Modell, in Reihenfolge; nie das angefragte selbst."""
+    """Rueckfallmodelle fuer dieses Modell, in Reihenfolge; nie das angefragte selbst.
+    Leer, solange die Kette mit einem spaeteren Weg laeuft (OHNE_RUECKFALL)."""
+    if OHNE_RUECKFALL.get():
+        return []
     g = gruppe(modell)
     e = effort(modell, prompt_effort)
     selbst = (modell or "").strip().lower()
     return [z.replace("{effort}", e) for z in plan().get(g, []) if z.replace("{effort}", e).lower() != selbst]
+
+
+# ------------------------------------------------------------------ Untergrenze (#5044)
+
+def untergrenzen() -> dict:
+    """AGY_RUECKFALL_UNTERGRENZE gelesen: {gruppe: anteil 0..1}. Kaputt: {} und laut im Journal.
+    Kaputte Einzelwerte fallen weg (dann gilt fuer die Gruppe keine Grenze, laut im Journal)."""
+    roh = (os.getenv(UNTERGRENZE_ENV) or "").strip()
+    if not roh:
+        return {}
+    try:
+        d = json.loads(roh)
+    except ValueError:
+        logger.error("%s ist kein gueltiges JSON, keine Untergrenze", UNTERGRENZE_ENV)
+        return {}
+    if not isinstance(d, dict):
+        logger.error("%s ist kein Objekt, keine Untergrenze", UNTERGRENZE_ENV)
+        return {}
+    out = {}
+    for k, v in d.items():
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not (0.0 <= float(v) <= 1.0):
+            logger.error("%s: Wert fuer %s ungueltig (%r), keine Grenze fuer diese Gruppe", UNTERGRENZE_ENV, k, v)
+            continue
+        out[str(k).strip().lower()] = float(v)
+    return out
+
+
+async def unter_grenze(ziel: str) -> Optional[dict]:
+    """None, wenn das Ziel laufen darf; sonst {gruppe, grenze, wochenrest} (wochenrest None =
+    unbekannt). codex hat keine Grenze hier, sein Kontingent prueft ki_wege."""
+    if ist_codex(ziel):
+        return None
+    g = gruppe(ziel)
+    grenze = untergrenzen().get(g)
+    if grenze is None:
+        return None
+    from ai.services import agy_fuellstand
+    rest = await agy_fuellstand.wochenrest(g)
+    if rest is not None and rest >= grenze:
+        return None
+    return {"gruppe": g, "grenze": grenze, "wochenrest": rest}
 
 
 # ------------------------------------------------------------------ Merker
@@ -231,4 +313,6 @@ def stand() -> dict:
                 gruppen[g] = {"erschoepft_bis": bis.isoformat()}
         except (TypeError, ValueError):
             continue
-    return {"rueckfall": plan(), "gruppen_erschoepft": gruppen}
+    from ai.services import agy_fuellstand
+    return {"rueckfall": plan(), "gruppen_erschoepft": gruppen, "untergrenze": untergrenzen(),
+            "fuellstand": agy_fuellstand.stand()}
