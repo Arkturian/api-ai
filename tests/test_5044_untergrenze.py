@@ -255,3 +255,15 @@ def test_ok_false_gilt_als_unbekannt(client, agy, monkeypatch, tmp_path):
     monkeypatch.setenv("AGY_FUELLSTAND_QUELLE", str(p))
     r = _gemini(client)
     assert r.status_code == 200 and not _claude_lief(agy)
+
+
+def test_kette_fragt_vermerkt_leere_gruppe_nicht(client, agy, monkeypatch):
+    """Am Kern 04.12.: /ai/kette rief agy trotz Vermerk auf und holte sich die Ablehnung."""
+    monkeypatch.setenv("KI_KETTE", "agy,codex,claude")
+    monkeypatch.setenv(ar.ENV, RUECKFALL)
+    ar.vermerken("gemini-4-hydrogen-low", (datetime.now().astimezone() + timedelta(days=3)).isoformat())
+    r = client.post("/ai/kette", json={"prompt": "x"})
+    assert r.status_code == 200, r.text
+    d = r.json()
+    assert d["routed_to"] == "codex" and agy.modelle == [], agy.modelle
+    assert d["versucht"][0] == {"weg": "agy", "code": "kontingent", "uebersprungen": True}

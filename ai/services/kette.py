@@ -190,6 +190,13 @@ async def _laufen(rufen: Rufer, wahl: Dict[str, dict], budget_s: float, nur_erst
             if bis:
                 bis_liste.append(bis)
             continue
+        # #5044: Ohne Rueckfall und mit vermerkt leerer Gruppe fragt die Kette agy nicht erst
+        # (am Kern 04.12.: ein Ablehnungslauf je Kettenaufruf); die Probe machen andere Aufrufer.
+        g_bis = agy_rueckfall.erschoepft_bis(modell) if weg == "agy" and agy_rueckfall.OHNE_RUECKFALL.get() else None
+        if g_bis:
+            versucht.append({"weg": weg, "code": "kontingent", "uebersprungen": True})
+            bis_liste.append(g_bis)
+            continue
         marke = None
         try:
             name, tag_max = deckel(weg)
