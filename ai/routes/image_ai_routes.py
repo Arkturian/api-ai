@@ -276,6 +276,10 @@ def _abo_geeignet(request: "ImageGenRequest") -> tuple:
     w, h = request.width or 1024, request.height or 1024
     if w > _ABO_MAX_KANTE or h > _ABO_MAX_KANTE or w * h > _ABO_MAX_PIXEL:
         return False, "too_large_for_subscription"
+    # #5127: Eine Instanz ohne ChatGPT-Abo (hafner) geht direkt ueber die API, mit dem Kostentor.
+    from ai.services.codex_imagegen import abo_verfuegbar
+    if not abo_verfuegbar():
+        return False, "no_subscription"
     return True, "ok"
 
 

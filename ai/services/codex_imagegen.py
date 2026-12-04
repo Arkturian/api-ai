@@ -53,6 +53,26 @@ def codex_home() -> Path:
     return Path(os.getenv("CODEX_HOME") or os.path.expanduser("~/.codex"))
 
 
+def abo_verfuegbar() -> bool:
+    """#5127: Hat diese Instanz ein ChatGPT-Abo fuer codex? `route=auto` nimmt den Abo-Weg nur dann.
+
+    Nein nur bei klarem Befund in `<CODEX_HOME>/auth.json`: Datei fehlt, ist kaputt, oder die
+    Anmeldung ist ein API-Schluessel statt eines Abos (`auth_mode: apikey` bzw. ohne Tokens).
+    Darf der Dienst die Datei nicht lesen (am Kern laeuft codex als alex, #2937), gilt das Abo als
+    vorhanden wie bisher; dort zeigt der Aufruf selbst den Stand. Gelesen werden nur Schluesselnamen."""
+    pfad = codex_home() / "auth.json"
+    try:
+        d = json.loads(pfad.read_text(encoding="utf-8"))
+    except PermissionError:
+        return True
+    except (OSError, ValueError):
+        return False
+    if not isinstance(d, dict) or str(d.get("auth_mode") or "").lower() == "apikey":
+        return False
+    tokens = d.get("tokens")
+    return isinstance(tokens, dict) and bool(tokens.get("refresh_token") or tokens.get("access_token"))
+
+
 def pruefe_groessenwunsch(image_size: Optional[str], width: Optional[int], height: Optional[int]) -> None:
     """Fail-closed: eine Groesse, die dieser Pfad nicht halten kann, wird
     abgewiesen statt still unterboten."""
@@ -257,6 +277,9 @@ async def generate_with_codex_imagegen(
 
     env = os.environ.copy()
     env["NO_COLOR"] = "1"
+    # #5127: Ohne ChatGPT-Anmeldung nimmt codex OPENAI_API_KEY aus der Umgebung und liefe still
+    # ueber die bezahlte API (hafner: 401 von /v1/responses). Der Abo-Weg ist nur das Abo.
+    env.pop("OPENAI_API_KEY", None)
     # Schlankes CODEX_HOME wie beim Vorlesen (11.11.): Im gemeinsamen
     # Verzeichnis (13 GB Zustand, Plugins) brauchte codex unter Last am
     # 13.11. 80-150 s nur zum Starten, das Abo-Bild lief bei 240 s in den

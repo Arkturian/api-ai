@@ -63,6 +63,10 @@ def pytest_configure(config):
         "markers",
         "ziel_echt: echte Ziel-Sperre (#2744) statt Durchreichen; DNS setzt der Test selbst",
     )
+    config.addinivalue_line(
+        "markers",
+        "abo_echt: echte Abo-Pruefung des Bildwegs (#5127) statt 'Abo vorhanden'; CODEX_HOME setzt der Test",
+    )
 
 
 @pytest.fixture(autouse=True)
@@ -91,6 +95,19 @@ def _ziel_sperre_durchreichen(request, monkeypatch):
         return
     from ai.clients import storage_abruf as _sa
     monkeypatch.setattr(_sa, "ziel_pruefen", lambda url: (url, {}, {}))
+    yield
+
+
+@pytest.fixture(autouse=True)
+def _abo_vorhanden(request, monkeypatch):
+    """#5127: route=auto nimmt den Abo-Weg nur mit ChatGPT-Anmeldung in CODEX_HOME. Ob der
+    Testrechner eine hat, darf kein Ergebnis aendern: Vorgabe „Abo vorhanden“ wie bisher.
+    Tests mit `@pytest.mark.abo_echt` pruefen die echte Regel."""
+    if request.node.get_closest_marker("abo_echt"):
+        yield
+        return
+    from ai.services import codex_imagegen as _ci
+    monkeypatch.setattr(_ci, "abo_verfuegbar", lambda: True)
     yield
 
 
