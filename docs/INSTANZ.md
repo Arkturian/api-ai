@@ -167,6 +167,7 @@ Zuletzt geprobt:
 - Code-Rückweg am Kern für #4135 A1.4 Teil 2 (e7d9f62) und damit für alle Änderungen vom 02./03.12. nachts: am 03.12.2026 zurück auf `api-ai-20261203-034652` (9f48e42), Health grün 02:49:01Z (ohne `urteil_kunde`); wieder vor, Health grün 02:49:11Z (`.deployed-commit` e7d9f62). Kein 502/503 im Journal, vorher keine laufenden CLIs und keine laufenden Sprechaufträge.
 - Code-Rückweg am Kern für #4852 (ec35926) und damit für alle Änderungen vom 04.12.: am 04.12.2026 zurück auf `api-ai-20261204-070925` (a9d3de6), Health grün 06:10:58Z; `/ai/tts/narrate/preview` strikt gab dort 502 `preparation_failed` (422 `unsupported_model gpt-5.6-sol`). Wieder vor, Health grün 06:11:13Z (`.deployed-commit` ec35926), dieselbe Vorschau 200 mit `chatgpt:gpt-6.1-terra`. `.env` unverändert (Hash, root 600), `AGY_RUECKFALL` im Prozess.
 - Code-Rückweg am Kern für #4571 (90ff1f9): am 01.12.2026 zurück auf `api-ai-20261201-112059`, Health grün 10:22:01Z (`/ai/wege/ausfuehrbar` 404); wieder vor, Health grün 10:22:21Z (401 ohne Ausweis). `.env` unverändert (root 600).
+- Code-Rückweg am Kern für #5143 (9e1e8eb, mit 369dbed) und damit für alle Änderungen vom 05.12.: am 05.12.2026 zurück auf `api-ai-20261205-012256` (eb2a293), Health grün 00:24:24Z, `GET /ai/kosten?gruppe=aufrufer_modell` dort 422. Wieder vor (`api-ai-pre-rollback-20261205-002417`), Health grün 00:24:41Z (`.deployed-commit` 9e1e8eb), dieselbe Abfrage mit `anbieter=agy&takt=stunde` 200. Kein 502/503 im Journal.
 
 ## Bekannte Grenzen
 
