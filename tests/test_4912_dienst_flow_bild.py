@@ -102,10 +102,10 @@ def test_dienst_ohne_ai_recht_unveraendert(client, flow):
 
 def test_nur_flow_recht_nicht_an_anderen_routen(client, flow):
     kopf = _kopf(_token(sub=WS, permissions=["ai:bild:flow"]))
-    r = client.post("/ai/genimage", headers=kopf, json={"prompt": "x"})
-    assert r.status_code == 403 and r.json()["detail"]["error"] == "dienst_route_nicht_freigegeben"
+    r = client.post("/ai/genimage", headers=kopf, json={"prompt": "x"})        # #5144: Schluessel entscheidet
+    assert r.status_code == 401 and r.json()["detail"]["error"] == "api_key_required", r.text
     r = client.post("/ai/genvideo/flow", headers=kopf, json={"prompt": "x", "confirm_api_billing": True})
-    assert r.status_code == 403
+    assert r.status_code == 401, r.text                                        # #5144: Schluessel entscheidet
 
 
 def test_fremder_mandant_403(client, flow):

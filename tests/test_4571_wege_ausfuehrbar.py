@@ -84,8 +84,9 @@ def test_recht_begrenzt_auf_die_route(client):
     kopf = _kopf(_token(sub=CA, permissions=["ai:wege:lesen"]))
     r = client.post("/ai/jev", headers=kopf, json={"state": "x", "questions": {}})
     assert r.status_code == 403 and r.json()["detail"]["error"] == "dienst_recht_fehlt"
+    # #5144: an einer Route ohne Dienst-Weg oeffnet das JWT nichts, der Schluessel entscheidet
     r = client.post("/ai/genimage", headers=kopf, json={"prompt": "x"})
-    assert r.status_code == 403 and r.json()["detail"]["error"] == "dienst_route_nicht_freigegeben"
+    assert r.status_code == 401 and r.json()["detail"]["error"] == "api_key_required", r.text
     # #4912: /ai/genimage/flow hat seither ein eigenes Recht (ai:bild:flow)
     r = client.post("/ai/genimage/flow", headers=kopf, json={"prompt": "x"})
     assert r.status_code == 403 and r.json()["detail"] == {"error": "dienst_recht_fehlt", "required": "ai:bild:flow"}

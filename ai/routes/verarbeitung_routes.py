@@ -7,6 +7,7 @@ Felder wie `model` werden mit 422 abgewiesen.
 from __future__ import annotations
 
 import logging
+import re
 from typing import Optional
 
 from fastapi import APIRouter, Depends, Header, HTTPException
@@ -56,10 +57,22 @@ def _dienst_und_mensch(x_dienst: Optional[str], x_mensch: Optional[str], jwt_typ
             "error": "mensch_nur_fuer_dienste",
             "hint": "X-Dienst und X-Auftrag-Mensch gelten nur mit einem Dienst-JWT (type=service)."})
     dienst = d_roh or "prompt_agent"
-    if dienst not in v.VERARBEITUNG_DIENSTE:
+    # #5144: Beim Betreiber ist X-Dienst nur ein Etikett (Kostenbuch, z. B. sprechstile); die
+    # Liste der Dienstwege gilt erst fuer Kunden-Mandanten (_dienstweg_pruefen).
+    if not _DIENST_FORM.fullmatch(dienst):
         raise HTTPException(status_code=422, detail={"error": "dienst_ungueltig",
                                                      "erlaubt": list(v.VERARBEITUNG_DIENSTE)})
     return dienst, dienstweg.mensch_pruefen(m_roh)
+
+
+_DIENST_FORM = re.compile(r"[a-z0-9_-]{1,40}")
+
+
+def _dienstweg_pruefen(dienst: str) -> None:
+    """Kunden-Mandant: X-Dienst waehlt den Dienstweg, nur die bekannten Dienste."""
+    if dienst not in v.VERARBEITUNG_DIENSTE:
+        raise HTTPException(status_code=422, detail={"error": "dienst_ungueltig",
+                                                     "erlaubt": list(v.VERARBEITUNG_DIENSTE)})
 
 
 async def _kunde(body: "VerarbeitungRumpf", mk: "v.MandantKonfig", aufrufer: str,
@@ -123,6 +136,7 @@ async def verarbeitung_endpoint(body: VerarbeitungRumpf,
             kf = v.konfig()
         elif mandant != v.betreiber():
             # 6586/I5: Weg aus dem Dienstweg (Mensch, sonst Mandant), Deckel des Mandanten.
+            _dienstweg_pruefen(dienst)
             mk = await v.mandant_weg(mandant, dienst, mensch)      # 403/503 mit Grund
             if mk is not None:
                 return await _kunde(body, mk, aufrufer, dienst=dienst, mensch=mensch is not None)

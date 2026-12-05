@@ -219,8 +219,12 @@ def entscheiden(methode: str, pfad: str, authorization: Optional[str]) -> Option
         return None      # Agenten-, Menschen- und andere Tokens: unveraendert
     soll = recht_fuer(methode, pfad)
     roh_rechte = _rechte(roh) & DIENST_RECHTE
-    if soll is None and not roh_rechte:
-        return None      # anderer Dienst (z. B. storage-api an /ai/jev): unveraendert
+    if soll is None:
+        # #5144/#5147: Route ohne Dienst-Weg. Das JWT benennt hier nur den Aufrufer (Kostenbuch,
+        # Middleware `_aufrufer_protokoll` prueft es selbst); ueber den Zugang entscheidet der
+        # bisherige Weg (Schluessel). Vorher 403 `dienst_route_nicht_freigegeben`: Ein Dienst mit
+        # ai:-Recht konnte sich an /ai/translate, /ai/openai usw. gar nicht ausweisen.
+        return None
     if soll in _OHNE_AI_RECHT_UNVERAENDERT and not roh_rechte:
         return None      # #4321: Dienste ohne ai:-Recht rufen Text/Vision/Dialog wie bisher
 
@@ -230,10 +234,6 @@ def entscheiden(methode: str, pfad: str, authorization: Optional[str]) -> Option
         raise _abweisen(401, "invalid_token", str(roh.get("sub") or "?"), pfad)
     sub = str(claims.get("sub") or "")
     rechte = _rechte(claims)
-    if soll is None:
-        # Dienst mit Rechten fuer AiApi-Routen an einer anderen Route.
-        raise _abweisen(403, "dienst_route_nicht_freigegeben", sub, pfad,
-                        hint="Dieses Dienst-JWT gilt nur fuer die Routen seiner ai:-Rechte.")
     if soll not in rechte:
         raise _abweisen(403, "dienst_recht_fehlt", sub, pfad, required=soll)
     if str(claims.get("tenant") or "") not in _mandanten():

@@ -235,6 +235,11 @@ async def _aufrufer_protokoll(request, call_next):
         if not caller and claims:
             caller = str(claims.get("sub") or "").strip()[:64]
             quelle = "jwt"
+        # #5144: Eine andere Instanz ueber /ai/extern (Schluessel schon geprueft, _extern_tor):
+        # Aufrufer ist `extern:<kennung>/<X-Extern-Aufrufer>`, nicht der frei waehlbare Kopf.
+        extern = getattr(request.state, "extern", None)
+        if extern:
+            caller, quelle = f"extern:{extern[0]}/{extern[2]}"[:64], "extern"
         if not caller:
             caller = (k.get("x-real-ip") or (k.get("x-forwarded-for") or "").split(",")[0].strip()
                       or (request.client.host if request.client else "?"))

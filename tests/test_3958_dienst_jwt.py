@@ -157,10 +157,12 @@ def test_chatgpt_mit_dienst_jwt(client, chatgpt):
 
 
 @pytest.mark.parametrize("pfad", ["/ai/genimage", "/ai/tts", "/ai/openai/chat"])
-def test_dasselbe_token_an_anderen_routen_403(client, pfad):
+def test_dasselbe_token_an_anderen_routen_oeffnet_nichts(client, pfad):
+    """#5144: Route ohne Dienst-Weg. Das JWT benennt nur, der Schluessel entscheidet (vorher 403
+    dienst_route_nicht_freigegeben, dann konnte sich ein Dienst dort nicht einmal ausweisen)."""
     r = client.post(pfad, headers=_kopf(_token()), json={"prompt": "x"})
-    assert r.status_code == 403, (pfad, r.text)
-    assert r.json()["detail"]["error"] == "dienst_route_nicht_freigegeben"
+    assert r.status_code == 401, (pfad, r.text)
+    assert r.json()["detail"]["error"] in ("api_key_required", "operator_key_required")
 
 
 @pytest.mark.parametrize("pfad,recht", [("/ai/claude", "ai:text"), ("/ai/gemini", "ai:text"),
@@ -173,9 +175,9 @@ def test_dasselbe_token_an_routen_mit_eigenem_recht_403(client, pfad, recht):
     assert r.json()["detail"] == {"error": "dienst_recht_fehlt", "required": recht}
 
 
-def test_dasselbe_token_an_cost_status_403(client):
+def test_dasselbe_token_an_cost_status_ohne_betreiberschluessel(client):
     r = client.get("/ai/chatgpt/cost-status", headers=_kopf(_token()))
-    assert r.status_code == 403
+    assert r.status_code in (401, 503) and "operator_key" in r.json()["detail"]["error"], r.text
 
 
 def test_token_ohne_recht_der_route_403(client, whisper, chatgpt):

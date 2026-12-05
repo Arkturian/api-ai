@@ -50,8 +50,8 @@ def test_fehlendes_recht_403(client):
     assert r.status_code == 403 and r.json()["detail"] == {"error": "dienst_recht_fehlt", "required": "ai:dialog"}
     r = client.post("/ai/gemini/vision", headers=kopf, json={})
     assert r.status_code == 403 and r.json()["detail"]["required"] == "ai:vision"
-    r = client.post("/ai/genimage", headers=kopf, json={})
-    assert r.status_code == 403 and r.json()["detail"]["error"] == "dienst_route_nicht_freigegeben"
+    r = client.post("/ai/genimage", headers=kopf, json={})                     # #5144: Schluessel entscheidet
+    assert r.status_code == 401 and r.json()["detail"]["error"] == "api_key_required", r.text
 
 
 def test_dienst_ohne_ai_recht_bleibt_unveraendert(client):
