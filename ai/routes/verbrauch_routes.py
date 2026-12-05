@@ -143,8 +143,10 @@ async def _darf_kosten_lesen(authorization: Optional[str], x_api_key: Optional[s
 @router.get("/kosten")
 async def kosten(von: Optional[str] = Query(default=None, description="JJJJ-MM-TT, einschliesslich (Wien); Vorgabe: vor 6 Tagen"),
                  bis: Optional[str] = Query(default=None, description="JJJJ-MM-TT, einschliesslich (Wien); Vorgabe: heute"),
-                 gruppe: str = Query(default="weg", description="weg | aufrufer | anbieter | tag"),
-                 takt: Optional[str] = Query(default=None, description="tag: Tagesreihe je Zeile"),
+                 gruppe: str = Query(default="weg", description="weg | aufrufer | anbieter | tag | aufrufer_modell"),
+                 takt: Optional[str] = Query(default=None, description="tag: Tagesreihe je Zeile; stunde: Stundenreihe (UTC)"),
+                 anbieter: Optional[str] = Query(default=None, max_length=40,
+                                                 description="nur Buchungen dieses Anbieters, z. B. agy (#5143)"),
                  authorization: Optional[str] = Header(default=None),
                  x_api_key: Optional[str] = Header(default=None, alias="X-API-KEY")):
     """#4127: Kosten und Kontingent der KI-Dienste dieser Instanz.
@@ -152,8 +154,10 @@ async def kosten(von: Optional[str] = Query(default=None, description="JJJJ-MM-T
     Vertrag mit CloudV2 an #4127. `zeilen` je Gruppe, Anbieter und Art (geld |
     abo | guthaben): Geld nur als `betrag` + `waehrung` in Zeilen mit art=geld,
     Abo-Zeilen nur mit Mengen (`gegenwert_usd` ist nie bezahlt). `aufrufe` aus
-    dem Aufruferprotokoll, `toepfe` je Geld-Anbieter mit `deckel`, `ANONYM`
-    nie verteilt, `luecken` und `erfasst_bis`."""
+    dem Aufruferprotokoll, `toepfe` je Geld-Anbieter mit `deckel`, Aufrufer ohne
+    Kennung als `unbekannt@<adresse>` (#5143, frueher `ANONYM`), `luecken` und `erfasst_bis`.
+    #5143: `ergebnisse` und `vorab` je Zeile, `gruppe=aufrufer_modell`, `anbieter`-Filter,
+    `takt=stunde` mit `erfasst_bis_utc` als Grenze zum Nachholen."""
     import asyncio
     from datetime import timedelta
     from ai.services import kostenbuch as kb
@@ -162,7 +166,7 @@ async def kosten(von: Optional[str] = Query(default=None, description="JJJJ-MM-T
     t_bis = _tag(bis, "bis") if bis else heute
     t_von = _tag(von, "von") if von else t_bis - timedelta(days=6)
     try:
-        res = await asyncio.to_thread(kb.bericht, t_von, t_bis, gruppe, takt)
+        res = await asyncio.to_thread(kb.bericht, t_von, t_bis, gruppe, takt, anbieter)
     except ValueError as e:
         raise HTTPException(status_code=422, detail={"error": "ungueltig", "grund": str(e)})
     logger.info("kosten: gelesen von=%s bis=%s gruppe=%s durch=%s", t_von, t_bis, gruppe, wer[:64])

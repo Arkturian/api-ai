@@ -27,7 +27,7 @@ import json
 import logging
 import os
 from collections import defaultdict
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional
 from zoneinfo import ZoneInfo
@@ -38,7 +38,9 @@ WIEN = ZoneInfo("Europe/Vienna")
 EUR_USD = 1.05          # wie die Zaehler (EUR_USD_RATE)
 ARTEN = ("geld", "abo", "guthaben", "kunde_geld")   # kunde_geld: Schluessel des Kunden (#4135), nie in der Summe
 GENAUIGKEITEN = ("gezaehlt", "geschaetzt")
-GRUPPEN = ("weg", "aufrufer", "anbieter", "tag")
+GRUPPEN = ("weg", "aufrufer", "anbieter", "tag", "aufrufer_modell")
+TAKTE = ("tag", "stunde")
+_SCHREIB_PUFFER_S = 2
 MAX_TAGE = 400
 
 # Pfad und Aufrufer des laufenden Aufrufs; gesetzt von main._aufrufer_protokoll.
@@ -67,16 +69,22 @@ def buchen(*, anbieter: str, art: str, modell: Optional[str] = None, anzahl: int
            tokens_ein: int = 0, tokens_aus: int = 0, zeichen: int = 0, minuten: float = 0.0,
            credits: float = 0.0, usd: float = 0.0, gegenwert_usd: float = 0.0,
            genauigkeit: str = "gezaehlt", aufrufer: Optional[str] = None,
-           pfad: Optional[str] = None, jetzt: Optional[datetime] = None) -> None:
+           pfad: Optional[str] = None, jetzt: Optional[datetime] = None,
+           ergebnis: Optional[str] = None, vorab: bool = False, konto: Optional[str] = None) -> None:
     """Eine Zeile ins Kostenbuch. Aufrufer und Pfad kommen aus dem Kontext des
-    laufenden Aufrufs, sofern nicht ausdruecklich genannt."""
+    laufenden Aufrufs, sofern nicht ausdruecklich genannt.
+
+    #5143: `ergebnis` (ok | kontingent | fehler | ... ; fehlt = ok), `vorab` (abgewiesen ohne
+    Anbieteraufruf) und `konto` nur, wenn genannt. Ohne Kennung (quelle=ip) steht
+    `aufrufer=unbekannt` mit `adresse` und `ua`; `dienst` aus X-Dienst nur mit Dienst-JWT."""
     try:
         k = KONTEXT.get() or {}
         t = (jetzt or datetime.now(WIEN)).astimezone(WIEN)
+        ohne_kennung = not aufrufer and k.get("quelle") == "ip"
         zeile = {
             "ts": t.isoformat(timespec="seconds"),
             "pfad": pfad or k.get("pfad"),
-            "aufrufer": normalisieren(aufrufer or k.get("aufrufer")),
+            "aufrufer": "unbekannt" if ohne_kennung else normalisieren(aufrufer or k.get("aufrufer")),
             "quelle": k.get("quelle") if not aufrufer else (k.get("quelle") or "angabe"),
             "tenant": k.get("tenant"),           # #4135: nur aus geprueftem JWT
             "anbieter": str(anbieter)[:40],
@@ -92,6 +100,17 @@ def buchen(*, anbieter: str, art: str, modell: Optional[str] = None, anzahl: int
             "gegenwert_usd": _zahl(gegenwert_usd),
             "genauigkeit": genauigkeit if genauigkeit in GENAUIGKEITEN else "gezaehlt",
         }
+        if ohne_kennung:
+            zeile["adresse"] = str(k.get("aufrufer") or "?")[:64]
+            zeile["ua"] = str(k.get("ua") or "")[:60]
+        if k.get("dienst"):
+            zeile["dienst"] = str(k["dienst"])[:40]
+        if ergebnis:
+            zeile["ergebnis"] = str(ergebnis)[:30]
+        if vorab:
+            zeile["vorab"] = True
+        if konto:
+            zeile["konto"] = str(konto)[:120]
         d = verzeichnis()
         d.mkdir(parents=True, exist_ok=True)
         with open(d / f"{t:%Y-%m-%d}.jsonl", "a", encoding="utf-8") as f:
@@ -180,11 +199,34 @@ def _jsonl(pfad: Path) -> Iterable[dict]:
         return
 
 
+#: #5143: Praefix der Aufrufer ohne Kennung (frueher 'ANONYM'): unbekannt@<Quell-Adresse>.
+UNBEKANNT = "unbekannt@"
+
+
 def _aufrufer_aus_protokoll(d: dict) -> str:
-    """IP-Herkunft ist 'ANONYM', nie verteilt."""
+    """Ohne Kennung (quelle=ip): 'unbekannt@<adresse>', nie einem Agenten zugerechnet."""
     if d.get("quelle") == "ip":
-        return "ANONYM"
+        return UNBEKANNT + str(d.get("caller") or "?")[:64]
     return normalisieren(d.get("caller"))
+
+
+def _aufrufer_aus_buch(d: dict) -> str:
+    """Wie _aufrufer_aus_protokoll fuer Kostenbuch-Zeilen; alte Zeilen tragen die Adresse
+    noch im Feld `aufrufer`, neue (#5143) in `adresse`."""
+    if d.get("quelle") == "ip":
+        return UNBEKANNT + str(d.get("adresse") or d.get("aufrufer") or "?")[:64]
+    return normalisieren(d.get("aufrufer"))
+
+
+def _stunde(ts) -> Optional[str]:
+    """Stundenbeginn in UTC mit Z aus einem ISO-Zeitstempel mit Zone; ohne Zone None."""
+    try:
+        t = datetime.fromisoformat(str(ts))
+    except (TypeError, ValueError):
+        return None
+    if t.tzinfo is None:
+        return None
+    return t.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:00:00Z")
 
 
 def _erster_tag(verz: Path) -> Optional[date]:
@@ -242,7 +284,8 @@ def deckel(anbieter: str) -> Optional[dict]:
     return {"wert": wert, "einheit": einheit, "zeitraum": zeitraum}
 
 
-def bericht(von: date, bis: date, gruppe: str = "weg", takt: Optional[str] = None) -> dict:
+def bericht(von: date, bis: date, gruppe: str = "weg", takt: Optional[str] = None,
+            anbieter: Optional[str] = None) -> dict:
     """Bericht ueber [von, bis] (Wiener Kalendertage, beide einschliesslich).
 
     `zeilen`: je Gruppe (weg | aufrufer | anbieter | tag), Anbieter und Art eine
@@ -250,21 +293,33 @@ def bericht(von: date, bis: date, gruppe: str = "weg", takt: Optional[str] = Non
     (`betrag` + `waehrung`); Abo-Zeilen tragen nur Mengen, nie eine Mischsumme.
     `aufrufe`: je Gruppe die Aufrufe aus dem Aufruferprotokoll (ok und alle),
     auch die ohne Buchung (Fehler, Abo-Aufrufe ohne Tokenangabe).
-    `takt=tag` haengt an jede Zeile die Tagesreihe."""
+    `takt=tag` haengt an jede Zeile die Tagesreihe, `takt=stunde` (#5143, Login) die
+    Stundenreihe mit `stunde` = Stundenbeginn in UTC.
+    #5143: `gruppe=aufrufer_modell` trennt je Aufrufer nach Modell; `anbieter` filtert die
+    Zeilen (nicht `aufrufe`: das Aufruferprotokoll kennt keinen Anbieter). Jede Zeile traegt
+    `ergebnisse` (fehlt `ergebnis` in der Buchung: ok) und `vorab` (abgewiesen ohne
+    Anbieteraufruf). Ohne Kennung: 'unbekannt@<adresse>'."""
     if gruppe not in GRUPPEN:
         raise ValueError(f"gruppe muss eine von {', '.join(GRUPPEN)} sein")
-    if takt not in (None, "", "tag"):
-        raise ValueError("takt nur 'tag'")
+    if takt not in (None, "") and takt not in TAKTE:
+        raise ValueError(f"takt muss eine von {', '.join(TAKTE)} sein")
+    anbieter = (anbieter or "").strip() or None
     if bis < von:
         raise ValueError("bis liegt vor von")
     if (bis - von).days + 1 > MAX_TAGE:
         raise ValueError(f"hoechstens {MAX_TAGE} Tage")
-    mit_reihe = takt == "tag"
+    mit_reihe = takt in TAKTE
+    # Vor dem Lesen: Was danach gebucht wird, liegt hinter dieser Grenze. Eine Buchung nimmt ihren
+    # Zeitstempel kurz vor dem Schreiben; der Puffer deckt Schreiber, die gerade dazwischen sind.
+    stand = datetime.now(WIEN)
+    grenze = stand - timedelta(seconds=_SCHREIB_PUFFER_S)
+    je_stunde = takt == "stunde"
+    reihe_feld = "stunde" if je_stunde else "tag"
 
     def schluessel(tag: str, pfad, aufrufer, anbieter) -> str:
         if gruppe == "tag":
             return tag
-        if gruppe == "aufrufer":
+        if gruppe in ("aufrufer", "aufrufer_modell"):
             return aufrufer
         if gruppe == "anbieter":
             return anbieter or "(ohne Buchung)"
@@ -281,6 +336,7 @@ def bericht(von: date, bis: date, gruppe: str = "weg", takt: Optional[str] = Non
             pfad = str(d.get("pfad") or "")
             if pfad.startswith(_OHNE_LAST) or gruppe == "anbieter":
                 continue
+            rk = (_stunde(d.get("ts")) if je_stunde else tag) or tag
             k = schluessel(tag, pfad, _aufrufer_aus_protokoll(d), None)
             z = aufrufe.setdefault(k, {"schluessel": k, "aufrufe": 0, "aufrufe_ok": 0, "_reihe": {}})
             ok = 0
@@ -290,16 +346,24 @@ def bericht(von: date, bis: date, gruppe: str = "weg", takt: Optional[str] = Non
                 pass
             z["aufrufe"] += 1
             z["aufrufe_ok"] += ok
-            r = z["_reihe"].setdefault(tag, [0, 0])
+            r = z["_reihe"].setdefault(rk, [0, 0])
             r[0] += 1
             r[1] += ok
         for d in _jsonl(verzeichnis() / f"{tag}.jsonl"):
-            a = "ANONYM" if d.get("quelle") == "ip" else normalisieren(d.get("aufrufer"))
+            a = _aufrufer_aus_buch(d)
             art = d.get("art") if d.get("art") in ARTEN else "geld"
             mit_betrag = art in ("geld", "kunde_geld")
             anb = str(d.get("anbieter") or "?")
+            if anbieter and anb != anbieter:
+                continue
             k = schluessel(tag, d.get("pfad"), a, anb)
-            z = zeilen.setdefault((k, anb, art), {**_null(), "_geschaetzt": False, "_reihe": {}})
+            mod = str(d.get("modell") or "?") if gruppe == "aufrufer_modell" else None
+            z = zeilen.setdefault((k, mod, anb, art), {**_null(), "_geschaetzt": False, "_reihe": {},
+                                                        "_ergebnisse": {}, "_vorab": 0})
+            erg = str(d.get("ergebnis") or "ok")
+            z["_ergebnisse"][erg] = z["_ergebnisse"].get(erg, 0) + 1
+            if d.get("vorab"):
+                z["_vorab"] += 1
             m = {"buchungen": 1, "stueck": _zahl(d.get("anzahl"), ganz=True) or 1,
                  "tokens_ein": _zahl(d.get("tokens_ein"), ganz=True),
                  "tokens_aus": _zahl(d.get("tokens_aus"), ganz=True),
@@ -310,7 +374,8 @@ def bericht(von: date, bis: date, gruppe: str = "weg", takt: Optional[str] = Non
             for f, v in m.items():
                 z[f] += v
             if mit_reihe:
-                r = z["_reihe"].setdefault(tag, _null())
+                rk = (_stunde(d.get("ts")) if je_stunde else tag) or tag
+                r = z["_reihe"].setdefault(rk, _null())
                 for f, v in m.items():
                     r[f] += v
             if d.get("genauigkeit") == "geschaetzt":
@@ -322,14 +387,20 @@ def bericht(von: date, bis: date, gruppe: str = "weg", takt: Optional[str] = Non
             if isinstance(ts, str) and (erfasst_bis is None or ts > erfasst_bis):
                 erfasst_bis = ts
 
-    feld = {"weg": "weg", "aufrufer": "aufrufer", "anbieter": "anbieter_gruppe", "tag": "tag"}[gruppe]
+    feld = {"weg": "weg", "aufrufer": "aufrufer", "anbieter": "anbieter_gruppe", "tag": "tag",
+            "aufrufer_modell": "aufrufer"}[gruppe]
     aus = []
-    for (k, anb, art), z in sorted(zeilen.items(), key=lambda kv: (-kv[1]["betrag"], kv[0])):
+    for (k, mod, anb, art), z in sorted(zeilen.items(),
+                                         key=lambda kv: (-kv[1]["betrag"], tuple(str(x) for x in kv[0]))):
         zeile = {feld: k, "anbieter": anb, "art": art,
                  **_runden({f: z[f] for f in _MENGEN if f not in ("betrag", "gegenwert_usd")}),
                  "genauigkeit": "geschaetzt" if z["_geschaetzt"] else "gezaehlt"}
         if feld == "anbieter_gruppe":
             zeile.pop("anbieter_gruppe")
+        if gruppe == "aufrufer_modell":
+            zeile["modell"] = mod
+        zeile["ergebnisse"] = dict(sorted(z["_ergebnisse"].items()))
+        zeile["vorab"] = z["_vorab"]
         if art in ("geld", "kunde_geld"):
             zeile.update(betrag=round(z["betrag"], 6), waehrung=WAEHRUNG)
             if art == "kunde_geld":
@@ -338,7 +409,7 @@ def bericht(von: date, bis: date, gruppe: str = "weg", takt: Optional[str] = Non
             # API-Gegenwert eines Abo-Wegs: nie bezahlt, nie mit Geld summieren.
             zeile["gegenwert_usd"] = round(z["gegenwert_usd"], 4)
         if mit_reihe:
-            zeile["reihe"] = [{"tag": tg, **_runden(v if art in ("geld", "kunde_geld")
+            zeile["reihe"] = [{reihe_feld: tg, **_runden(v if art in ("geld", "kunde_geld")
                                                     else {f: x for f, x in v.items() if f != "betrag"})}
                               for tg, v in sorted(z["_reihe"].items())]
         aus.append(zeile)
@@ -347,7 +418,8 @@ def bericht(von: date, bis: date, gruppe: str = "weg", takt: Optional[str] = Non
     for k, z in sorted(aufrufe.items(), key=lambda kv: -kv[1]["aufrufe"]):
         e = {feld: k, "aufrufe": z["aufrufe"], "aufrufe_ok": z["aufrufe_ok"]}
         if mit_reihe:
-            e["reihe"] = [{"tag": tg, "aufrufe": v[0], "aufrufe_ok": v[1]} for tg, v in sorted(z["_reihe"].items())]
+            e["reihe"] = [{reihe_feld: tg, "aufrufe": v[0], "aufrufe_ok": v[1]}
+                          for tg, v in sorted(z["_reihe"].items())]
         aufruf_aus.append(e)
 
     topf_aus = []
@@ -360,7 +432,8 @@ def bericht(von: date, bis: date, gruppe: str = "weg", takt: Optional[str] = Non
     summe = round(sum(tp["betrag"] for tp in toepfe.values()), 6)
 
     gesamt_aufrufe = sum(z["aufrufe"] for z in aufrufe.values()) or 0
-    anonym = (aufrufe.get("ANONYM") or {}).get("aufrufe", 0) if gruppe == "aufrufer" else None
+    anonym = (sum(z["aufrufe"] for k, z in aufrufe.items() if str(k).startswith(UNBEKANNT))
+              if gruppe in ("aufrufer", "aufrufer_modell") else None)
     luecken = []
     start = _erster_tag(verzeichnis())
     if start is None or start > von:
@@ -374,7 +447,7 @@ def bericht(von: date, bis: date, gruppe: str = "weg", takt: Optional[str] = Non
                         "bis": (a_start - timedelta(days=1)).isoformat() if a_start else bis.isoformat(),
                         "text": "Vor dem 30.10.2026 gibt es kein Aufruferprotokoll."})
     if anonym:
-        luecken.append({"art": "ohne_kennung", "text": "Aufrufe ohne Kennung (ANONYM), nicht verteilt.",
+        luecken.append({"art": "ohne_kennung", "text": "Aufrufe ohne Kennung (unbekannt@<adresse>), keinem Agenten zugerechnet.",
                         "anteil_aufrufe": round(anonym / gesamt_aufrufe, 4) if gesamt_aufrufe else None})
     luecken.append({"art": "an_aiapi_vorbei", "anteil": None,
                     "text": "Dienste mit eigenem Schluessel und die Abos der Agenten (Claude, Codex) stehen hier "
@@ -383,9 +456,14 @@ def bericht(von: date, bis: date, gruppe: str = "weg", takt: Optional[str] = Non
                     "text": "CapSolver je Flow-Erzeugung (0,3 Cent) ist geschaetzt; die Zeilen tragen "
                             "genauigkeit=geschaetzt."})
     return {
-        "von": von.isoformat(), "bis": bis.isoformat(), "gruppe": gruppe, "takt": "tag" if mit_reihe else None,
-        "stand": datetime.now(WIEN).isoformat(timespec="seconds"),
+        "von": von.isoformat(), "bis": bis.isoformat(), "gruppe": gruppe, "takt": takt if mit_reihe else None,
+        "anbieter": anbieter,
+        "stand": stand.isoformat(timespec="seconds"),
         "erfasst_bis": erfasst_bis,
+        # #5143 (Login): Grenze zum Nachholen ohne Doppelzaehlung. Jede Buchung mit ts vor diesem
+        # Zeitpunkt steht in dieser Antwort; eine Stunde ist vollstaendig, wenn sie davor endet.
+        # `erfasst_bis` bleibt die juengste gelesene Buchung (Vertrag CloudV2).
+        "erfasst_bis_utc": grenze.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "kostenbuch_seit": start.isoformat() if start else None,
         "zeilen": aus,
         "aufrufe": aufruf_aus,

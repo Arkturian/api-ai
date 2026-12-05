@@ -1264,7 +1264,13 @@ async def _claude_ueber_hydrogen(prompt: "Prompt", angefragt: Optional[str]) -> 
         if replay:
             return AIResponse(**{k: v for k, v in replay.items() if k in AIResponse.model_fields})
     try:
-        ki_wege.hydrogen_tag_buchen()
+        try:
+            ki_wege.hydrogen_tag_buchen()
+        except HTTPException as e:
+            if e.status_code == 429:
+                from ai.services import agy_buchung
+                agy_buchung.vorab(ziel, "tagesdeckel")     # #5143
+            raise
         out = await gemini_endpoint(neu, model=ziel, api_key="placeholder")
         out.routed_to = "agy"
         out.model_requested = angefragt or "claude-default"
@@ -2968,6 +2974,8 @@ async def gemini_endpoint(
         vermerkt = ar.erschoepft_bis(angefragt)
         # Alle PROBE_S versucht genau ein Aufrufer das angefragte Modell (Zweitpruefung N1).
         if vermerkt and not ar.probe_jetzt(angefragt):
+            from ai.services import agy_buchung
+            agy_buchung.vorab(angefragt, "vermerkt")          # #5143
             return await _gemini_rueckfall(prompt, angefragt, ziele, "kontingent_vermerkt", vermerkt,
                                            api_key, request)
     try:
@@ -3021,11 +3029,15 @@ async def _gemini_rueckfall(prompt: Prompt, angefragt: Optional[str], ziele: Lis
         else:
             z_bis = ar.erschoepft_bis(ziel)
             if z_bis:
+                from ai.services import agy_buchung
+                agy_buchung.vorab(ziel, "vermerkt")           # #5143
                 letzte_bis.append(z_bis)
                 uebersprungen.append({"ziel": ziel, "grund": "kontingent"})
                 continue
             unter = await ar.unter_grenze(ziel)
             if unter:
+                from ai.services import agy_buchung
+                agy_buchung.vorab(ziel, "untergrenze")        # #5143
                 uebersprungen.append({"ziel": ziel, "grund": "untergrenze", **unter})
                 logger.warning("agy modell_rueckfall ueberspringt %s: untergrenze gruppe=%s grenze=%s rest=%s",
                                ziel, unter["gruppe"], unter["grenze"], unter["wochenrest"])
@@ -3053,6 +3065,22 @@ async def _gemini_rueckfall(prompt: Prompt, angefragt: Optional[str], ziele: Lis
         "error": "kontingent", "weg": "agy", "resets_at": frueh,
         "hint": "Das angefragte Modell und alle Rueckfallziele sind erschoepft oder unter ihrer Untergrenze.",
         "rueckfall_versucht": ziele, "uebersprungen": uebersprungen})
+
+
+def _agy_lauf_buchen(lauf: dict, modell: Optional[str], ergebnis: str, usage=None) -> None:
+    """#5143: einen gestarteten agy-Lauf genau einmal buchen; vor dem Start nichts (Eingabefehler,
+    Slot belegt: kein Google-Aufruf). Tokens, sofern agy sie auch im Fehlerfall meldet."""
+    if not lauf.get("gestartet") or lauf.get("gebucht"):
+        return
+    lauf["gebucht"] = True
+    from ai.services import agy_buchung
+    u = usage if isinstance(usage, dict) else {}
+    try:
+        ein = int(u.get("input_tokens") or 0) + int(u.get("thinking_tokens") or 0)
+        aus = int(u.get("output_tokens") or 0)
+    except (TypeError, ValueError):
+        ein = aus = 0
+    agy_buchung.lauf(modell or "agy-cli", ergebnis, tokens_ein=ein, tokens_aus=aus)
 
 
 async def _rueckfall_codex(prompt: Prompt, modell: Optional[str]) -> "AIResponse":
@@ -3151,6 +3179,7 @@ async def _gemini_einmal(
             if model:
                 logger.info("agy: vision ohne Modellwunsch -> %s", model)
 
+    _lauf: dict = {"gestartet": False, "gebucht": False}
     try:
         # Gemini CLI has no --system-prompt, so prepend system prompt to user prompt
         if prompt.system:
@@ -3301,6 +3330,8 @@ async def _gemini_einmal(
             return result
 
         sem = await _acquire_cli_slot("gemini")
+        # #5143: Ab hier fragt agy Google; jeder Ausgang wird gebucht, auch ein abgelehnter.
+        _lauf["gestartet"] = True
         try:
             result = await asyncio.to_thread(run_gemini_cli)
         finally:
@@ -3338,6 +3369,7 @@ async def _gemini_einmal(
         except json_module.JSONDecodeError as e:
             logger.error(f"Failed to parse agy CLI JSON: {e}")
             logger.error(f"Raw output: {raw_output[:500]}")
+            _agy_lauf_buchen(_lauf, model, "ok")       # #5143: Antwort ging hinaus, ohne Tokens
             # Return raw output as response if JSON parsing fails
             return AIResponse(
                 response=raw_output,
@@ -3357,6 +3389,7 @@ async def _gemini_einmal(
         # verbatim so the caller sees "agy_error: authentication failed"
         # and can escalate.
         status = cli_response.get("status")
+        _lauf["usage"] = cli_response.get("usage")
         if status and status != "SUCCESS":
             agy_error = cli_response.get("error") or ""
             logger.error(
@@ -3402,7 +3435,8 @@ async def _gemini_einmal(
         # to the requested model or a generic identifier.
         model_name = (model or "agy-cli")
 
-        # Track usage
+        # Track usage (bucht auch die agy-Zeile im Kostenbuch, #5143)
+        _lauf["gebucht"] = True
         gemini_cli_cost_tracker.track_usage({
             "input_tokens": input_tokens,
             "output_tokens": output_tokens,
@@ -3427,13 +3461,17 @@ async def _gemini_einmal(
 
     except subprocess.TimeoutExpired:
         logger.error("Gemini CLI timeout after 300 seconds")
+        _agy_lauf_buchen(_lauf, model, "zeitueberschreitung")
         raise HTTPException(status_code=504, detail="Gemini CLI timeout - prompt may be too long")
     except FileNotFoundError:
         logger.error("agy CLI not found - is 'agy' installed and on PATH?")
         raise _cli_nicht_installiert("agy", "Gemini CLI not installed on server")
-    except HTTPException:
+    except HTTPException as e:
+        from ai.services import agy_buchung
+        _agy_lauf_buchen(_lauf, model, agy_buchung.ergebnis_aus(e), _lauf.get("usage"))
         raise
     except Exception as e:
+        _agy_lauf_buchen(_lauf, model, "fehler")
         import traceback
         error_msg = f"{type(e).__name__}: {str(e)}"
         logger.error(f"Gemini CLI error: {error_msg}")

@@ -19,7 +19,7 @@ from typing import Awaitable, Callable, Dict, List, Optional, Tuple
 
 from fastapi import HTTPException
 
-from ai.services import agy_rueckfall, ki_wege
+from ai.services import agy_buchung, agy_rueckfall, ki_wege
 
 logger = logging.getLogger("api-ai.kette")
 
@@ -186,6 +186,8 @@ async def _laufen(rufen: Rufer, wahl: Dict[str, dict], budget_s: float, nur_erst
         gesperrt, bis = ki_wege.gesperrt(weg)
         # #4990: agy mit Rueckfall fuer diese Modellgruppe ist nicht gesperrt, nur sein Modell.
         if gesperrt and not (weg == "agy" and agy_rueckfall.ziele(modell, effort)):
+            if weg == "agy":
+                agy_buchung.vorab(modell, "vermerkt")      # #5143
             versucht.append({"weg": weg, "code": "kontingent", "uebersprungen": True})
             if bis:
                 bis_liste.append(bis)
@@ -194,6 +196,7 @@ async def _laufen(rufen: Rufer, wahl: Dict[str, dict], budget_s: float, nur_erst
         # (am Kern 04.12.: ein Ablehnungslauf je Kettenaufruf); die Probe machen andere Aufrufer.
         g_bis = agy_rueckfall.erschoepft_bis(modell) if weg == "agy" and agy_rueckfall.OHNE_RUECKFALL.get() else None
         if g_bis:
+            agy_buchung.vorab(modell, "vermerkt")          # #5143
             versucht.append({"weg": weg, "code": "kontingent", "uebersprungen": True})
             bis_liste.append(g_bis)
             continue
@@ -201,7 +204,12 @@ async def _laufen(rufen: Rufer, wahl: Dict[str, dict], budget_s: float, nur_erst
         try:
             name, tag_max = deckel(weg)
             if tag_max:
-                ki_wege.tag_buchen(name, tag_max)
+                try:
+                    ki_wege.tag_buchen(name, tag_max)
+                except HTTPException as e:
+                    if weg == "agy" and e.status_code == 429:
+                        agy_buchung.vorab(modell, "tagesdeckel")   # #5143
+                    raise
             marke = frist_setzen(ende)
             out = await asyncio.wait_for(rufen(weg, modell, effort), timeout=rest + 3)
         except BaseException as e:                            # noqa: BLE001

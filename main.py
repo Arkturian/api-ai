@@ -241,8 +241,12 @@ async def _aufrufer_protokoll(request, call_next):
             quelle = "ip"
         tenant = str((claims or {}).get("tenant") or "").strip() or None
         jwt_typ = str((claims or {}).get("type") or "").strip() or None
+        # #5143: User-Agent fuer Aufrufer ohne Kennung; X-Dienst nur mit Dienst-JWT (6586/I5),
+        # damit ein Dienst seine Teile trennt (cloud-api: sprechstile), ohne sich umzubenennen.
+        dienst = ((k.get("x-dienst") or "").strip()[:40] or None) if jwt_typ == "service" else None
         marke = _kb.KONTEXT.set({"pfad": pfad, "aufrufer": caller, "quelle": quelle, "tenant": tenant,
-                                 "jwt_typ": jwt_typ})
+                                 "jwt_typ": jwt_typ, "ua": (k.get("user-agent") or "")[:60],
+                                 "dienst": dienst})
     except Exception as e:
         logging.getLogger("api-ai.aufrufer").warning("Aufrufer vorab: %s", type(e).__name__)
     # 6701/I21: privates Konto? Eigener Schritt, der nie offen ausfaellt: aus_koepfen

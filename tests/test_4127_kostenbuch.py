@@ -210,11 +210,13 @@ def test_bericht_tagesreihe(daten):
 
 
 def test_bericht_anonym_nicht_verteilt(daten):
+    """#5143: ohne Kennung nie einem Agenten zugerechnet, aber mit Quell-Adresse benannt
+    (frueher 'ANONYM' ohne Adresse)."""
     b = kb.bericht(date(2026, 11, 25), date(2026, 11, 25), "aufrufer")
     z = _z(b, "aufrufer")
-    assert z[("ANONYM", "codex", "abo")]["gegenwert_usd"] == 0.5
+    assert z[("unbekannt@127.0.0.1", "codex", "abo")]["gegenwert_usd"] == 0.5
     a = {x["aufrufer"]: x for x in b["aufrufe"]}
-    assert a["ANONYM"]["aufrufe"] == 1 and "127.0.0.1" not in a
+    assert a["unbekannt@127.0.0.1"]["aufrufe"] == 1 and "127.0.0.1" not in a and "ANONYM" not in a
     l = {x["art"]: x for x in b["luecken"]}
     assert l["ohne_kennung"]["anteil_aufrufe"] == 0.25
 
@@ -248,9 +250,10 @@ def test_bericht_grenzen(von, bis, gruppe):
         kb.bericht(von, bis, gruppe)
 
 
-def test_bericht_takt_nur_tag():
+def test_bericht_takt_nur_tag_oder_stunde():
+    """#5143 (Login): takt=stunde kam dazu; andere Takte bleiben ungueltig."""
     with pytest.raises(ValueError):
-        kb.bericht(date(2026, 11, 25), date(2026, 11, 25), "weg", "stunde")
+        kb.bericht(date(2026, 11, 25), date(2026, 11, 25), "weg", "minute")
 
 
 # --- Zugang zu GET /ai/kosten ---------------------------------------------------------
