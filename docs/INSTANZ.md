@@ -160,6 +160,7 @@ Zuletzt geprobt:
   - Wieder vor: Start 11:12:07Z, Health grün 11:12:15Z.
   - `.env` war danach unverändert (Hash und Rechte root 600).
 - Code-Rückweg am Kern für #4468 (2b0d7c4): am 30.11.2026 zurück 14:46:52Z, Health grün 14:46:59Z (ohne `transcribe`); wieder vor 14:47:07Z, Health grün 14:47:14Z (`transcribe.faehig: true`).
+- Code-Rückweg am Kern für #5190 (89feb72), Tagesprobe 06.12.2026: zurück auf `api-ai-20261206-082831` (388f4d7), Health grün 07:30:56Z; wieder vor auf `api-ai-pre-rollback-20261206-073049` (89feb72), Health grün 07:31:11Z. Beide Schritte in einer Lücke ohne `agy-als-dienst` bzw. `codex-als-alex text` und ohne laufende Vertonung.
 - Code-Rückweg auf oneal: noch nicht geprobt.
 - `MANDANT_WEGE` am Kern: an seit 01.12.2026 09:57:54Z. Rückweg geprobt am 01.12.2026: Drop-in entfernt, Neustart 10:22:38Z, Health 200 um 10:22:43Z (Prozess ohne `MANDANT_WEGE`, also `beobachten`); wieder vor 10:22:56Z, Health 200 um 10:23:01Z (`an`). Neustarts nur in einer Lücke ohne `agy-als-dienst` bzw. `codex-als-alex text`, dabei kein 502/503.
 - Code-Rückweg am Kern für #4580 (117e9d1, PDF-Seiten): am 01.12.2026 zurück auf `api-ai-20261201-115513`, Health grün 11:02:09Z (`/health` ohne `pdf`); wieder vor, Health grün 11:02:27Z (`pdf.faehig: true`). Live-Probe davor: zweiseitige Test-PDF über `/ai/gemini` (hydrogen-low), beide Seiten gelesen, keine Seitenbilder zurückgeblieben.
