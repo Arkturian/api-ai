@@ -215,6 +215,7 @@ async def _aufrufer_protokoll(request, call_next):
     if not (request.method == "POST" and pfad.startswith("/ai/")):
         return await call_next(request)
     caller, quelle, marke = "?", "ip", None
+    dienst_aud = None     # #5190: Zielgruppe eines geprueften Dienst-JWT, "ohne" bis zum Ende der Uebergangszeit
     try:
         # #4127: Wer ruft, schon VOR dem Aufruf bestimmen -- das Kostenbuch bucht
         # jede Leistung mit Pfad und Aufrufer dieses Aufrufs (ai/services/kostenbuch.py).
@@ -232,6 +233,7 @@ async def _aufrufer_protokoll(request, call_next):
         # nicht der frei waehlbare Kopf: Kostenbuch und Tagesgrenze buchen gleich.
         if claims and str(claims.get("type") or "") == "service" and str(claims.get("sub") or "").strip():
             caller, quelle = str(claims.get("sub")).strip()[:64], "jwt"
+            dienst_aud = str(claims.get("aud") or "ohne")[:40]
         if not caller and claims:
             caller = str(claims.get("sub") or "").strip()[:64]
             quelle = "jwt"
@@ -289,6 +291,8 @@ async def _aufrufer_protokoll(request, call_next):
                  "caller": caller, "quelle": quelle, "ua": (k.get("user-agent") or "")[:60],
                  "weitergereicht": bool(k.get("x-api-ai-forwarded")),
                  "status": antwort.status_code, "ms": int((_time.monotonic() - t0) * 1000)}
+        if dienst_aud:
+            zeile["aud"] = dienst_aud
         d = _P(os.getenv("AUFRUFER_LOG_DIR") or "/var/lib/api-ai/aufrufer")
         d.mkdir(parents=True, exist_ok=True)
         with open(d / f"{_dt.now():%Y-%m-%d}.jsonl", "a") as f:

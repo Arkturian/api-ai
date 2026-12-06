@@ -23,7 +23,8 @@ bekommt fuer genau benannte Routen ein eigenes Recht, statt den geteilten
 
 Regeln (fail-closed):
 - Geprueft wird mit agentos_jwt (JWKS der auth-api, RS256, kid, Aussteller,
-  Widerruf, Typ). Nur `type=service` ohne `aud` geht diesen Weg. Agenten- und
+  Widerruf, Typ). Nur `type=service` ohne `aud` oder mit `aud=service:api-ai` (#5190)
+  geht diesen Weg. Agenten- und
   Menschen-Tokens bleiben beim bisherigen Verhalten.
 - Das Recht steht woertlich in `permissions` (auth-api `create_service_token`).
 - Ein Dienst-JWT mit einem dieser Rechte ist auf seine Routen begrenzt: an jeder
