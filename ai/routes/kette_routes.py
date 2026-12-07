@@ -14,9 +14,18 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from ai.routes import text_ai_routes as t
 from ai.services import kette as k
+from ai.services.verarbeitung import CLAUDE_MODELLE
 
 logger = logging.getLogger("api-ai.kette")
 router = APIRouter()
+
+
+def claude_modell_erlaubt(modell: str) -> bool:
+    """#5440: Im Claude-Weg gelten dieselben Stufen wie bei /ai/verarbeitung (haiku, sonnet).
+    Opus nie, auch nicht in einem Namen, der zugleich ein erlaubtes Wort enthaelt: Der Weg
+    laeuft ueber das Abo der Instanz, das auch ihre Agenten tragen (#4783)."""
+    m = modell.lower()
+    return "opus" not in m and any(w in m for w in CLAUDE_MODELLE)
 
 
 class WegWahl(BaseModel):
@@ -47,8 +56,8 @@ class KetteRumpf(BaseModel):
         if len(namen) != len(set(namen)):
             raise ValueError("jeder Weg hoechstens einmal")
         for w in self.wege or []:
-            if w.weg == "claude" and w.model and "haiku" not in w.model.lower():
-                raise ValueError("claude laeuft in der Kette nur mit Haiku")
+            if w.weg == "claude" and w.model and not claude_modell_erlaubt(w.model):
+                raise ValueError("claude laeuft in der Kette nur mit Haiku oder Sonnet")
         return self
 
 

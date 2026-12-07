@@ -171,9 +171,23 @@ def test_modell_und_staerke_je_weg(client, wege):
     assert wege.aufrufe == [("agy", "gemini-4-hydrogen-medium", None, None), ("codex", "gpt-5.6-luna", "medium", False)]
 
 
-def test_claude_nur_haiku(client, wege):
-    r = client.post("/ai/kette", json={"prompt": "x", "wege": [{"weg": "claude", "model": "opus"}]})
+@pytest.mark.parametrize("modell", ["opus", "claude-opus-5-5", "opus-sonnet", "fable"])
+def test_claude_ohne_opus(client, wege, modell):
+    """#5440: Im Claude-Weg gelten haiku und sonnet (wie /ai/verarbeitung), Opus und Fremdes nicht."""
+    r = client.post("/ai/kette", json={"prompt": "x", "wege": [{"weg": "claude", "model": modell}]})
     assert r.status_code == 422 and wege.aufrufe == []
+
+
+@pytest.mark.parametrize("modell", ["sonnet", "claude-sonnet-5-5", "haiku"])
+def test_claude_mit_sonnet_oder_haiku(client, wege, modell):
+    """#5440: Die project-api schickt bei Umfang normal und gross Sonnet; der Weg laeuft damit."""
+    wege.plan = {"claude": ["ok"]}
+    r = client.post("/ai/kette", json={"prompt": "x", "wege": [{"weg": "claude", "model": modell}]})
+    assert r.status_code == 200, r.text
+    assert r.json()["routed_to"] == "claude" and wege.aufrufe[-1][:2] == ("claude", modell)
+
+
+def test_claude_vorgabe_bleibt_haiku(client, wege):
     wege.plan = {"agy": [KONT()], "codex": [KONT()], "claude": ["ok"]}
     d = client.post("/ai/kette", json={"prompt": "x"}).json()
     assert d["routed_to"] == "claude" and wege.aufrufe[-1][1] == "haiku"
