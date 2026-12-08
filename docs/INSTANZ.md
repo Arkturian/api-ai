@@ -22,7 +22,7 @@ Ausgerollt wird nur über `./devops release` (dev → main → Actions). Ein Pus
   - genau ein `ExecStart`, und zwar `/opt/api-ai/app/venv/bin/python -m uvicorn main:app …`;
   - kein `/var/www/api-ai.arkturian.com` in ExecStart, Environment und EnvironmentFiles;
   - alle sechs abgefragten Eigenschaften stehen in der Ausgabe von `systemctl show`, und die Abfrage gelingt;
-  - `EnvironmentFile=/etc/api-ai/api-ai.env` als Pflichtdatei (ohne `-`). **Voraussetzung:** Die Datei liegt als normale Datei dort, root-eigen, für niemanden sonst schreibbar, für root lesbar, genau root:root 0600 (wie am Kern) oder root:apiai 0640, ohne erweiterte ACL-Einträge. Gelesen wird sie vom Skript nicht.
+  - `EnvironmentFile=/etc/api-ai/api-ai.env` als Pflichtdatei (ohne `-`). **Voraussetzung:** Die Datei liegt als normale Datei dort, root-eigen, für niemanden sonst schreibbar, für root lesbar, Eigentümer root, Modus genau 0600 (Gruppe beliebig, sie hat ohne erweiterte ACL kein Leserecht; am Kern root:root) oder genau 0640 mit Gruppe apiai, in beiden Fällen ohne erweiterte ACL-Einträge. Gelesen wird sie vom Skript nicht.
 
   Jede Abweichung ergibt Exit 2, ohne dass sich etwas ändert;
 - liefert nur die Allowlist aus: `main.py`, `ai/`, `static/`, `tools/` (Radio-Werkzeuge, die der Dienst zur Laufzeit startet), `requirements.txt`, `requirements.lock`, dazu `BUILD_COMMIT` (root D755/F644);
