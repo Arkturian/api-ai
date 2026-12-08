@@ -26,7 +26,7 @@ linux = pytest.mark.skipif(sys.platform != "linux", reason="install.sh ist fuer 
 HASH = "0" * 64
 LOCK = f"# Lock\nfastapi==0.104.1 \\\n    --hash=sha256:{HASH}\nanyio==4.13.0 \\\n    --hash=sha256:{HASH}\n"
 EXEC_GUT = ("{ path=/opt/api-ai/app/venv/bin/python ; argv[]=/opt/api-ai/app/venv/bin/python -m uvicorn main:app "
-            "--host 127.0.0.1 --port 8000 --workers 2 ; ignore_errors=no }")
+            "--host 127.0.0.1 --port 8000 --workers 2 ; ignore_errors=no ; start_time=[n/a] ; pid=0 ; code=(null) }")
 
 STUBS = {
     # runuser: `python3 -m venv <ziel>` legt ein Schein-venv an (python, das `-m pip` protokolliert und mit pip-rot
@@ -60,22 +60,31 @@ echo "chown $*" >> "$API_AI_INSTALL_WURZEL/aufrufe.log"
     "setfacl": r"""#!/bin/bash
 echo "setfacl $*" >> "$API_AI_INSTALL_WURZEL/aufrufe.log"
 """,
-    # systemctl show liest je Feld die Datei unit-<Feld>, sonst den Sollwert. Nach einem Start meldet der Dienst den
-    # Commit aus app/BUILD_COMMIT; mit der Datei rot-<commit> bleibt er rot.
+    # systemctl show im echten Format: je --property=<Feld> Zeilen "<Feld>=<Wert>"; der Wert kommt aus unit-<Feld>
+    # (mehrzeilig erlaubt, wie EnvironmentFiles am Kern), sonst der Sollwert. systemctl-show-rot: Abfrage scheitert;
+    # unit-<Feld>-fehlt: Feld fehlt in der Ausgabe. Nach einem Start meldet der Dienst den Commit aus app/BUILD_COMMIT;
+    # mit der Datei rot-<commit> bleibt er rot.
     "systemctl": r"""#!/bin/bash
 W="$API_AI_INSTALL_WURZEL"
 echo "systemctl $*" >> "$W/aufrufe.log"
 case "$1" in
   show)
-    feld="$3"
-    if [ -f "$W/unit-$feld" ]; then cat "$W/unit-$feld"; exit 0; fi
-    case "$feld" in
-      User) echo apiai ;;
-      WorkingDirectory) echo /opt/api-ai/app ;;
-      ExecStart) cat "$W/exec-gut" ;;
-      Environment) echo "HOME=/var/lib/api-ai PATH=/opt/api-ai/app/venv/bin:/usr/bin:/bin" ;;
-      EnvironmentFiles) echo "/etc/api-ai/secrets.env (ignore_errors=no) /etc/api-ai/api-ai.env (ignore_errors=no)" ;;
-    esac ;;
+    [ ! -f "$W/systemctl-show-rot" ] || exit 1
+    shift
+    for a in "$@"; do
+      case "$a" in --property=*) feld="${a#--property=}" ;; *) continue ;; esac
+      [ ! -f "$W/unit-$feld-fehlt" ] || continue
+      if [ -f "$W/unit-$feld" ]; then sed "s/^/$feld=/" "$W/unit-$feld"; continue; fi
+      case "$feld" in
+        LoadState) echo LoadState=loaded ;;
+        User) echo User=apiai ;;
+        WorkingDirectory) echo WorkingDirectory=/opt/api-ai/app ;;
+        ExecStart) echo "ExecStart=$(cat "$W/exec-gut")" ;;
+        Environment) echo "Environment=HOME=/var/lib/api-ai PATH=/opt/api-ai/app/venv/bin:/usr/bin:/bin" ;;
+        EnvironmentFiles) echo "EnvironmentFiles=/etc/api-ai/secrets.env (ignore_errors=no)"
+                          echo "EnvironmentFiles=/etc/api-ai/api-ai.env (ignore_errors=no)" ;;
+      esac
+    done ;;
   restart)
     c="$(cat "$W/opt/api-ai/app/BUILD_COMMIT" 2>/dev/null || true)"
     if [ -n "$c" ] && [ ! -f "$W/rot-$c" ]; then
@@ -333,12 +342,19 @@ ALT_EXEC = ("{ path=/var/www/api-ai.arkturian.com/venv/bin/python ; argv[]=/var/
 @linux
 @pytest.mark.parametrize("feld,wert,grund", [
     ("User", "root", "nicht als apiai"),
+    ("LoadState", "not-found", "nicht geladen"),
     ("WorkingDirectory", "/var/www/api-ai.arkturian.com", "Drop-ins"),
     # Arbeitsordner schon umgestellt, Interpreter noch der alte (ReviewCodex 21941/1).
-    ("ExecStart", ALT_EXEC, "ExecStart der Unit"),
-    ("ExecStart", EXEC_GUT + " " + EXEC_GUT, "genau ein ExecStart"),
+    ("ExecStart", ALT_EXEC, "ExecStart der Unit startet"),
+    # Nur das Programm (path) weicht ab, die Argumente stimmen (ReviewCodex 21982).
+    ("ExecStart", EXEC_GUT.replace("path=/opt/api-ai/app/venv/bin/python", "path=/usr/bin/false"),
+     "startet '/usr/bin/false'"),
+    ("ExecStart", EXEC_GUT.replace("--workers 2", "--workers 2 --reload"), "hat die Argumente"),
+    ("ExecStart", EXEC_GUT + "\n" + EXEC_GUT, "genau ein ExecStart"),
+    ("User", "apiai\napiai", "mehrfach"),
     ("Environment", "PATH=/var/www/api-ai.arkturian.com/venv/bin:/usr/bin HOME=/var/lib/api-ai", "in Environment"),
-    ("EnvironmentFiles", "/var/www/api-ai.arkturian.com/.env (ignore_errors=no)", "in EnvironmentFiles"),
+    ("EnvironmentFiles", "/etc/api-ai/secrets.env (ignore_errors=no)\n/var/www/api-ai.arkturian.com/.env (ignore_errors=no)",
+     "in EnvironmentFiles"),
 ])
 def test_unit_nicht_vollstaendig_umgestellt_aendert_nichts(quelle, wurzel, feld, wert, grund):
     _vorstand(wurzel)
@@ -349,6 +365,21 @@ def test_unit_nicht_vollstaendig_umgestellt_aendert_nichts(quelle, wurzel, feld,
     assert grund in r.stderr
     assert _baum(wurzel / "opt") == vorher
     assert not _schreibt(_aufrufe(wurzel)), "die Vorabpruefung schreibt nichts"
+
+
+@linux
+@pytest.mark.parametrize("fehler", ["systemctl-show-rot", "unit-ExecStart-fehlt", "unit-User-fehlt",
+                                    "unit-LoadState-fehlt"])
+def test_unit_abfrage_unvollstaendig_aendert_nichts(quelle, wurzel, fehler):
+    """ReviewCodex 21982: Eine gescheiterte oder unvollstaendige Abfrage ist kein „kein alter Pfad“."""
+    _vorstand(wurzel)
+    (wurzel / fehler).touch()
+    vorher = _baum(wurzel / "opt")
+    r = _lauf(quelle, wurzel)
+    assert r.returncode == 2, r.stderr
+    assert "nicht lesbar" in r.stderr or "fehlt in der Abfrage" in r.stderr
+    assert _baum(wurzel / "opt") == vorher
+    assert not _schreibt(_aufrufe(wurzel))
 
 
 @linux
@@ -507,3 +538,61 @@ def test_health_vertrag_hat_das_feld_commit(monkeypatch):
     d = r.json()
     assert d["status"] == "healthy"
     assert "commit" in d and (d["commit"] is None or re.fullmatch(r"[0-9a-f]{40}", d["commit"]))
+
+
+def test_lock_kombination_laeuft(tmp_path):
+    """#5518 bis zur Bereinigung: fastapi 0.104.1 mit anyio 4.13.0 (pip check rot) ist im Betrieb belegt. Laeuft der
+    Test in einem Interpreter mit genau den Lock-Versionen, startet er die App wie die Unit (`python -m uvicorn
+    main:app`, echter Prozess, freier Port) und fragt ueber HTTP ab, auch einen async-Pfad. Der TestClient taugt dafuer
+    nicht: starlette 0.27 passt nicht zu httpx 0.28. In einem anderen venv sagt der Test das, statt still gruen zu
+    sein; die Test-Umgebung hat heute andere Versionen als der Kern (#5518)."""
+    import socket
+    import time
+    import urllib.error
+    import urllib.request
+    from importlib.metadata import version, PackageNotFoundError
+    lock = _lock()
+    abweichend = {}
+    for n in ("fastapi", "starlette", "anyio", "uvicorn", "pydantic", "pydantic-core", "httpx"):
+        try:
+            ist = version(n)
+        except PackageNotFoundError:
+            ist = None
+        if ist != lock[n][0]:
+            abweichend[n] = (ist, lock[n][0])
+    if abweichend:
+        pytest.skip(f"Interpreter hat nicht die Lock-Versionen: {abweichend}")
+    with socket.socket() as so:
+        so.bind(("127.0.0.1", 0))
+        port = so.getsockname()[1]
+    env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(tmp_path), "LANG": "C.UTF-8",
+           "API_STATE_DIR": str(tmp_path), "COST_TRACKER_DATA_DIR": str(tmp_path)}
+    proc = subprocess.Popen([sys.executable, "-m", "uvicorn", "main:app", "--host", "127.0.0.1", "--port", str(port)],
+                            cwd=REPO, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+
+    def holen(pfad):
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}{pfad}", timeout=5) as r:
+                return r.status, r.read().decode()
+        except urllib.error.HTTPError as e:
+            return e.code, e.read().decode()
+
+    try:
+        ende = time.monotonic() + 60
+        while True:
+            assert proc.poll() is None, proc.stderr.read()[-2000:]
+            try:
+                status, text = holen("/health")
+                break
+            except OSError:
+                assert time.monotonic() < ende, "uvicorn nicht erreichbar"
+                time.sleep(0.5)   # Warten auf den Start, kein Wiederholen eines Fehlers
+        assert status == 200 and '"healthy"' in text, text[:300]
+        status, text = holen("/ai/tts/sprechen/stand")   # async-Route ueber anyio
+        assert status in (200, 401, 403), text[:300]
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=20)
+        except subprocess.TimeoutExpired:
+            proc.kill()

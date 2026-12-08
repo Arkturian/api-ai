@@ -65,7 +65,8 @@ APP="$ZIEL/app"
 PREV="$ZIEL/app.prev"
 NARRATE="$WURZEL/var/lib/api-ai/narrate_jobs"
 UNIT_WD="/opt/$DIENST/app"                       # so steht es in der Unit, auch im Test ohne Praefix
-UNIT_START="$UNIT_WD/venv/bin/python -m uvicorn main:app "
+UNIT_PROGRAMM="$UNIT_WD/venv/bin/python"
+UNIT_ARGUMENTE="$UNIT_PROGRAMM -m uvicorn main:app --host 127.0.0.1 --port 8000 --workers 2"
 
 nein() { echo "install.sh: $1, nichts geaendert" >&2; exit 2; }
 
@@ -117,16 +118,47 @@ COMMIT="$(GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git -C "$QUELLE" rev
 # Den Nutzer legt das Skript nicht an: Er traegt Rechte in sudoers und Ablagen (#2937).
 getent passwd "$NUTZER" >/dev/null || nein "Dienstnutzer $NUTZER fehlt"
 
-# Die wirksame Unit (Basis plus Drop-ins), nicht nur ein Feld (ReviewCodex 21941/1).
-unit() { systemctl show -p "$1" --value "$DIENST" 2>/dev/null || true; }
-[ "$(unit User)" = "$NUTZER" ] || nein "Unit $DIENST laeuft nicht als $NUTZER ($(unit User))"
-[ "$(unit WorkingDirectory)" = "$UNIT_WD" ] \
-  || nein "Unit $DIENST startet aus '$(unit WorkingDirectory)', nicht aus $UNIT_WD; erst die Drop-ins umstellen"
-START="$(unit ExecStart)"
-[ "$(grep -o 'argv\[\]=' <<<"$START" | wc -l)" = 1 ] || nein "Unit $DIENST hat nicht genau ein ExecStart"
-[[ "$START" == *"argv[]=$UNIT_START"* ]] || nein "ExecStart der Unit ist nicht '$UNIT_START…'"
-for feld in ExecStart Environment EnvironmentFiles; do
-  [[ "$(unit "$feld")" != *"$ALTER_BAUM"* ]] || nein "Unit $DIENST nennt in $feld noch $ALTER_BAUM"
+# Die wirksame Unit (Basis plus Drop-ins), in EINER Abfrage, die gelingen muss (ReviewCodex 21941/1, 21982): Jede
+# Eigenschaft muss genau einmal kommen, eine fehlgeschlagene oder unvollstaendige Abfrage ist kein „alles gut“.
+# EINZELN kommen genau einmal. MEHRFACH darf systemd auf mehrere Zeilen verteilen (EnvironmentFiles: eine Zeile je
+# Datei, ExecStart: eine je Eintrag); sie werden gesammelt. ExecStart muss vorkommen.
+EINZELN=(LoadState User WorkingDirectory)
+MEHRFACH=(ExecStart Environment EnvironmentFiles)
+UNIT_ROH="$(systemctl show "${EINZELN[@]/#/--property=}" "${MEHRFACH[@]/#/--property=}" "$DIENST" 2>/dev/null)" \
+  || nein "Unit $DIENST nicht lesbar (systemctl show)"
+declare -A UNIT=()
+for k in "${MEHRFACH[@]}"; do UNIT[$k]=""; done
+declare -A GESEHEN=()
+while IFS= read -r zeile; do
+  k="${zeile%%=*}"
+  if [[ " ${EINZELN[*]} " == *" $k "* ]]; then
+    [ -z "${GESEHEN[$k]+x}" ] || nein "Unit $DIENST: $k mehrfach in der Abfrage"
+    UNIT[$k]="${zeile#*=}"
+  elif [[ " ${MEHRFACH[*]} " == *" $k "* ]]; then
+    UNIT[$k]+="${UNIT[$k]:+$'\n'}${zeile#*=}"
+  else
+    continue
+  fi
+  GESEHEN[$k]=1
+done <<<"$UNIT_ROH"
+for k in "${EINZELN[@]}" ExecStart; do
+  [ -n "${GESEHEN[$k]+x}" ] || nein "Unit $DIENST: $k fehlt in der Abfrage"
+done
+[ "${UNIT[LoadState]}" = loaded ] || nein "Unit $DIENST nicht geladen (${UNIT[LoadState]})"
+[ "${UNIT[User]}" = "$NUTZER" ] || nein "Unit $DIENST laeuft nicht als $NUTZER (${UNIT[User]})"
+[ "${UNIT[WorkingDirectory]}" = "$UNIT_WD" ] \
+  || nein "Unit $DIENST startet aus '${UNIT[WorkingDirectory]}', nicht aus $UNIT_WD; erst die Drop-ins umstellen"
+# Genau ein ExecStart, und zwar mit exakt diesem Programm (path, das systemd wirklich startet) und exakt diesen
+# Argumenten. Format: { path=<programm> ; argv[]=<argumente> ; ignore_errors=… ; … }
+[ "$(grep -o 'path=' <<<"${UNIT[ExecStart]}" | wc -l)" = 1 ] || nein "Unit $DIENST hat nicht genau ein ExecStart"
+[[ "${UNIT[ExecStart]}" =~ ^\{\ path=([^ ]+)\ \;\ argv\[\]=(.*)\ \;\ ignore_errors= ]] \
+  || nein "ExecStart der Unit nicht lesbar"
+[ "${BASH_REMATCH[1]}" = "$UNIT_PROGRAMM" ] \
+  || nein "ExecStart der Unit startet '${BASH_REMATCH[1]}', nicht $UNIT_PROGRAMM"
+[ "${BASH_REMATCH[2]}" = "$UNIT_ARGUMENTE" ] \
+  || nein "ExecStart der Unit hat die Argumente '${BASH_REMATCH[2]}', nicht '$UNIT_ARGUMENTE'"
+for k in ExecStart Environment EnvironmentFiles; do
+  [[ "${UNIT[$k]}" != *"$ALTER_BAUM"* ]] || nein "Unit $DIENST nennt in $k noch $ALTER_BAUM"
 done
 
 if [ -e "$ZIEL" ] || [ -L "$ZIEL" ]; then
