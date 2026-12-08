@@ -1402,6 +1402,14 @@ async def _claude_mit_rechten(
 
     _weise_response_format_ab(prompt, endpoint="claude")
     _weise_tools_aus_ab(prompt, endpoint="claude")
+    # #5508: Der Claude-Weg laeuft ohne eingebaute Werkzeuge. Bilder sah Claude bisher nur ueber das Read-Werkzeug;
+    # ohne es wuerde es raten. Darum fail-closed, bis Bilder als Inhaltsbloecke kommen (#4580).
+    if (prompt.image_paths or (not isinstance(prompt.prompt, str)
+                               and (prompt.prompt.image_paths or prompt.prompt.images))):
+        raise HTTPException(status_code=422, detail={
+            "error": "claude_ohne_bilder",
+            "message": "Der Claude-Weg nimmt keine Bilder an (#5508). Fuer Bilder /ai/gemini nehmen.",
+        })
     model = model or prompt.model
 
     try:
@@ -1505,6 +1513,13 @@ async def _claude_mit_rechten(
                     f"Tool-gated agentic call: {len(allowed_tools)} allowed_tools, "
                     f"servers from {mcp_path}, timeout={claude_cli_timeout}s"
                 )
+
+        # #5508: keine eingebauten Werkzeuge (Read, Glob, Grep … brauchen in -p keine Freigabe und lasen mit cwd=/
+        # jede Datei des Dienstnutzers) und keine MCP-Server ausser denen der Persona. Gilt auch im Persona-Weg:
+        # --tools betrifft nur die eingebauten Werkzeuge, die MCP-Werkzeuge aus --mcp-config bleiben.
+        cmd.extend(["--tools", ""])
+        if "--strict-mcp-config" not in cmd:
+            cmd.append("--strict-mcp-config")
 
         # Reasoning depth — claude CLI accepts: low, medium, high, xhigh, max
         if prompt.effort:
