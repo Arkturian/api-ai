@@ -154,7 +154,7 @@ def _lauf(p, *args, stdin="hallo"):
     return subprocess.run([str(p), *args], input=stdin, capture_output=True, text=True)
 
 
-A = "/var/www/api-ai.arkturian.com/ai/data/codex_text_anweisung.md"
+A = "/opt/api-ai/app/ai/data/codex_text_anweisung.md"   # Ort nach dem Umzug (#5498)
 E = "/var/lib/api-ai-cli/eingang"
 ECHTE_CODEX = [
     ["text", "exec", "--json", "--skip-git-repo-check", "-c", "features.shell_tool=false",

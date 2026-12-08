@@ -93,7 +93,7 @@ erlaubt_c() {
     features.shell_tool=false|features.unified_exec=false|features.code_mode_host=false|\
     features.apps=false|features.plugins=false|include_environment_context=false|\
     include_permissions_instructions=false|include_apps_instructions=false|\
-    model_instructions_file=/var/www/api-ai.arkturian.com/ai/data/codex_text_anweisung.md) return 0 ;;
+    model_instructions_file=/opt/api-ai/app/ai/data/codex_text_anweisung.md) return 0 ;;
     model_reasoning_effort=*) [[ "${1#*=}" =~ ^[a-z]{1,12}$ ]] ;;
     *) return 1 ;;
   esac

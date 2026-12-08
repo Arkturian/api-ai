@@ -29,6 +29,7 @@ import json
 import logging
 import os
 import subprocess
+import sys
 from pathlib import Path as _Path
 from typing import Any, Optional
 
@@ -104,7 +105,7 @@ async def notify_cli_update(payload: CliUpdateNotification):
         f"models_present={payload.models is not None}"
     )
 
-    venv_python = "/var/www/api-ai.arkturian.com/venv/bin/python"
+    venv_python = sys.executable   # das python des laufenden venv, wo immer es liegt (#5498)
     discover = "/usr/local/bin/api-ai-models-discovery.py"
     diff_alert = "/usr/local/bin/api-ai-models-diff-alert.py"
 

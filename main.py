@@ -29,6 +29,8 @@ from fastapi.staticfiles import StaticFiles
 import hmac
 import logging
 import os
+import re
+from typing import Optional
 from ai.provider_config import providers_status as _providers_status
 from ai import auth_guard as _ag
 from ai.services import auth_konfig, kern_tor, ki_wege
@@ -789,6 +791,22 @@ def _pdf_zustand() -> dict:
         return {"faehig": False, "grund": "nicht_pruefbar"}
 
 
+def _laufender_commit(datei: str) -> Optional[str]:
+    """Commit aus BUILD_COMMIT neben main.py (schreibt deploy/install.sh, #5498); sonst None.
+
+    agentos-deploy und install.sh pruefen ihn nach jedem Neustart. Nur ein voller Hash zaehlt, alles andere ist None.
+    """
+    try:
+        with open(datei, encoding="ascii") as f:
+            c = f.read().strip()
+    except (OSError, UnicodeDecodeError):
+        return None
+    return c if re.fullmatch(r"[0-9a-f]{40}", c) else None
+
+
+_COMMIT = _laufender_commit(os.path.join(os.path.dirname(os.path.abspath(__file__)), "BUILD_COMMIT"))
+
+
 @app.get("/health")
 def health_check():
     """Health check endpoint"""
@@ -796,6 +814,7 @@ def health_check():
         "status": "healthy",
         "service": "arkturian-ai-api",
         "version": "1.0.0",
+        "commit": _COMMIT,
         "realtime_tools": _realtime_faehigkeiten(),
         # Der codex-Pfad (Kleinhirn, Prosa, Sol/Luna) haengt an einem
         # Node-CLI; ein gebrochenes CLI ist ein gebrochener Dienst.
