@@ -9,7 +9,7 @@ music endpoints in ``ai/routes/*``.
 Design notes
 ------------
 - **Single auth source:** ``MINIMAX_MULTIMODAL_API_KEY`` env-var, loaded
-  from the service environment (``/etc/api-ai/api-ai.env`` since #5498). Distinct from the
+  via dotenv from ``/var/www/api-ai.arkturian.com/.env``. Distinct from the
   hypothetical ``MINIMAX_API_KEY`` for the M3 text path (Anthropic-compatible
   endpoint) — see plan post #1046 "Vorbedingungen".
 

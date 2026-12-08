@@ -10,7 +10,7 @@ Werkzeugen, so wie der Mint sie ausliefert. Textmodus, kein Audio: Die
 Wortwahl wird nicht bewertet, nur ob nachgesehen bzw. gesucht wird.
 
 Aufruf (Schluessel aus der Dienst-.env, nie auf der Konsole):
-  sudo -E /opt/api-ai/venv/bin/python tools/finder_bench.py
+  sudo -E /var/www/api-ai.arkturian.com/venv/bin/python tools/finder_bench.py
 Umgebung: BENCH_REPS (Vorgabe 6), BENCH_SRC (Codebaum, Vorgabe: dieser),
 BENCH_LANG (Vorgabe de), BENCH_AUDIO=1 (Audio-Ausgabe wie im Finder),\nBENCH_ONLY=<Fall-Praefix>.
 Schalter wie im Dienst: REALTIME_FINDER_PRESENTATION=on fuer die Faelle E/F.
@@ -71,8 +71,7 @@ FAELLE = [
 
 
 def _key() -> str:
-    # Seit #5498 liegt die Dienst-.env unter /etc/api-ai (root 600), nicht mehr im Codebaum.
-    for z in Path(os.environ.get("API_AI_ENV", "/etc/api-ai/api-ai.env")).read_text().splitlines():
+    for z in Path("/var/www/api-ai.arkturian.com/.env").read_text().splitlines():
         if z.startswith("OPENAI_API_KEY="):
             return z.split("=", 1)[1].strip().strip('"')
     raise SystemExit("OPENAI_API_KEY fehlt")
