@@ -10,11 +10,21 @@ Kundeninstanzen mit eigener auth-api beschreibt `TENANT.md`. Diese Datei gilt f�
 
 | Knoten | Code | Dienst | Port | Benutzer | Ausrollen |
 |---|---|---|---|---|---|
-| arkserver (Kern) | `/var/www/api-ai.arkturian.com` (Archiv) | `api-ai` | 127.0.0.1:8000 | `apiai` (Drop-in `zzz-apiai.conf`) | `deploy-arkserver.yml` |
+| arkserver (Kern) | `/opt/api-ai/app` (root, seit #5498; vorher `/var/www/api-ai.arkturian.com`) | `api-ai` | 127.0.0.1:8000 | `apiai` (Drop-in `zzz-apiai.conf`) | `deploy-arkserver.yml` → `sudo agentos-deploy api-ai <commit>` → `deploy/install.sh` |
 | oneal (aiserver) | `/var/code/api-ai` (git) | api-ai | 127.0.0.1:8003 | `gsgbot` | `deploy.yml`, Job `deploy-aiserver` (`ENABLE_AISERVER_DEPLOY`) |
 | arkturian | — | — | — | — | aus seit 14.11. (`ENABLE_ARKTURIAN_DEPLOY=false`, #2935) |
 
 Ausgerollt wird nur über `./devops release` (dev → main → Actions). Ein Push auf main bedient alle eingeschalteten Knoten.
+
+**Am Kern seit #5498 (Teil von #5384):** Der Runner kopiert nichts mehr. `agentos-deploy` (root) holt nur die Spitze von main mit einem Deploy-Schlüssel in die root-eigene Kopie `/usr/local/src/api-ai` und startet deren `deploy/install.sh`. Das Skript
+- prüft die Kette von Quelle und Ziel bis `/` (root-eigen, nicht schreibbar, kein Verweis) und bricht sonst ohne Änderung ab;
+- liefert erst, wenn die Unit schon auf `/opt/api-ai/app` zeigt (Exit 2 sonst);
+- liefert nur die Allowlist aus: `main.py`, `ai/`, `static/`, `tools/` (Radio-Werkzeuge, die der Dienst zur Laufzeit startet), `requirements.txt`, `requirements.lock`, dazu `BUILD_COMMIT` (root D755/F644);
+- baut `/opt/api-ai/venv` aus `requirements.lock`: genau gepinnt, `--no-deps`, nur Wheels, als `apiai`, nur wenn sich das Lock ändert. `requirements.txt` bleibt die Absicht und gilt auf den Kundeninstanzen (Bootstrap löst selbst auf). Ein Paket-Update am Kern ist eine Änderung am Lock;
+- wartet bis 240 s, bis kein `agy-als-dienst`, `codex-als-dienst`, `codex-als-alex` und kein laufender narrate-Job mehr da ist. Bleibt es belegt, endet es mit Exit 1, ohne zu tauschen und ohne etwas abzuschießen; dann später erneut ausrollen (Job neu starten);
+- tauscht `app` gegen den neuen Stand (der alte bleibt als `app.prev`), startet neu und verlangt `status: healthy` mit `commit` = HEAD. Sonst kommt `app.prev` zurück, nach pip auch dessen Pakete.
+
+`fassung-venv/`, `ton-venv/` und `dfn-modell/` in `/opt/api-ai` gehören den Radio-Werkzeugen und bleiben unberührt. Unit, Drop-ins, Umgebungsdateien und die Wrapper in `/usr/local/libexec/api-ai` gehören dem Betrieb; Vorlagen liegen in `deploy/apiai/`. Konfiguration von `agentos-deploy`: `/etc/agentos/deploy/api-ai.conf` (`HEALTH=http://127.0.0.1:8000/health`, `HEALTH_OK=status=healthy`, `BUILD_COMMIT_DATEI=/opt/api-ai/app/BUILD_COMMIT`).
 
 ## Abhängigkeiten
 
@@ -71,7 +81,7 @@ Quelle je Wert. Geheimnisse stehen hier nur mit Namen.
 | Auskunft „privat?“ (`AUTH_API_URL`, sonst Ursprung von `API_AI_DIENST_TOKEN_URL`) | Dienstausweis `/etc/api-ai/dienst-ausweis.env` |
 | Akten privater Kling-/Hunyuan-Aufträge (`PRIVAT_AKTEN_DIR`, Vorgabe `/var/lib/api-ai/privat_auftraege`) | dienstlokal; Akten verfallen nach 7 Tagen |
 | Aufräumen im Takt (`AUFRAEUMEN_TAKT`, Vorgabe an; `aus` nur für Tests) | dienstlokal |
-| Geheimnisse | `/etc/api-ai/secrets.env` (`00-secrets.conf`), `/etc/api-ai/dienst-ausweis.env`, `/etc/api-ai/typesafe.env`, `/etc/api-ai/useapi.env`, `.env` im Code-Ordner (`env-file.conf`) |
+| Geheimnisse | `/etc/api-ai/secrets.env` (`00-secrets.conf`), `/etc/api-ai/dienst-ausweis.env`, `/etc/api-ai/typesafe.env`, `/etc/api-ai/useapi.env`, `/etc/api-ai/api-ai.env` (`env-file.conf`; bis #5498 `.env` im Code-Ordner, nie mehr im Code) |
 
 ### `VISION_LOKALE_WURZELN`
 
@@ -89,8 +99,8 @@ api-ai nimmt lokale Dateipfade (`image_paths`) nur von 127.0.0.1 an, ohne `X-Rea
 
 ## Einrichten
 
-1. Den Code über den Deploy-Job ausrollen, nicht von Hand kopieren.
-2. venv anlegen und `pip install -r requirements.txt`. `ffmpeg` (mit `ffprobe`) und `poppler-utils` (pdftoppm) als Systempakete installieren.
+1. Den Code über den Deploy-Job ausrollen, nicht von Hand kopieren. Am Kern legt `deploy/install.sh` Code und venv an (siehe Knoten); auf Kundeninstanzen der Bootstrap.
+2. Kundeninstanzen: venv anlegen und `pip install -r requirements.txt`. Überall: `ffmpeg` (mit `ffprobe`) und `poppler-utils` (pdftoppm) als Systempakete installieren.
 3. Unit und Drop-ins anlegen, Geheimnisdateien mit 0600 ablegen.
 4. `VISION_LOKALE_WURZELN` auf den Upload-Ordner der lokalen storage-api setzen.
 5. CLI-Anmeldungen (codex, agy) für den Dienstbenutzer einrichten. Das macht ein Mensch, nie der Agent selbst.
@@ -101,7 +111,8 @@ api-ai nimmt lokale Dateipfade (`image_paths`) nur von 127.0.0.1 an, ohne `X-Rea
 ```bash
 # Dienst lebt (Kern 8000, oneal 8003)
 curl -fsS http://127.0.0.1:8000/health
-#   Felder: status, version, clis (u. a. clis.codex), providers, realtime_auth, faehigkeiten,
+#   Felder: status, version, commit (aus BUILD_COMMIT, am Kern = main-Spitze; ohne Datei null),
+#   clis (u. a. clis.codex), providers, realtime_auth, faehigkeiten,
 #   transcribe {faehig, grund (ffmpeg_fehlt | anbieter_fehlt | nicht_pruefbar), fehlt}
 #   pdf {faehig, max_seiten | grund (pdftoppm_fehlt | nicht_pruefbar)}
 #   tts {faehig, modelle | grund (openai_nicht_konfiguriert | nicht_pruefbar)}
@@ -147,7 +158,17 @@ Die Isolationsprobe für Kundeninstanzen steht in `TENANT.md`.
 
 ## Rückweg
 
-- **Code:** Der Deploy-Job legt vor jedem Ausrollen eine Sicherung `/var/backups/api-ai-<Zeitstempel>` an und hält die letzten fünf. Der übliche Weg bleibt ein Revert-Commit über `./devops release`. Am Host geht es so:
+- **Code am Kern seit #5498:** Der übliche Weg ist ein Revert-Commit über `./devops release`; `agentos-deploy` liefert nur die Spitze von main. Ist ein Stand nicht gesund, holt `install.sh` selbst `app.prev` zurück (bei geändertem Lock auch dessen Pakete), danach versucht `agentos-deploy` den vorigen Commit aus seinem Spiegel. Von Hand, als root und in einer Lücke ohne laufende CLI-Aufrufe und narrate-Jobs:
+
+  ```bash
+  cd /opt/api-ai && mv -T app app.zurueck && mv -T app.prev app && systemctl restart api-ai   # zurück
+  cd /opt/api-ai && mv -T app app.prev && mv -T app.zurueck app && systemctl restart api-ai   # wieder vor
+  curl -s http://127.0.0.1:8000/health | python3 -c 'import json,sys; print(json.load(sys.stdin)["commit"])'
+  ```
+
+  Hat sich `requirements.lock` zwischen beiden Ständen geändert, gehört das venv dazu: als `apiai` `pip install --no-deps --only-binary :all: -r app/requirements.lock`.
+- **Erster Lauf nach /opt (#5498):** Dort gibt es kein `app.prev`. Zurück geht es über die alten Drop-ins auf `/var/www/api-ai.arkturian.com` (Betrieb: Drop-in des Umzugs entfernen, `daemon-reload`, Neustart), bis der alte Baum abgeräumt ist.
+- **Code bis #5498 (alter Baum):** Der Deploy-Job legte vor jedem Ausrollen eine Sicherung `/var/backups/api-ai-<Zeitstempel>` an und hielt die letzten fünf. Am Host ging es so (nach dem Umzug wirkungslos, das Skript fällt mit dem Abräumen des alten Baums):
 
   ```bash
   sudo .devops/rollback.sh --latest --yes              # oder --backup <name> --yes

@@ -16,7 +16,7 @@ whole loop exists to avoid.
 """
 import asyncio, json, os, statistics, sys, time
 from pathlib import Path
-sys.path.insert(0, "/var/www/api-ai.arkturian.com")
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))   # Codebaum (#5498)
 
 import websockets
 from ai.routes.realtime_routes import (

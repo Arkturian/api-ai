@@ -15,7 +15,7 @@ nicht, und Talkback ist der Modus, der tatsaechlich an Dritte schickt.
 Gemessen wird nur eines: Ruft das Modell `propose_to_agent` auf?
 """
 import asyncio, json, os, sys
-sys.path.insert(0, "/var/www/api-ai.arkturian.com")
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))   # Codebaum (#5498)
 import websockets
 from ai.routes.realtime_routes import (
     _companion_talkback_prompt, _companion_talkback_tools,
