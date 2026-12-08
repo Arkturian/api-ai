@@ -10,8 +10,8 @@
 3. When ready to ship, ensure `dev` is green and run `.devops/scripts/release.sh`.
 4. The script fast-forwards `main`, pushes to GitHub, and GitHub Actions (`deploy.yml`) handles build + deploy.
 5. Monitor the workflow run with `gh run watch` or via the Actions tab.
-6. Validate the site at `https://api-ai.arkturian.com` (if applicable) and confirm fresh assets reached `/var/www/api-ai.arkturian.com`.
+6. Validate `/health` on the Kern: `commit` must equal the main tip (since #5498 the Kern runs from `/opt/api-ai/app`, installed by `agentos-deploy` + `deploy/install.sh`).
 
 ## Rollback Strategy
-- Use `.devops/rollback.sh` on the server to restore from `/var/backups/arkturian-ai-api-*`.
-- Alternatively revert the offending commit on `main` and push to trigger a redeploy.
+- Kern: revert the offending commit on `main` and release (agentos-deploy only installs the tip of main). Manual way back via `/opt/api-ai/app.prev`: see `docs/INSTANZ.md`, section Rückweg.
+- `.devops/rollback.sh` (restore of `/var/www/api-ai.arkturian.com` from `/var/backups`) was removed with #5543; that tree no longer exists.

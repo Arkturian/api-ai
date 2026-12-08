@@ -174,14 +174,7 @@ Die Isolationsprobe für Kundeninstanzen steht in `TENANT.md`.
 
   Jeder Stand trägt sein venv in `app/venv`, die Pakete wechseln also mit.
 - **Erster Lauf nach /opt (#5498):** Dort gibt es kein `app.prev`. Vor dem Umschalten legt der Betrieb `/opt/api-ai/vorher` an, eine root-eigene Kopie des laufenden Baums ohne `.env`. Der Rückweg-Drop-in zeigt dorthin, nicht auf den Runner-Baum.
-- **Code bis #5498 (alter Baum):** Der Deploy-Job legte vor jedem Ausrollen eine Sicherung `/var/backups/api-ai-<Zeitstempel>` an und hielt die letzten fünf. Am Host ging es so (nach dem Umzug wirkungslos, das Skript fällt mit dem Abräumen des alten Baums):
-
-  ```bash
-  sudo .devops/rollback.sh --latest --yes              # oder --backup <name> --yes
-  sudo .devops/rollback.sh --backup api-ai-pre-rollback-<zeit> --yes   # wieder vor
-  ```
-
-  Das Skript stellt nur den Code her: `.env`, venv und `__pycache__` bleiben, wie sie sind. Den aktuellen Stand sichert es vorher als `api-ai-pre-rollback-<zeit>`, ohne `.env`. Danach startet es den Dienst neu und wartet auf `/health`. Ist der nach 60 s nicht grün, endet es mit Exit 3.
+- **Code bis #5498 (alter Baum):** Rückweg über `/var/backups/api-ai-*` und `.devops/rollback.sh`. Seit #5543 (08.12.2026) entfernt: Den alten Baum gibt es nicht mehr, gesichert als tar bei Cloud-Operator.
 - **Umgebung:** die geänderte Zeile bzw. den Drop-in zurücknehmen, `systemctl daemon-reload` bei Drop-ins, dann neu starten und Health prüfen.
 
 Zuletzt geprobt:

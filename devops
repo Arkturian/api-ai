@@ -16,7 +16,7 @@ Commands:
   release [--dry-run]   Gates + fast-forward origin/main to dev (deploys all hosts)
   deploy <host>         Redeploy released main to one host: arkturian | aiserver | arkserver
   update [options]      Sync DevOps templates (update-devops.sh)
-  rollback              Launch rollback.sh (interactive)
+  rollback              Show how to roll back (docs/INSTANZ.md, Rueckweg)
 
 Pass additional arguments after the command.
 USAGE
@@ -61,7 +61,9 @@ case "$cmd" in
     "$SCRIPTS_DIR/update-devops.sh" "$@"
     ;;
   rollback)
-    "$REPO_ROOT/.devops/rollback.sh" "$@"
+    # #5543: Den alten Baum /var/www/api-ai.arkturian.com gibt es seit #5498 nicht mehr.
+    echo "Kern: Revert-Commit und ./devops release, oder von Hand ueber /opt/api-ai/app.prev (docs/INSTANZ.md, Rueckweg)." >&2
+    exit 2
     ;;
   -h|--help|help)
     usage

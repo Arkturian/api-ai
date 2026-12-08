@@ -272,6 +272,6 @@ echo -e "${YELLOW}Useful commands:${NC}"
 echo -e "  • Check logs: ${BLUE}ssh $SERVER_USER@$SERVER_HOST 'journalctl -u $SERVICE_NAME -f'${NC}"
 echo -e "  • Check status: ${BLUE}ssh $SERVER_USER@$SERVER_HOST 'systemctl status $SERVICE_NAME'${NC}"
 if [ "$BACKUP_ENABLED" = "true" ]; then
-    echo -e "  • Rollback: ${BLUE}./.devops/rollback.sh${NC}"
+    echo -e "  • Rollback: ${BLUE}docs/INSTANZ.md, Abschnitt Rückweg${NC}"
 fi
 echo ""
