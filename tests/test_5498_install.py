@@ -353,8 +353,12 @@ ALT_EXEC = ("{ path=/var/www/api-ai.arkturian.com/venv/bin/python ; argv[]=/var/
     ("ExecStart", EXEC_GUT + "\n" + EXEC_GUT, "genau ein ExecStart"),
     ("User", "apiai\napiai", "mehrfach"),
     ("Environment", "PATH=/var/www/api-ai.arkturian.com/venv/bin:/usr/bin HOME=/var/lib/api-ai", "in Environment"),
-    ("EnvironmentFiles", "/etc/api-ai/secrets.env (ignore_errors=no)\n/var/www/api-ai.arkturian.com/.env (ignore_errors=no)",
-     "in EnvironmentFiles"),
+    ("EnvironmentFiles", "/etc/api-ai/secrets.env (ignore_errors=no)\n/etc/api-ai/api-ai.env (ignore_errors=no)\n"
+     "/var/www/api-ai.arkturian.com/.env (ignore_errors=no)", "in EnvironmentFiles"),
+    # Die umgezogene .env muss geladen werden, und zwar nicht als „darf fehlen“ (ReviewCodex 22052).
+    ("EnvironmentFiles", "/etc/api-ai/secrets.env (ignore_errors=no)", "laedt /etc/api-ai/api-ai.env nicht"),
+    ("EnvironmentFiles", "/etc/api-ai/secrets.env (ignore_errors=no)\n/etc/api-ai/api-ai.env (ignore_errors=yes)",
+     "laedt /etc/api-ai/api-ai.env nicht"),
 ])
 def test_unit_nicht_vollstaendig_umgestellt_aendert_nichts(quelle, wurzel, feld, wert, grund):
     _vorstand(wurzel)
@@ -369,7 +373,8 @@ def test_unit_nicht_vollstaendig_umgestellt_aendert_nichts(quelle, wurzel, feld,
 
 @linux
 @pytest.mark.parametrize("fehler", ["systemctl-show-rot", "unit-ExecStart-fehlt", "unit-User-fehlt",
-                                    "unit-LoadState-fehlt"])
+                                    "unit-LoadState-fehlt", "unit-WorkingDirectory-fehlt",
+                                    "unit-Environment-fehlt", "unit-EnvironmentFiles-fehlt"])
 def test_unit_abfrage_unvollstaendig_aendert_nichts(quelle, wurzel, fehler):
     """ReviewCodex 21982: Eine gescheiterte oder unvollstaendige Abfrage ist kein „kein alter Pfad“."""
     _vorstand(wurzel)

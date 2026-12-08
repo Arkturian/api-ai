@@ -65,6 +65,7 @@ APP="$ZIEL/app"
 PREV="$ZIEL/app.prev"
 NARRATE="$WURZEL/var/lib/api-ai/narrate_jobs"
 UNIT_WD="/opt/$DIENST/app"                       # so steht es in der Unit, auch im Test ohne Praefix
+UNIT_ENV=/etc/api-ai/api-ai.env                  # die umgezogene .env, root 600 (Cloud-Operator)
 UNIT_PROGRAMM="$UNIT_WD/venv/bin/python"
 UNIT_ARGUMENTE="$UNIT_PROGRAMM -m uvicorn main:app --host 127.0.0.1 --port 8000 --workers 2"
 
@@ -141,9 +142,14 @@ while IFS= read -r zeile; do
   fi
   GESEHEN[$k]=1
 done <<<"$UNIT_ROH"
-for k in "${EINZELN[@]}" ExecStart; do
+# Jedes abgefragte Feld muss kommen (ReviewCodex 22052). systemd gibt Environment auch leer aus; EnvironmentFiles
+# laesst es weg, wenn die Unit keine hat, und die api-ai hat immer welche. Fehlt eines, ist die Abfrage kein Beleg.
+for k in "${EINZELN[@]}" "${MEHRFACH[@]}"; do
   [ -n "${GESEHEN[$k]+x}" ] || nein "Unit $DIENST: $k fehlt in der Abfrage"
 done
+# Die Umgebung der umgezogenen .env (#5498) muss geladen werden, als Datei ohne „-“ (Fehlen waere sonst still).
+grep -qxF "$UNIT_ENV (ignore_errors=no)" <<<"${UNIT[EnvironmentFiles]}" \
+  || nein "Unit $DIENST laedt $UNIT_ENV nicht (EnvironmentFile ohne -)"
 [ "${UNIT[LoadState]}" = loaded ] || nein "Unit $DIENST nicht geladen (${UNIT[LoadState]})"
 [ "${UNIT[User]}" = "$NUTZER" ] || nein "Unit $DIENST laeuft nicht als $NUTZER (${UNIT[User]})"
 [ "${UNIT[WorkingDirectory]}" = "$UNIT_WD" ] \
