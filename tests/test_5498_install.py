@@ -393,7 +393,7 @@ def test_unit_abfrage_unvollstaendig_aendert_nichts(quelle, wurzel, fehler):
 
 @linux
 @pytest.mark.parametrize("fehler", ["fehlt", "verweis", "schreibbar", "unlesbar", "fuer_alle_lesbar",
-                                    "fremde_gruppe_lesbar"])
+                                    "fremde_gruppe_lesbar", "modus_0700", "modus_0400", "acl_leser"])
 def test_pflichtdatei_der_unit_muss_wirklich_da_sein(quelle, wurzel, tmp_path, fehler):
     """ReviewCodex 22060: Eintrag richtig, Datei fehlt → systemd scheitert erst beim Start, auch im Rueckweg. Darum
     vorab Exit 2, ohne Tausch und ohne Neustart."""
@@ -409,8 +409,15 @@ def test_pflichtdatei_der_unit_muss_wirklich_da_sein(quelle, wurzel, tmp_path, f
         env.chmod(0o622)
     elif fehler == "fuer_alle_lesbar":          # ReviewCodex 22064
         env.chmod(0o644)
-    elif fehler == "fremde_gruppe_lesbar":      # Gruppe des Testnutzers ist weder root noch apiai
+    elif fehler == "fremde_gruppe_lesbar":      # Gruppe des Testnutzers ist nicht apiai
         env.chmod(0o640)
+    elif fehler == "modus_0700":                # ReviewCodex 22091: nur 0600 oder 0640 sind Vertrag
+        env.chmod(0o700)
+    elif fehler == "modus_0400":
+        env.chmod(0o400)
+    elif fehler == "acl_leser":                 # 0600 plus ACL-Leser; die Gruppenstelle zeigt dann nur die Maske
+        subprocess.run(["/usr/bin/setfacl", "-m", "u:nobody:r", str(env)], check=True)
+        env.chmod(0o600)                        # Modus wieder im Vertrag: nur die ACL-Pruefung darf greifen
     else:
         env.chmod(0o000)
     vorher = _baum(wurzel / "opt")
@@ -418,6 +425,8 @@ def test_pflichtdatei_der_unit_muss_wirklich_da_sein(quelle, wurzel, tmp_path, f
     env.chmod(0o600) if env.exists() and not env.is_symlink() else None
     assert r.returncode == 2, r.stderr
     assert "/etc/api-ai/api-ai.env" in r.stderr
+    if fehler == "acl_leser":
+        assert "ACL" in r.stderr, r.stderr
     assert _baum(wurzel / "opt") == vorher
     assert not _schreibt(_aufrufe(wurzel)), "kein Tausch, kein Neustart"
 

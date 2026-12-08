@@ -155,17 +155,18 @@ grep -qxF "$UNIT_ENV (ignore_errors=no)" <<<"${UNIT[EnvironmentFiles]}" \
 ENV_DATEI="$WURZEL$UNIT_ENV"
 [ -f "$ENV_DATEI" ] && [ ! -L "$ENV_DATEI" ] || nein "$UNIT_ENV fehlt oder ist keine normale Datei"
 kette_sicher "$ENV_DATEI" || nein "$UNIT_ENV nicht sicher (Eigner root, fuer niemanden sonst schreibbar)"
+# Geheimnisse (ReviewCodex 22064, 22091): genau einer der zwei vorgesehenen Vertraege, root:root 0600 oder
+# root:apiai 0640, und keine erweiterten ACL-Eintraege (mit ACL zeigt die Gruppenstelle nur die Maske, die Gruppe
+# allein belegt dann nicht, wer lesen darf).
+ACL="$(getfacl --skip-base --absolute-names -- "$ENV_DATEI" 2>/dev/null)" || nein "ACL von $UNIT_ENV nicht lesbar"
+[ -z "$ACL" ] || nein "$UNIT_ENV hat erweiterte ACL-Eintraege"
 ENV_MODUS="$(stat -c %a "$ENV_DATEI")"
-(( 8#$ENV_MODUS & 8#400 )) || nein "$UNIT_ENV fuer den Eigner nicht lesbar"
-# Geheimnisse (ReviewCodex 22064): fuer andere gar nichts; Gruppenlesen nur fuer root oder den Dienstnutzer, also
-# genau die vorgesehenen Varianten root:root 0600 bzw. root:apiai 0640.
-if (( 8#$ENV_MODUS & 8#007 )); then nein "$UNIT_ENV ist fuer andere zugaenglich ($ENV_MODUS)"; fi
-if (( 8#$ENV_MODUS & 8#070 )); then
-  case "$(stat -c %G "$ENV_DATEI")" in
-    root|"$NUTZER") ;;
-    *) nein "$UNIT_ENV ist fuer die Gruppe $(stat -c %G "$ENV_DATEI") lesbar" ;;
-  esac
-fi
+case "$ENV_MODUS" in
+  600) ;;
+  640) [ "$(stat -c %G "$ENV_DATEI")" = "$NUTZER" ] \
+         || nein "$UNIT_ENV ist 0640, aber fuer die Gruppe $(stat -c %G "$ENV_DATEI") statt $NUTZER" ;;
+  *) nein "$UNIT_ENV hat Modus $ENV_MODUS; erlaubt sind nur 0600 oder 0640 root:$NUTZER" ;;
+esac
 [ "${UNIT[LoadState]}" = loaded ] || nein "Unit $DIENST nicht geladen (${UNIT[LoadState]})"
 [ "${UNIT[User]}" = "$NUTZER" ] || nein "Unit $DIENST laeuft nicht als $NUTZER (${UNIT[User]})"
 [ "${UNIT[WorkingDirectory]}" = "$UNIT_WD" ] \
