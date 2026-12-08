@@ -185,7 +185,10 @@ Die Isolationsprobe für Kundeninstanzen steht in `TENANT.md`.
 - **Umgebung:** die geänderte Zeile bzw. den Drop-in zurücknehmen, `systemctl daemon-reload` bei Drop-ins, dann neu starten und Health prüfen.
 
 Zuletzt geprobt:
-- Umzug nach `/opt/api-ai` (#5498): am 08.12.2026 erster Lauf über `agentos-deploy` mit main 2533ed0. Gestartet 10:04:41Z, Health grün mit `commit` 2533ed0b…, Prozess `/opt/api-ai/app/venv/bin/python -m uvicorn …`, Baum root-eigen ohne schreibbare Einträge. `/ai/chatgpt` über codex antwortete mit der Anweisungsdatei unter /opt. Die Wrapper geben seit 10:07:15Z nur noch /opt frei. Die Rückweg-Probe über `app.prev` folgt mit dem nächsten Release.
+- Umzug nach `/opt/api-ai` (#5498): am 08.12.2026 erster Lauf über `agentos-deploy` mit main 2533ed0. Gestartet 10:04:41Z, Health grün mit `commit` 2533ed0b…, Prozess `/opt/api-ai/app/venv/bin/python -m uvicorn …`, Baum root-eigen ohne schreibbare Einträge. `/ai/chatgpt` über codex antwortete mit der Anweisungsdatei unter /opt. Die Wrapper geben seit 10:07:15Z nur noch /opt frei. Rückweg über `app.prev` geprobt nach dem zweiten Lauf (479a0ed). Beide Schritte in einer Lücke ohne CLI-Aufrufe und narrate-Jobs:
+  - zurück (`mv app app.zurueck; mv app.prev app; restart`) um 10:18:40Z, Health grün mit `commit` 2533ed0b… um 10:18:48Z, `/ai/tts/sprechen/stand` 200;
+  - wieder vor um 10:18:54Z, Health grün mit 479a0ed3… um 10:19:01Z;
+  - danach `/ai/chatgpt` über codex mit den Wrappern, die nur noch /opt freigeben: Antwort ok. Kein 502/503 und kein Traceback im Journal.
 - `VISION_LOKALE_WURZELN` auf oneal: zuletzt am 01.12.2026 mit `tmp-ai`, zurück um 06:06:17Z und wieder vor um 06:06:21Z, Health 200 (OnealServ, #4439/#4440). Davor am 30.11.2026, 11:05:29Z zurück und 11:05:33Z vor.
 - Code-Rückweg am Kern: am 30.11.2026 mit `rollback.sh` (#4441).
   - Zurück auf `api-ai-20261129-195200`, den Stand vor 326d587: Start 11:11:22Z, Health grün 11:11:57Z.
