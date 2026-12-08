@@ -156,6 +156,10 @@ def wurzel(tmp_path):
         (s / name).chmod(0o755)
     (w / "nutzer-apiai").touch()
     (w / "exec-gut").write_text(EXEC_GUT + "\n")
+    # Die umgezogene .env (Cloud-Operator, root 600); ihr Inhalt spielt keine Rolle, gelesen wird sie nie.
+    (w / "etc/api-ai").mkdir(parents=True)
+    (w / "etc/api-ai/api-ai.env").write_text("X=1\n")
+    (w / "etc/api-ai/api-ai.env").chmod(0o600)
     # Die Nachbarn in /opt/api-ai (Radio-Werkzeuge #4054, Rueckweg des ersten Laufs) gibt es am Kern schon.
     for d in ("fassung-venv/bin", "ton-venv/bin", "dfn-modell", "vorher"):
         (w / "opt/api-ai" / d).mkdir(parents=True)
@@ -385,6 +389,32 @@ def test_unit_abfrage_unvollstaendig_aendert_nichts(quelle, wurzel, fehler):
     assert "nicht lesbar" in r.stderr or "fehlt in der Abfrage" in r.stderr
     assert _baum(wurzel / "opt") == vorher
     assert not _schreibt(_aufrufe(wurzel))
+
+
+@linux
+@pytest.mark.parametrize("fehler", ["fehlt", "verweis", "schreibbar", "unlesbar"])
+def test_pflichtdatei_der_unit_muss_wirklich_da_sein(quelle, wurzel, tmp_path, fehler):
+    """ReviewCodex 22060: Eintrag richtig, Datei fehlt → systemd scheitert erst beim Start, auch im Rueckweg. Darum
+    vorab Exit 2, ohne Tausch und ohne Neustart."""
+    _vorstand(wurzel)
+    env = wurzel / "etc/api-ai/api-ai.env"
+    if fehler == "fehlt":
+        env.unlink()
+    elif fehler == "verweis":
+        env.unlink()
+        (tmp_path / "irgendwo.env").write_text("X=1\n")
+        env.symlink_to(tmp_path / "irgendwo.env")
+    elif fehler == "schreibbar":
+        env.chmod(0o622)
+    else:
+        env.chmod(0o000)
+    vorher = _baum(wurzel / "opt")
+    r = _lauf(quelle, wurzel)
+    env.chmod(0o600) if env.exists() and not env.is_symlink() else None
+    assert r.returncode == 2, r.stderr
+    assert "/etc/api-ai/api-ai.env" in r.stderr
+    assert _baum(wurzel / "opt") == vorher
+    assert not _schreibt(_aufrufe(wurzel)), "kein Tausch, kein Neustart"
 
 
 @linux

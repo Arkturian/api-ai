@@ -150,6 +150,12 @@ done
 # Die Umgebung der umgezogenen .env (#5498) muss geladen werden, als Datei ohne „-“ (Fehlen waere sonst still).
 grep -qxF "$UNIT_ENV (ignore_errors=no)" <<<"${UNIT[EnvironmentFiles]}" \
   || nein "Unit $DIENST laedt $UNIT_ENV nicht (EnvironmentFile ohne -)"
+# Und sie muss wirklich da sein (ReviewCodex 22060): systemd liest sie erst beim Start, dann scheiterten neuer Stand
+# und Rueckweg an derselben Datei. Gelesen wird sie hier nicht, nur ihre Art, ihr Eigner und ihre Rechte.
+ENV_DATEI="$WURZEL$UNIT_ENV"
+[ -f "$ENV_DATEI" ] && [ ! -L "$ENV_DATEI" ] || nein "$UNIT_ENV fehlt oder ist keine normale Datei"
+kette_sicher "$ENV_DATEI" || nein "$UNIT_ENV nicht sicher (Eigner root, fuer niemanden sonst schreibbar)"
+(( 8#$(stat -c %a "$ENV_DATEI") & 8#400 )) || nein "$UNIT_ENV fuer den Eigner nicht lesbar"
 [ "${UNIT[LoadState]}" = loaded ] || nein "Unit $DIENST nicht geladen (${UNIT[LoadState]})"
 [ "${UNIT[User]}" = "$NUTZER" ] || nein "Unit $DIENST laeuft nicht als $NUTZER (${UNIT[User]})"
 [ "${UNIT[WorkingDirectory]}" = "$UNIT_WD" ] \
