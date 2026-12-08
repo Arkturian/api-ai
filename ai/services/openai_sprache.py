@@ -76,13 +76,20 @@ def stt_buchen(modell: str, minuten: float, genauigkeit: str = "gezaehlt") -> fl
     return usd
 
 
-def tts_buchen(modell: str, zeichen: int) -> float:
-    preis = TTS_USD_JE_MIO_ZEICHEN.get(modell, 30.0)
-    usd = max(0, int(zeichen or 0)) * preis / 1_000_000
+def tts_buchen(modell: str, zeichen: int, usd: Optional[float] = None) -> float:
+    """Bucht eine Sprachausgabe. Mit `usd` (aus den Token des Realtime-Modells, #5474) gilt
+    der Betrag als gezaehlt; sonst wird er aus der Zeichenzahl geschaetzt."""
+    if usd is None:
+        preis = TTS_USD_JE_MIO_ZEICHEN.get(modell, 30.0)
+        usd = max(0, int(zeichen or 0)) * preis / 1_000_000
+        genauigkeit = "gezaehlt" if modell in TTS_GEZAEHLT else "geschaetzt"
+    else:
+        usd = max(0.0, float(usd))
+        genauigkeit = "gezaehlt"
     try:
         from ai.services import kostenbuch as kb
         kb.buchen(anbieter="openai_tts", art="geld", modell=modell, zeichen=int(zeichen or 0), usd=usd,
-                  genauigkeit="gezaehlt" if modell in TTS_GEZAEHLT else "geschaetzt")
+                  genauigkeit=genauigkeit)
     except Exception:
         log.exception("openai_sprache: kostenbuch tts")
     try:

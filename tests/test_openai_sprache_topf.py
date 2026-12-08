@@ -142,23 +142,25 @@ def test_transcribe_bucht_in_den_topf(topf, whisper):
 
 @pytest.fixture
 def sprecher(monkeypatch):
+    """Seit #5474 spricht der Realtime-Vorleser; Attrappe fuer ihn und fuer ffmpeg."""
+    from ai.services import realtime_vorlesen as rv
     aufrufe = []
 
-    class _Antwort:
-        async def aread(self):
-            return b"mp3"
+    class _V:
+        def __init__(self, *a, **k):
+            pass
 
-    class _Speech:
-        async def create(self, **kw):
-            aufrufe.append(kw)
-            return _Antwort()
+        async def vorlesen(self, text, modell, stimme, speed=None, stil=None):
+            aufrufe.append({"text": text, "modell": modell})
+            return rv.Ergebnis(b"\x00\x00", text, {"output_tokens": 1000,
+                                                   "output_token_details": {"audio_tokens": 1000}})
 
-    class _Client:
-        def __init__(self, **kw):
-            self.audio = types.SimpleNamespace(speech=_Speech())
+    async def _kodieren(pcm, format="mp3", tempo=None):
+        return b"mp3"
 
     monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
-    monkeypatch.setattr(tts, "AsyncOpenAI", _Client)
+    monkeypatch.setattr(rv, "RealtimeVorleser", _V)
+    monkeypatch.setattr(rv, "kodieren", _kodieren)
     return aufrufe
 
 
@@ -172,8 +174,8 @@ def test_tts_429_vor_dem_anbieter(topf, sprecher):
 
 def test_tts_bucht_in_den_topf(topf, sprecher):
     out = asyncio.run(tts.generate_openai_tts("x" * 1000, tts.OpenAITTSConfig(model="tts-1-hd")))
-    assert out == b"mp3" and len(sprecher) == 1
-    assert T._usage_data["total_cost_usd"] == pytest.approx(1000 * 30 / 1_000_000)
+    assert out == b"mp3" and len(sprecher) == 1 and sprecher[0]["modell"] == "gpt-realtime-2.1-mini"
+    assert T._usage_data["total_cost_usd"] == pytest.approx(1000 * 20.0 / 1_000_000)
 
 
 def test_generate_speech_reicht_429_durch(topf, sprecher, monkeypatch):

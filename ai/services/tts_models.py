@@ -1,14 +1,31 @@
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from typing import Literal, Optional, Dict, Any, Union
 
 # --- Pydantic Models for TTS Configuration ---
 # Moved here to prevent circular imports
 
 class OpenAITTSConfig(BaseModel):
-    model: str = Field("tts-1", description="The model to use, e.g., 'tts-1' or 'tts-1-hd'")
-    voice: Literal["alloy", "echo", "fable", "onyx", "nova", "shimmer"] = Field("nova", description="The voice to use for the audio")
+    """OpenAI-Sprachausgabe (#5474): `model` fehlt oder ist ein alter Name (tts-1 ...),
+    gesprochen wird mit der Vorgabe aus `sprachmodelle`; alte Stimmen werden ersetzt."""
+    model: Optional[str] = Field(None, description="Leer = Vorgabe der api-ai; tts-1, tts-1-hd und "
+                                 "gpt-4o-mini-tts werden auf die Vorgabe weitergeleitet")
+    voice: str = Field("marin", description="Stimme; nova, onyx und fable werden ersetzt")
     speed: float = Field(1.0, ge=0.25, le=4.0, description="The speaking rate, from 0.25 to 4.0")
     output_format: Literal["mp3", "opus", "aac", "flac"] = Field("mp3", description="The output format for the audio")
+
+    @field_validator("model")
+    @classmethod
+    def _modell(cls, v):
+        from ai.services import sprachmodelle
+        sprachmodelle.modell_aufloesen(v)
+        return v
+
+    @field_validator("voice")
+    @classmethod
+    def _stimme(cls, v):
+        from ai.services import sprachmodelle
+        sprachmodelle.stimme_aufloesen(v)
+        return v
 
 class ElevenLabsTTSConfig(BaseModel):
     model_id: str = Field("eleven_multilingual_v2", description="The model to use, e.g., 'eleven_multilingual_v2'")

@@ -4,7 +4,6 @@ import uuid
 import shutil
 import subprocess
 from pathlib import Path
-from openai import AsyncOpenAI
 import google.generativeai as genai
 from pydantic import BaseModel, Field
 from typing import Literal, List, Optional
@@ -48,46 +47,6 @@ def chunk_text(text: str, limit: int) -> List[str]:
         text = text[split_pos + 1:]
 
     return [c.strip() for c in chunks if c.strip()]
-
-# --- FFMPEG Audio Concatenation Helper ---
-
-def concatenate_audio_chunks(chunk_paths: List[Path], output_format: str, speed: float = 1.0) -> bytes:
-    """Concatenates multiple audio files into one using ffmpeg, applying a speed filter."""
-    temp_dir = chunk_paths[0].parent
-    output_path = temp_dir / f"output.{output_format}"
-    file_list_path = temp_dir / "files.txt"
-
-    # Create a file list for ffmpeg
-    with open(file_list_path, "w") as f:
-        for path in chunk_paths:
-            f.write(f"file '{path.resolve()}'\n")
-
-    # Base command
-    cmd = [
-        "ffmpeg", "-y", "-f", "concat", "-safe", "0",
-        "-i", str(file_list_path.resolve()),
-    ]
-
-    # Add audio filter for speed if it's not the default
-    if speed != 1.0:
-        cmd.extend(["-filter:a", f"atempo={speed}"])
-    
-    # Add codec and output path
-    cmd.extend(["-c:a", "libmp3lame", "-q:a", "2", str(output_path.resolve())])
-
-    try:
-        subprocess.run(cmd, check=True, capture_output=True, text=True)
-        final_audio_bytes = output_path.read_bytes()
-        return final_audio_bytes
-    except subprocess.CalledProcessError as e:
-        print(f"--- FFMPEG ERROR: Failed to concatenate audio.")
-        print(f"--- FFMPEG STDOUT: {e.stdout}")
-        print(f"--- FFMPEG STDERR: {e.stderr}")
-        raise e
-    finally:
-        # Clean up the temporary directory
-        shutil.rmtree(temp_dir)
-
 
 def analyze_audio_level(file_path: Path) -> float:
     """Analyzes an audio file to get its mean volume in dB."""
@@ -442,11 +401,8 @@ def mix_final_audio(
 # --- Pydantic Models for Configuration ---
 # These models validate the incoming JSON structure for each provider
 
-class OpenAITTSConfig(BaseModel):
-    model: str = Field("tts-1", description="The model to use, e.g., 'tts-1' or 'tts-1-hd'")
-    voice: Literal["alloy", "echo", "fable", "onyx", "nova", "shimmer"] = Field("nova", description="The voice to use for the audio")
-    speed: float = Field(1.0, ge=0.25, le=4.0, description="The speaking rate, from 0.25 to 4.0")
-    output_format: Literal["mp3", "opus", "aac", "flac"] = Field("mp3", description="The output format for the audio")
+# OpenAITTSConfig liegt in tts_models (eine Fassung, #5474).
+from ai.services.tts_models import OpenAITTSConfig  # noqa: E402
 
 class GeminiTTSConfig(BaseModel):
     # Note: Gemini API does not have as many options as OpenAI's TTS currently
@@ -471,61 +427,39 @@ class ElevenLabsTTSConfig(BaseModel):
 
 # --- Service Functions ---
 
-async def generate_openai_tts(text: str, config: OpenAITTSConfig) -> bytes:
+async def generate_openai_tts(text: str, config: OpenAITTSConfig, vorleser=None) -> bytes:
+    """OpenAI-Sprachausgabe ueber das Realtime-Modell (#5474; tts-1 & Co. enden am 06.01.2027).
+
+    Lange Texte gehen in Stuecken bis 4000 Zeichen; das PCM wird aneinandergehaengt und
+    einmal kodiert. Geschwindigkeiten ausserhalb 0.25-1.5 kann das Modell nicht, sie
+    streckt ffmpeg nachtraeglich. Jedes Stueck wird nach seinen Token gebucht.
     """
-    Generates audio from text using OpenAI's Text-to-Speech API.
-    Handles long texts by chunking and concatenating the audio.
-    """
-    # Monatstopf des OpenAI-Schluessels (Bild + Sprache), vor dem Anbieter (neoit 29.11.).
+    from fastapi import HTTPException
     from ai.services import openai_sprache
+    from ai.services import realtime_vorlesen as rv
+    from ai.services import sprachmodelle as sm
+    from ai.services.tts_sprechen import anbieterfehler_http
+
     openai_sprache.tor()
-    try:
-        client = AsyncOpenAI(api_key=os.getenv("OPENAI_API_KEY"))
-        
-        # OpenAI's limit is 4096 characters
-        text_chunks = chunk_text(text, 4000)
-        
-        if len(text_chunks) == 1:
-            # Process as a single chunk if text is short
-            response = await client.audio.speech.create(
-                model=config.model,
-                voice=config.voice,
-                input=text_chunks[0],
-                speed=config.speed,
-                response_format=config.output_format
-            )
-            audio = await response.aread()
-            openai_sprache.tts_buchen(config.model, len(text_chunks[0]))
-            return audio
-
-        # --- Handle multiple chunks ---
-        print(f"--- OpenAI TTS: Text too long, processing in {len(text_chunks)} chunks.")
-        temp_dir = Path(f"/tmp/tts_chunks_{uuid.uuid4()}")
-        temp_dir.mkdir()
-        audio_chunk_paths = []
-
-        for i, chunk in enumerate(text_chunks):
-            response = await client.audio.speech.create(
-                model=config.model,
-                voice=config.voice,
-                input=chunk,
-                speed=config.speed,
-                response_format=config.output_format
-            )
-            chunk_path = temp_dir / f"chunk_{i}.{config.output_format}"
-            response.stream_to_file(chunk_path)
-            openai_sprache.tts_buchen(config.model, len(chunk))
-            audio_chunk_paths.append(chunk_path)
-            print(f"--- OpenAI TTS: Generated chunk {i+1}/{len(text_chunks)}")
-
-        return concatenate_audio_chunks(audio_chunk_paths, config.output_format, config.speed)
-
-    except Exception as e:
-        # IMPROVED DEBUGGING: Print the full traceback for detailed error analysis
-        print(f"--- ERROR [OpenAI TTS]: Failed to generate audio. Full traceback:")
-        traceback.print_exc()
-        # Re-raise the exception to be caught by the endpoint handler
-        raise e
+    if not os.getenv("OPENAI_API_KEY"):
+        from ai.provider_config import provider_missing
+        raise HTTPException(status_code=503, detail=provider_missing("openai").detail)
+    modell, _alt = sm.modell_aufloesen(config.model)
+    stimme, _ersetzt = sm.stimme_aufloesen(config.voice)
+    if sm.SPEED_MIN <= config.speed <= sm.SPEED_MAX:
+        speed, tempo = (None if config.speed == 1.0 else config.speed), None
+    else:
+        speed, tempo = None, config.speed
+    vorleser = vorleser or rv.RealtimeVorleser()
+    pcm = bytearray()
+    for stueck in chunk_text(text, 4000):
+        try:
+            ergebnis = await vorleser.vorlesen(stueck, modell, stimme, speed=speed)
+        except rv.VorleseFehler as exc:
+            raise anbieterfehler_http(exc, modell, len(stueck), "generate_speech") from None
+        openai_sprache.tts_buchen(modell, len(stueck), usd=sm.kosten_usd(modell, ergebnis.usage))
+        pcm += ergebnis.pcm
+    return await rv.kodieren(bytes(pcm), config.output_format, tempo=tempo)
 
 
 def gruppiere_woerter(chars, starts, ends, time_offset: float = 0.0) -> list:

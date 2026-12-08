@@ -8,13 +8,12 @@ import json
 import logging
 import types
 
-import httpx
-import openai
 import pytest
 from fastapi.testclient import TestClient
 
 import main
 from ai.routes import tts_sprechen_routes as tr
+from ai.services import realtime_vorlesen as rv
 from ai.services import tts_sprechen as ts
 from ai.services.openai_cost_tracker import openai_cost_tracker as T
 
@@ -38,25 +37,22 @@ def topf(monkeypatch, tmp_path):
 
 @pytest.fixture
 def openai_attrappe(monkeypatch, topf):
-    """Fängt jeden Aufruf; `fehler` laesst ihn scheitern."""
+    """Faengt jeden Vorlese-Aufruf (seit #5474 Realtime); `fehler` laesst ihn scheitern."""
     st = types.SimpleNamespace(aufrufe=[], fehler=None, audio=b"ID3-mp3-bytes")
 
-    class _Antwort:
-        async def aread(self):
-            return st.audio
-
-    class _Speech:
-        async def create(self, **kw):
-            st.aufrufe.append(kw)
+    class _Vorleser:
+        async def vorlesen(self, text, modell, stimme, speed=None, stil=None):
+            st.aufrufe.append({"text": text, "modell": modell, "stimme": stimme, "speed": speed, "stil": stil})
             if st.fehler:
                 raise st.fehler
-            return _Antwort()
+            return rv.Ergebnis(b"\x00\x00", text, {"output_tokens": 10,
+                                                   "output_token_details": {"audio_tokens": 10}})
 
-    def fabrik():
-        return types.SimpleNamespace(audio=types.SimpleNamespace(speech=_Speech()))
+    async def _kodieren(pcm, format="mp3", tempo=None):
+        return st.audio
 
     monkeypatch.setenv("OPENAI_API_KEY", "sk-test-nicht-echt")
-    monkeypatch.setattr(tr, "_sprecher", ts.Sprecher(client_fabrik=fabrik))
+    monkeypatch.setattr(tr, "_sprecher", ts.Sprecher(vorleser=_Vorleser(), kodierer=_kodieren))
     return st
 
 
@@ -87,10 +83,10 @@ def test_liefert_mp3_und_bucht(client, openai_attrappe, topf, caplog):
     assert r.status_code == 200, r.text
     assert r.headers["content-type"] == "audio/mpeg"
     assert r.content == b"ID3-mp3-bytes"
-    assert openai_attrappe.aufrufe == [{"model": "tts-1", "voice": "nova", "input": GEHEIMER_TEXT,
-                                        "response_format": "mp3", "speed": 1.2}]
+    assert openai_attrappe.aufrufe == [{"text": GEHEIMER_TEXT, "modell": "gpt-realtime-2.1-mini",
+                                        "stimme": "marin", "speed": 1.2, "stil": None}]
     b = [z for z in _buchungen(topf) if z.get("anbieter") == "openai_tts"]
-    assert len(b) == 1 and b[0]["zeichen"] == len(GEHEIMER_TEXT) and b[0]["modell"] == "tts-1"
+    assert len(b) == 1 and b[0]["zeichen"] == len(GEHEIMER_TEXT) and b[0]["modell"] == "gpt-realtime-2.1-mini"
     assert T._usage_data.get("total_cost_eur", 0) > 0
     assert GEHEIMER_TEXT not in caplog.text
 
@@ -100,7 +96,7 @@ def test_mini_tts_mit_instructions(client, openai_attrappe):
                                                     instructions="ruhig, freundlich"))
     assert r.status_code == 200, r.text
     kw = openai_attrappe.aufrufe[0]
-    assert kw["instructions"] == "ruhig, freundlich" and "speed" not in kw
+    assert kw["stil"] == "ruhig, freundlich" and kw["speed"] is None and kw["stimme"] == "ballad"
 
 
 def test_nichts_im_storage(client, openai_attrappe, monkeypatch):
@@ -123,9 +119,7 @@ def test_nichts_im_storage(client, openai_attrappe, monkeypatch):
     {"text": "   "},
     {"text": "x" * 4097},
     {"model": "tts-2"},
-    {"voice": "ballad"},                                           # nur mini-tts
-    {"model": "gpt-4o-mini-tts", "voice": "nova", "speed": 1.0},   # speed nur tts-1*
-    {"instructions": "laut"},                                      # instructions nur mini-tts
+    {"voice": "zzz"},
     {"speed": 2.0},
     {"model": "gpt-4o-mini-tts", "voice": "nova", "instructions": "x" * 301},
 ])
@@ -174,13 +168,8 @@ def test_kundeninstanz_verlangt_instanzschluessel(client, openai_attrappe, monke
 
 # ── Anbieterfehler ───────────────────────────────────────────────────────────
 
-def _req():
-    return httpx.Request("POST", "https://api.openai.com/v1/audio/speech")
-
-
 def test_502_ohne_anbietertext(client, openai_attrappe, caplog):
-    openai_attrappe.fehler = openai.AuthenticationError(
-        "Incorrect API key provided: sk-not-c****", response=httpx.Response(401, request=_req()), body=None)
+    openai_attrappe.fehler = rv.VorleseFehler("anbieter", status=401)
     r = client.post("/ai/tts/sprechen", json=_rumpf())
     assert r.status_code == 502
     d = r.json()["detail"]
@@ -189,7 +178,7 @@ def test_502_ohne_anbietertext(client, openai_attrappe, caplog):
 
 
 def test_504_bei_zeitgrenze(client, openai_attrappe):
-    openai_attrappe.fehler = openai.APITimeoutError(request=_req())
+    openai_attrappe.fehler = rv.VorleseFehler("zeitgrenze")
     r = client.post("/ai/tts/sprechen", json=_rumpf())
     assert r.status_code == 504 and r.json()["detail"]["error"] == "provider_timeout"
 
@@ -198,6 +187,7 @@ def test_504_bei_zeitgrenze(client, openai_attrappe):
 
 def test_health_meldet_tts(client, monkeypatch):
     monkeypatch.setenv("OPENAI_API_KEY", "sk-test-nicht-echt")
-    assert client.get("/health").json()["tts"] == {"faehig": True, "modelle": list(ts.MODELLE)}
+    assert client.get("/health").json()["tts"] == {"faehig": True, "modelle": list(ts.MODELLE),
+                                                   "vorgabe": "gpt-realtime-2.1-mini"}
     monkeypatch.delenv("OPENAI_API_KEY")
     assert client.get("/health").json()["tts"] == {"faehig": False, "grund": "openai_nicht_konfiguriert"}
