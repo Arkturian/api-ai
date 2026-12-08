@@ -392,7 +392,8 @@ def test_unit_abfrage_unvollstaendig_aendert_nichts(quelle, wurzel, fehler):
 
 
 @linux
-@pytest.mark.parametrize("fehler", ["fehlt", "verweis", "schreibbar", "unlesbar"])
+@pytest.mark.parametrize("fehler", ["fehlt", "verweis", "schreibbar", "unlesbar", "fuer_alle_lesbar",
+                                    "fremde_gruppe_lesbar"])
 def test_pflichtdatei_der_unit_muss_wirklich_da_sein(quelle, wurzel, tmp_path, fehler):
     """ReviewCodex 22060: Eintrag richtig, Datei fehlt → systemd scheitert erst beim Start, auch im Rueckweg. Darum
     vorab Exit 2, ohne Tausch und ohne Neustart."""
@@ -406,6 +407,10 @@ def test_pflichtdatei_der_unit_muss_wirklich_da_sein(quelle, wurzel, tmp_path, f
         env.symlink_to(tmp_path / "irgendwo.env")
     elif fehler == "schreibbar":
         env.chmod(0o622)
+    elif fehler == "fuer_alle_lesbar":          # ReviewCodex 22064
+        env.chmod(0o644)
+    elif fehler == "fremde_gruppe_lesbar":      # Gruppe des Testnutzers ist weder root noch apiai
+        env.chmod(0o640)
     else:
         env.chmod(0o000)
     vorher = _baum(wurzel / "opt")
