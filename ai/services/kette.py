@@ -4,6 +4,10 @@ Alex, 21.11.: API-Kosten nur fuer TTS, STT und Realtime, aller Text ueber die
 Abos, zuerst Google, dann ChatGPT, dann Claude, automatisch und ausfallsicher.
 Vertrag mit Cloud-worker: #3658, Kommentare 11327, 11330, 11331.
 
+#5694: Eine Instanz ohne Abo (oneal) nennt in KI_KETTE den bezahlten Weg
+`openai_schluessel`: Schluessel und Tagesgrenze der Instanz (ai/services/openai_text.py).
+Er laeuft nur, wenn KI_KETTE ihn nennt; ein Aufrufer kann ihn nicht dazuholen.
+
 Diese Datei entscheidet nur: welcher Weg als naechstes, was ein Fehler bedeutet,
 wie die Kette endet. Die Wege selbst ruft `kette_routes` auf.
 """
@@ -24,14 +28,20 @@ from ai.services import agy_buchung, agy_rueckfall, ki_wege
 logger = logging.getLogger("api-ai.kette")
 
 KETTE_ENV = "KI_KETTE"
-WEGE = ("agy", "codex", "claude")
-VORGABE = {"agy": ("gemini-4-hydrogen-low", None), "codex": ("gpt-5.6-luna", "low"), "claude": ("haiku", None)}
+OPENAI_WEG = "openai_schluessel"
+WEGE = ("agy", "codex", "claude", OPENAI_WEG)
+VORGABE = {"agy": ("gemini-4-hydrogen-low", None), "codex": ("gpt-5.6-luna", "low"), "claude": ("haiku", None),
+           OPENAI_WEG: ("gpt-6-luna", None)}
+# #5694: Der Planer der project-api fordert 8000 Ausgabe-Tokens an, schickt aber kein max_tokens.
+OPENAI_MAX_AUSGABE = 8000
 # Tagesdeckel je Weg (Zaehlername, Umgebung, Vorgabe; 0 = kein Deckel). Der Google-
 # Zaehler ist derselbe, in den direkte /ai/gemini-Aufrufe mitzaehlen.
 DECKEL = {
     "agy": ("google_hydrogen", "KETTE_AGY_TAG_MAX", 500),
     "codex": ("kette_codex", "KETTE_CODEX_TAG_MAX", 0),
     "claude": ("kette_claude", "KETTE_CLAUDE_TAG_MAX", 100),
+    # Geld begrenzt die Tagesgrenze in Dollar (OPENAI_TEXT_DAILY_MAX_USD), nicht dieser Zaehler.
+    OPENAI_WEG: ("kette_openai", "KETTE_OPENAI_TAG_MAX", 0),
 }
 BUDGET_VORGABE_S = 30.0
 BUDGET_HOECHSTENS_S = 120.0          # Vorgabe der Obergrenze, wenn nichts gesetzt ist
@@ -109,7 +119,7 @@ def einordnen(e: BaseException) -> Tuple[str, Optional[str]]:
         fehler = d.get("error")
         if fehler == "kontingent":
             return "kontingent", d.get("resets_at")
-        if fehler == "cli_fehlt":
+        if fehler in ("cli_fehlt", "openai_schluessel_fehlt", "openai_text_grenze_fehlt"):
             return "fehlt", None
         if fehler == "claude_account_unavailable":
             if d.get("grund") == "limit":

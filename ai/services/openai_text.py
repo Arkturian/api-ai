@@ -269,7 +269,9 @@ def text_aus_antwort(antwort: dict) -> str:
 
 
 def eingaben_pruefen(modell: Optional[str], effort: Optional[str], max_tokens: Optional[int],
-                     zeichen: int) -> tuple:
+                     zeichen: int, max_ausgabe: int = MAX_AUSGABE_TOKENS,
+                     max_eingabe: int = MAX_EINGABE_ZEICHEN, vorgabe_ausgabe: int = 1000) -> tuple:
+    """Grenzen je Aufrufer (#5694): Die Kette laesst mehr zu als /ai/openai und /ai/verarbeitung."""
     m = (modell or VORGABE_MODELL).strip()
     if m not in PREISE:
         raise HTTPException(status_code=422, detail={"error": "modell_nicht_freigegeben", "model": m[:80],
@@ -277,12 +279,12 @@ def eingaben_pruefen(modell: Optional[str], effort: Optional[str], max_tokens: O
     e = (effort or VORGABE_EFFORT).strip().lower()
     if e not in EFFORTS:
         raise HTTPException(status_code=422, detail={"error": "invalid_effort", "available": list(EFFORTS)})
-    if zeichen > MAX_EINGABE_ZEICHEN:
-        raise HTTPException(status_code=422, detail={"error": "prompt_zu_lang", "max_zeichen": MAX_EINGABE_ZEICHEN})
+    if zeichen > max_eingabe:
+        raise HTTPException(status_code=422, detail={"error": "prompt_zu_lang", "max_zeichen": max_eingabe})
     if zeichen == 0:
         raise HTTPException(status_code=422, detail={"error": "prompt_leer"})
-    gewuenscht = max_tokens if isinstance(max_tokens, int) and max_tokens > 0 else 1000
-    return m, e, max(MIN_AUSGABE_TOKENS, min(gewuenscht, MAX_AUSGABE_TOKENS))
+    gewuenscht = max_tokens if isinstance(max_tokens, int) and max_tokens > 0 else vorgabe_ausgabe
+    return m, e, max(MIN_AUSGABE_TOKENS, min(gewuenscht, max_ausgabe))
 
 
 def _monatsdeckel_greift() -> bool:
@@ -310,11 +312,16 @@ def freigabe() -> str:
 
 
 async def aufrufen(text: str, system: Optional[str], modell: Optional[str],
-                   effort: Optional[str], max_tokens: Optional[int]) -> dict:
-    """Ein Aufruf der Responses API. Liefert text, Tokens und Kosten oder wirft."""
+                   effort: Optional[str], max_tokens: Optional[int], *,
+                   max_ausgabe: int = MAX_AUSGABE_TOKENS, max_eingabe: int = MAX_EINGABE_ZEICHEN,
+                   vorgabe_ausgabe: int = 1000, timeout_s: float = TIMEOUT_S) -> dict:
+    """Ein Aufruf der Responses API. Liefert text, Tokens und Kosten oder wirft.
+
+    Die Grenzen nach dem Stern setzt nur der Server (#5694: die Kette), nie ein Aufrufer."""
     import asyncio
     zeichen = len(text) + len(system or "")
-    m, e, max_ausgabe = eingaben_pruefen(modell, effort, max_tokens, len(text) and zeichen)
+    m, e, max_ausgabe = eingaben_pruefen(modell, effort, max_tokens, len(text) and zeichen,
+                                         max_ausgabe, max_eingabe, vorgabe_ausgabe)
     key = freigabe()
     try:
         gesperrt = await asyncio.to_thread(_monatsdeckel_greift)
@@ -330,7 +337,7 @@ async def aufrufen(text: str, system: Optional[str], modell: Optional[str],
     if system:
         rumpf["instructions"] = system
     try:
-        async with httpx.AsyncClient(timeout=TIMEOUT_S) as c:
+        async with httpx.AsyncClient(timeout=timeout_s) as c:
             antwort = await c.post(UPSTREAM_URL, json=rumpf, headers={"Authorization": f"Bearer {key}"})
     except httpx.TimeoutException:
         await asyncio.to_thread(behalten, r)
