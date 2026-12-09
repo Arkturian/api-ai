@@ -182,6 +182,9 @@ Zuletzt geprobt:
   - zurück (`mv app app.zurueck; mv app.prev app; restart`) um 10:18:40Z, Health grün mit `commit` 2533ed0b… um 10:18:48Z, `/ai/tts/sprechen/stand` 200;
   - wieder vor um 10:18:54Z, Health grün mit 479a0ed3… um 10:19:01Z;
   - danach `/ai/chatgpt` über codex mit den Wrappern, die nur noch /opt freigeben: Antwort ok. Kein 502/503 und kein Traceback im Journal.
+- Code-Rückweg am Kern für #5694 (492eb78), zuletzt geprobt am 09.12.2026 über `app.prev`:
+  - zurück auf 479a0ed um 02:37:07Z, Health grün um 02:37:14Z, `/ai/kette` mit `openai_schluessel` 422;
+  - wieder vor um 02:37:19Z, Health grün mit 492eb784… um 02:37:25Z, dieselbe Probe 403 `weg_nicht_freigegeben`.
 - `VISION_LOKALE_WURZELN` auf oneal: zuletzt am 01.12.2026 mit `tmp-ai`, zurück um 06:06:17Z und wieder vor um 06:06:21Z, Health 200 (OnealServ, #4439/#4440). Davor am 30.11.2026, 11:05:29Z zurück und 11:05:33Z vor.
 - Code-Rückweg am Kern: am 30.11.2026 mit `rollback.sh` (#4441).
   - Zurück auf `api-ai-20261129-195200`, den Stand vor 326d587: Start 11:11:22Z, Health grün 11:11:57Z.
