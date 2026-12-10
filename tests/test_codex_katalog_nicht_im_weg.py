@@ -164,5 +164,8 @@ def test_lauf_mit_phasen_timeout_toetet_und_wirft():
     phasen = {}
     t0 = time.monotonic()
     with pytest.raises(subprocess.TimeoutExpired):
-        t._run_cli_with_pgid(_skript(code), env=None, timeout=0.5, input="", phasen=phasen)
-    assert time.monotonic() - t0 < 5 and "start" in phasen
+        # 3 s statt 0,5 s: Unter Last (Kern ~100, 10.12.2026) startet der Kindprozess nicht
+        # in 0,5 s, dann fehlt "start". Geprueft wird weiter, dass der Lauf vor dem
+        # sleep(30) des Kindes endet.
+        t._run_cli_with_pgid(_skript(code), env=None, timeout=3, input="", phasen=phasen)
+    assert time.monotonic() - t0 < 15 and "start" in phasen
