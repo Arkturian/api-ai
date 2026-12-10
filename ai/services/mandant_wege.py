@@ -51,7 +51,7 @@ DIENST_JE_PFAD = (
     ("/ai/tts", "tts"), ("/ai/generate_speech", "tts"),
     ("/ai/realtime", "realtime"),
     ("/ai/claude", "conversation"), ("/ai/chatgpt", "conversation"), ("/ai/gemini", "conversation"),
-    ("/ai/kette", "conversation"), ("/ai/deepseek", "conversation"), ("/ai/m3", "conversation"),
+    ("/ai/kette", "conversation"), ("/ai/deepseek", "conversation"), ("/ai/subq", "conversation"), ("/ai/m3", "conversation"),
     ("/ai/openai", "conversation"), ("/ai/grok", "conversation"), ("/ai/translate", "conversation"),
     ("/ai/dialog/", "conversation"),
 )

@@ -165,7 +165,7 @@ def weg(pfad: Optional[str], aufrufer: Optional[str]) -> str:
         return "jev_decisions"
     if p.startswith("/ai/realtime"):
         return "realtime"
-    if p.startswith(("/ai/chatgpt", "/ai/gemini", "/ai/claude", "/ai/deepseek", "/ai/m3", "/ai/grok",
+    if p.startswith(("/ai/chatgpt", "/ai/gemini", "/ai/claude", "/ai/deepseek", "/ai/subq", "/ai/m3", "/ai/grok",
                      "/ai/openai", "/ai/agy", "/ai/extern")):
         return "text_direkt"
     return "rest"
@@ -269,6 +269,7 @@ def deckel(anbieter: str) -> Optional[dict]:
         "openai_decisions": ("DECISIONS_DAILY_MAX_USD", 2.0, "tag", "USD"),
         "openai_text": ("OPENAI_TEXT_DAILY_MAX_USD", None, "tag", "USD"),
         "deepseek": ("DEEPSEEK_MONTHLY_BUDGET_EUR", 25.0, "monat", "EUR"),
+        "subq": ("SUBQ_MONTHLY_BUDGET_EUR", 10.0, "monat", "EUR"),
         "minimax": ("MINIMAX_MONTHLY_BUDGET_EUR", 25.0, "monat", "EUR"),
         "openai_bild": ("OPENAI_MONTHLY_BUDGET_EUR", 50.0, "monat", "EUR"),
         "openai_realtime": ("OPENAI_REALTIME_MONTHLY_BUDGET_EUR", None, "monat", "EUR"),

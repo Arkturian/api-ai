@@ -22,6 +22,7 @@ PROVIDER_ENV: Dict[str, List[str]] = {
     "minimax": ["MINIMAX_MULTIMODAL_API_KEY"],
     "elevenlabs": ["ELEVENLABS_API_KEY"],
     "deepseek": ["DEEPSEEK_API_KEY"],
+    "subq": ["SUBQ_API_KEY"],
     "google": ["GOOGLE_API_KEY"],
     "kling": ["KLING_API_KEY"],
     "higgsfield": ["HIGGSFIELD_API_KEY", "HIGGSFIELD_API_SECRET"],

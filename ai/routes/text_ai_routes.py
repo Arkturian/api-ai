@@ -4209,6 +4209,71 @@ async def openai_text_status(request_id: str):
     return nj.status_lesen(request_id, "openai", ausgeschlossen=("cost-status",))
 
 
+# --- SubQ (Subquadratic), bezahlt, eigener Monatsdeckel (#5982, Alex 10.12.2026) ---
+
+_SUBQ_NICHT = (("tools", "tools_unsupported_on_endpoint"), ("persona_variant", "persona_unsupported_on_endpoint"),
+               ("model_fallback", "model_fallback_unsupported_on_endpoint"),
+               ("request_id", "request_id_unsupported_on_endpoint"),
+               ("require_provider", "require_provider_unsupported_on_endpoint"),
+               ("sandbox", "sandbox_unsupported_on_endpoint"))
+
+
+def _subq_nachrichten(prompt: "Prompt") -> list:
+    """Was der Weg nicht kann, wird abgewiesen statt still verschluckt."""
+    for feld, fehler in _SUBQ_NICHT:
+        if getattr(prompt, feld, None):
+            raise HTTPException(status_code=422, detail={"error": fehler, "endpoint": "subq"})
+    if "temperature" in prompt.model_fields_set and prompt.temperature not in (None, 1, 1.0):
+        raise HTTPException(status_code=422, detail={"error": "temperature_fixed", "endpoint": "subq",
+                                                     "hint": "SubQ Savant laeuft nur mit temperature 1."})
+    if isinstance(prompt.prompt, str):
+        text, bilder = prompt.prompt, bool(prompt.image_paths)
+    else:
+        text = prompt.prompt.text
+        bilder = bool(prompt.image_paths or prompt.prompt.image_paths or prompt.prompt.images)
+    if bilder:
+        raise HTTPException(status_code=422, detail={"error": "images_unsupported_on_endpoint", "endpoint": "subq"})
+    nachrichten: list = []
+    if prompt.system:
+        nachrichten.append({"role": "system", "content": prompt.system})
+    for eintrag in (prompt.conversation_history or []):
+        if eintrag.get("role") not in ("user", "assistant") or not isinstance(eintrag.get("content"), str):
+            raise HTTPException(status_code=422, detail={"error": "invalid_conversation_history",
+                                                         "hint": "role user|assistant, content als Text"})
+        nachrichten.append({"role": eintrag["role"], "content": eintrag["content"]})
+    nachrichten.append({"role": "user", "content": text or ""})
+    return nachrichten
+
+
+@router.post("/subq", response_model=AIResponse)
+async def subq_endpoint(prompt: Prompt, model: Optional[str] = None):
+    """SubQ Savant (Subquadratic) ueber Chat Completions, bezahlt.
+
+    `confirm_api_billing: true` ist Pflicht. Eigener Monatsdeckel
+    (SUBQ_MONTHLY_BUDGET_EUR, Vorgabe 10 EUR), nicht in KI_KETTE.
+    `effort`: low | high (Vorgabe von SubQ) | max."""
+    from ai.services import subq_text as sq
+    if not prompt.confirm_api_billing:
+        raise HTTPException(status_code=403, detail={
+            "error": "api_billing_confirmation_required", "endpoint": "subq", "provider": "subq",
+            "hint": ("SubQ ist bezahlt (eigener Monatsdeckel, siehe GET /ai/subq/cost-status). "
+                     "`confirm_api_billing: true` mitschicken.")})
+    nachrichten = _subq_nachrichten(prompt)
+    ausgabeform = _pruefe_response_format(prompt, endpoint="subq")
+    max_tokens = prompt.max_tokens if "max_tokens" in prompt.model_fields_set else None
+    r = await sq.aufrufen(nachrichten, model or prompt.model, prompt.effort, max_tokens, ausgabeform)
+    return AIResponse(response=r["text"], model=r["model"], tokens_used=r["tokens"] or None,
+                      finish_reason=r["finish_reason"], thinking_tokens=r["thinking"],
+                      effort_applied=r["effort"])
+
+
+@router.get("/subq/cost-status")
+async def subq_cost_status():
+    """Monatsstand des SubQ-Wegs, ohne Schluessel und ohne Prompts."""
+    from ai.services import subq_text as sq
+    return sq.stand()
+
+
 @router.post("/deepseek", response_model=AIResponse)
 async def deepseek_endpoint(
     prompt: Prompt,
