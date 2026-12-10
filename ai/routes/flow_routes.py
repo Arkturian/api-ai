@@ -564,9 +564,22 @@ async def flow_status(job_id: str, save_to_storage: bool = True):
 
 # --- Bilder (Nano Banana in Flow, Alex 14.11.2026) ---------------------------
 
-BILD_MODELLE = ("nano-banana-2-lite", "nano-banana-2", "nano-banana-pro")
-BILD_VORGABE = os.getenv("FLOW_IMAGE_DEFAULT_MODEL", "nano-banana-2")
+BILD_MODELLE = ("nano-banana-3", "nano-banana-2-lite", "nano-banana-2", "nano-banana-pro")
+# #5976 (Alex 10.12.2026): Nano Banana 3 ist Vorgabe; der Schalter bleibt dienstlokal.
+BILD_VORGABE = os.getenv("FLOW_IMAGE_DEFAULT_MODEL", "nano-banana-3")
 BILD_SEITEN = ("16:9", "4:3", "1:1", "3:4", "9:16", "auto")
+# Nur Nano Banana 3 kennt Aufloesung und Denkstufe (useapi: sonst 400) und nimmt 14 Referenzen.
+NB3 = "nano-banana-3"
+NB3_AUFLOESUNGEN = ("1k", "2k")
+NB3_DENKSTUFEN = ("low", "medium", "high")
+MAX_REFERENZEN = {NB3: 14}
+MAX_REFERENZEN_SONST = 10
+UPSCALE_STUFEN = ("2k", "4k", "8k")
+# Flow nimmt Nano Banana Pro am 22.12.2026 vom Netz; useapi rechnet danach unter diesem Namen NB3.
+ABLAUF_HINWEIS = {
+    "nano-banana-pro": ("Google Flow nimmt Nano Banana Pro am 22.12.2026 vom Netz. Danach rechnet Flow "
+                        "unter diesem Namen nano-banana-3 (siehe model_name_type je Bild)."),
+}
 
 
 class FlowImageRequest(BaseModel):
@@ -575,10 +588,12 @@ class FlowImageRequest(BaseModel):
     aspect_ratio: str = Field(default="1:1", description="16:9 | 4:3 | 1:1 | 3:4 | 9:16 | auto (nur mit Referenzen)")
     count: int = Field(default=1, ge=1, le=4, description="Bilder je Auftrag; useapi nimmt sonst 4")
     seed: Optional[int] = Field(default=None, ge=0)
-    reference_images: Optional[List[str]] = Field(default=None, description="bis 10, Storage-ID oder https-Adresse")
+    reference_images: Optional[List[str]] = Field(default=None, description="bis 14 (nano-banana-3) bzw. 10, Storage-ID oder https-Adresse")
+    resolution: Optional[str] = Field(default=None, description="nur nano-banana-3: 1k (Vorgabe von Flow) | 2k")
+    thinking_level: Optional[str] = Field(default=None, description="nur nano-banana-3: low | medium (Vorgabe von Flow) | high")
     collection_id: Optional[str] = Field(default="ai-generated-image")
     link_id: Optional[str] = None
-    upscale: Optional[str] = Field(default=None, description="2k | 4k: Flow skaliert kostenlos hoch (je Bild eine weitere Captcha-Loesung)")
+    upscale: Optional[str] = Field(default=None, description="2k | 4k | 8k (8k nur nano-banana-3 mit resolution 2k): Flow skaliert kostenlos hoch (je Bild eine weitere Captcha-Loesung)")
     private: bool = Field(default=False, description="true = Bilder vertraulich ablegen (anonym 403), an den angemeldeten Agenten gebunden")
     confirm_api_billing: Optional[bool] = Field(
         default=False, description="Pflicht true: je Auftrag eine Captcha-Loesung (300 frei), ggf. Flow-Credits")
@@ -615,17 +630,38 @@ async def flow_image(request: FlowImageRequest,
     refs = list(request.reference_images or [])
     if seite == "auto" and not refs:
         raise HTTPException(status_code=422, detail={"error": "auto_requires_reference"})
-    if len(refs) > 10:
-        raise HTTPException(status_code=422, detail={"error": "too_many_references", "max": 10})
+    max_refs = MAX_REFERENZEN.get(modell, MAX_REFERENZEN_SONST)
+    if len(refs) > max_refs:
+        raise HTTPException(status_code=422, detail={"error": "too_many_references", "max": max_refs,
+                                                     "model": modell})
+    aufloesung = (request.resolution or "").strip().lower() or None
+    denkstufe = (request.thinking_level or "").strip().lower() or None
+    for feld, wert, erlaubt in (("resolution", aufloesung, NB3_AUFLOESUNGEN),
+                                ("thinking_level", denkstufe, NB3_DENKSTUFEN)):
+        if wert is None:
+            continue
+        if modell != NB3:
+            raise HTTPException(status_code=422, detail={"error": "option_only_for_model", "field": feld,
+                                                         "model": modell, "requires": NB3})
+        if wert not in erlaubt:
+            raise HTTPException(status_code=422, detail={"error": f"invalid_{feld}", "allowed": list(erlaubt)})
     hoch = (request.upscale or "").strip().lower() or None
-    if hoch not in (None, "2k", "4k"):
-        raise HTTPException(status_code=422, detail={"error": "invalid_upscale", "allowed": ["2k", "4k"]})
+    if hoch not in (None, *UPSCALE_STUFEN):
+        raise HTTPException(status_code=422, detail={"error": "invalid_upscale", "allowed": list(UPSCALE_STUFEN)})
+    if hoch == "8k" and not (modell == NB3 and aufloesung == "2k"):
+        # useapi: 8k nur aus einem 2k-Bild von Nano Banana 3, sonst 400 nach der Captcha-Loesung des Bildes.
+        raise HTTPException(status_code=422, detail={"error": "upscale_8k_requires", "model": NB3,
+                                                     "resolution": "2k"})
     _token()
 
     body: Dict[str, Any] = {"prompt": request.prompt, "model": modell, "aspectRatio": seite,
                             "count": request.count}
     if request.seed is not None:
         body["seed"] = request.seed
+    if aufloesung:
+        body["resolution"] = aufloesung
+    if denkstufe:
+        body["thinkingLevel"] = denkstufe
     for i, ref in enumerate(refs, start=1):
         body[f"reference_{i}"] = await _bild_hochladen(str(ref))
 
@@ -650,6 +686,7 @@ async def flow_image(request: FlowImageRequest,
         eintrag = {"storage_object_id": gesichert.get("storage_object_id"),
                    "image_url": gesichert.get("storage_url"),
                    "media_generation_id": g.get("mediaGenerationId"),
+                   "model_name_type": g.get("modelNameType"),  # Rohwert von Flow: welches Modell wirklich lief
                    "seed": g.get("seed"), "save_error": gesichert.get("save_error")}
         for k in ("private", "grant_scope", "hint"):
             if k in gesichert:
@@ -686,5 +723,8 @@ async def flow_image(request: FlowImageRequest,
                            "image_url": bilder[0]["image_url"], "storage_object_id": bilder[0]["storage_object_id"]}
     if antwort.get("remainingCredits") is not None:
         out["remaining_credits"] = antwort.get("remainingCredits")
-    logger.info("flow: Bild %s (%s, x%d) von %s", job_id, modell, len(bilder), agent)
+    if modell in ABLAUF_HINWEIS:
+        out["hinweis"] = ABLAUF_HINWEIS[modell]
+    logger.info("flow: Bild %s (%s, %s, x%d) von %s", job_id, modell,
+                ",".join(sorted({str(b.get("model_name_type")) for b in bilder})), len(bilder), agent)
     return out

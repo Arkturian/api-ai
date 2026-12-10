@@ -256,7 +256,7 @@ def test_bild_count_eins_gesendet_und_beide_formen_gesichert(bup, client):
     r = client.post("/ai/genimage/flow", headers={"X-Agent-Name": "Story"},
                     json={"prompt": "Haus", "aspect_ratio": "16:9", "confirm_api_billing": True})
     assert r.status_code == 200, r.text
-    assert bup.gesendet == {"prompt": "Haus", "model": "nano-banana-2", "aspectRatio": "16:9", "count": 1}
+    assert bup.gesendet == {"prompt": "Haus", "model": "nano-banana-3", "aspectRatio": "16:9", "count": 1}
     b = r.json()
     assert [i["storage_object_id"] for i in b["images"]] == [701, 702]
     assert b["image_url"].endswith("/storage/media/701") and b["routed_via"] == "google-flow"
@@ -292,6 +292,85 @@ def test_bild_hochskaliert_und_faellt_sonst_auf_1k_zurueck(bup, client, monkeypa
 def test_bild_falscher_upscale_ohne_aufruf(bup, client):
     r = client.post("/ai/genimage/flow", json={"prompt": "x", "upscale": "8k", "confirm_api_billing": True})
     assert r.status_code == 422 and bup.aufrufe == []
+
+
+# --- Nano Banana 3 (#5976, Alex 10.12.2026) -------------------------------------
+
+def _bild(client, **felder):
+    return client.post("/ai/genimage/flow", json={"prompt": "x", "confirm_api_billing": True, **felder})
+
+
+def test_nb3_vorgabe_mit_aufloesung_und_denkstufe_gesendet(bup, client):
+    r = _bild(client, resolution="2K", thinking_level="high")
+    assert r.status_code == 200, r.text
+    assert bup.gesendet == {"prompt": "x", "model": "nano-banana-3", "aspectRatio": "1:1", "count": 1,
+                            "resolution": "2k", "thinkingLevel": "high"}
+    assert r.json()["model"] == "nano-banana-3" and "hinweis" not in r.json()
+
+
+@pytest.mark.parametrize("felder,fehler", [
+    ({"model": "nano-banana-2", "resolution": "2k"}, "option_only_for_model"),
+    ({"model": "nano-banana-pro", "thinking_level": "low"}, "option_only_for_model"),
+    ({"resolution": "4k"}, "invalid_resolution"),
+    ({"thinking_level": "max"}, "invalid_thinking_level"),
+    ({"upscale": "16k"}, "invalid_upscale"),
+    ({"upscale": "8k"}, "upscale_8k_requires"),
+    ({"upscale": "8k", "resolution": "1k"}, "upscale_8k_requires"),
+    ({"model": "nano-banana-2", "upscale": "8k"}, "upscale_8k_requires"),
+])
+def test_nb3_optionen_ungueltig_ohne_aufruf(bup, client, felder, fehler):
+    r = _bild(client, **felder)
+    assert r.status_code == 422 and r.json()["detail"]["error"] == fehler
+    assert bup.aufrufe == []
+
+
+def test_referenzen_14_bei_nb3_sonst_10(bup, client, monkeypatch):
+    zaehler = {"n": 0}
+
+    async def hoch(wert):
+        zaehler["n"] += 1
+        return f"m{wert}"
+    monkeypatch.setattr(fr, "_bild_hochladen", hoch)
+    vierzehn = [str(i) for i in range(1, 15)]
+    r = _bild(client, model="nano-banana-2", reference_images=vierzehn[:11])
+    assert r.status_code == 422 and r.json()["detail"]["max"] == 10 and zaehler["n"] == 0
+    r = _bild(client, reference_images=vierzehn + ["15"])
+    assert r.status_code == 422 and r.json()["detail"]["max"] == 14 and zaehler["n"] == 0
+    r = _bild(client, reference_images=vierzehn)
+    assert r.status_code == 200, r.text
+    assert bup.gesendet["reference_14"] == "m14" and zaehler["n"] == 14
+
+
+def test_8k_aus_nb3_in_2k(bup, client, monkeypatch):
+    import base64
+    alt = bup.handler
+    stufen = []
+
+    def h(req):
+        if str(req.url).endswith("/images/upscale"):
+            stufen.append(json.loads(req.content)["resolution"])
+            return httpx.Response(200, json={"encodedImage": base64.b64encode(b"JPG8K").decode()})
+        return alt(req)
+    monkeypatch.setattr(fr, "_client", lambda timeout=60.0: httpx.AsyncClient(transport=httpx.MockTransport(h)))
+    r = _bild(client, resolution="2k", upscale="8k")
+    assert r.status_code == 200, r.text
+    assert stufen == ["8k", "8k"] and r.json()["images"][0]["upscaled"] == "8k"
+
+
+def test_modell_rohwert_je_bild_und_hinweis_bei_pro(bup, client, monkeypatch):
+    alt = bup.handler
+
+    def h(req):
+        if req.method == "POST" and str(req.url).endswith("/images"):
+            bup.gesendet = json.loads(req.content)
+            return httpx.Response(200, json={"jobId": "ji2", "media": [
+                {"image": {"generatedImage": {"mediaGenerationId": "g1", "modelNameType": "HARBOR_SEAL",
+                                              "fifeUrl": "https://img.example/a.png"}}}]})
+        return alt(req)
+    monkeypatch.setattr(fr, "_client", lambda timeout=60.0: httpx.AsyncClient(transport=httpx.MockTransport(h)))
+    b = _bild(client, model="nano-banana-pro").json()
+    assert b["model"] == "nano-banana-pro" and "22.12.2026" in b["hinweis"]
+    assert b["images"][0]["model_name_type"] == "HARBOR_SEAL"
 
 
 # --- Vertrauliche Ergebnisse (EDERA-EDWARD, 17.11.2026) ------------------------
