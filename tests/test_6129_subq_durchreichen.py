@@ -61,8 +61,12 @@ def subq(monkeypatch, tmp_path):
     monkeypatch.setenv("VERBRAUCH_DIR", str(tmp_path / "verbrauch"))
     monkeypatch.setenv("KOSTENBUCH_DIR", str(tmp_path / "kostenbuch"))
     monkeypatch.setattr(sq, "_client", lambda: httpx.AsyncClient(transport=httpx.MockTransport(s.handler)))
-    monkeypatch.setattr(bv, "_claims_geprueft",
-                        lambda a: {"sub": "agent:Tester"} if a == "Bearer gut" else None)
+    monkeypatch.setattr(bv, "_claims_geprueft", lambda a: {
+        "Bearer gut": {"type": "agent", "sub": "agent:Tester", "permissions": ["ai:subq"]},
+        "Bearer ohne": {"type": "agent", "sub": "agent:Ohne", "permissions": ["ai:text"]},
+        "Bearer mensch": {"type": "user", "sub": "u-1", "email": "gast@example.org"},
+        "Bearer dienst": {"type": "service", "sub": "service:x", "aud": "service:api-ai"},
+    }.get(a))
     s.tmp = tmp_path
     return s
 
@@ -185,5 +189,33 @@ def test_ohne_schluessel_403(subq, client, monkeypatch):
     assert r.status_code == 403 and r.json()["error"]["code"] == "provider_not_configured"
 
 
-def test_models(client):
-    assert client.get("/ai/subq/v1/models").json()["data"][0]["id"] == "subq-savant-1.4"
+def test_models(subq, client):
+    assert client.get("/ai/subq/v1/models").status_code == 401
+    m = client.get("/ai/subq/v1/models", headers=GUT).json()["data"][0]
+    assert m["id"] == "subq-savant-1.4" and m["context_window"] == 4_000_000 and m["max_output_tokens"] == 64000
+
+
+@pytest.mark.parametrize("bearer,code", [("Bearer mensch", "agent_jwt_required"),
+                                         ("Bearer dienst", "agent_jwt_required"),
+                                         ("Bearer ohne", "permission_missing")])
+def test_nur_agent_mit_recht(subq, client, bearer, code):
+    """Cloud-Security 8b068356 (M2) und Cloud-worker ac3cf0eb: nur Agenten-JWT mit ai:subq."""
+    r = client.post("/ai/subq/v1/responses", headers={"Authorization": bearer, "X-Confirm-Api-Billing": "true"},
+                    json={"input": "x"})
+    assert r.status_code == 403 and r.json()["error"]["code"] == code and subq.anfragen == []
+
+
+def test_jwt_entscheidet_auch_mit_schluessel(subq, client, monkeypatch):
+    """Das MCP schickt JWT und Schluessel: ein Agent ohne Recht kommt nicht ueber den Schluessel durch."""
+    monkeypatch.setenv("API_ACCESS_KEY", "instanz-k")
+    r = client.post("/ai/subq/v1/responses", headers={"Authorization": "Bearer ohne", "X-API-KEY": "instanz-k",
+                                                       "X-Confirm-Api-Billing": "true"}, json={"input": "x"})
+    assert r.status_code == 403 and subq.anfragen == []
+
+
+def test_instanzschluessel_geht(subq, client, monkeypatch):
+    monkeypatch.setenv("API_ACCESS_KEY", "instanz-k")
+    r = client.post("/ai/subq/v1/chat/completions", headers={"X-API-KEY": "instanz-k", "X-Confirm-Api-Billing": "true"},
+                    json={"messages": []})
+    assert r.status_code == 200
+    assert _buch(subq.tmp)[0]["aufrufer"] == "instanz"

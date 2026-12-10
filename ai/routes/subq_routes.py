@@ -6,7 +6,7 @@ Pflicht: Kopf `X-Confirm-Api-Billing: true` (codex: `http_headers`). Fehler in O
 """
 from __future__ import annotations
 
-from typing import Optional
+from typing import Optional, Tuple
 
 from fastapi import APIRouter, Header, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -20,21 +20,47 @@ def _fehler_antwort(e: HTTPException) -> JSONResponse:
     return JSONResponse(status_code=e.status_code, content=d)
 
 
-def _anmelden(authorization: Optional[str], x_api_key: Optional[str]) -> str:
-    """Aufrufer fuers Kostenbuch. Ohne gueltige Anmeldung 401."""
+RECHT = "ai:subq"   # #6129 (Cloud-worker ac3cf0eb): Geldrecht je Agent, vergibt AuthAPI mit Karte an Alex
+
+
+def anmeldung(authorization: Optional[str], x_api_key: Optional[str]) -> Tuple[Optional[str], str]:
+    """(aufrufer, fehlercode). Ein gueltiges JWT entscheidet allein, auch wenn ein
+    Schluessel mitkommt (das MCP schickt beides): nur `type=agent` mit dem Recht
+    `ai:subq`. Menschen- und Dienst-JWTs nie (Cloud-Security 8b068356 M2). Ohne
+    gueltiges JWT gilt der Betreiber- bzw. Instanzschluessel."""
     from ai import auth_guard as ag
     from ai.services import bild_verbrauch as bv
-    from ai.services.subq_durchreichen import openai_fehler
     claims = bv._claims_geprueft(authorization) if authorization else None
     if claims:
+        if claims.get("type") != "agent":
+            return None, "agent_jwt_required"
+        rechte = claims.get("permissions")
+        if not (isinstance(rechte, list) and RECHT in rechte):
+            return None, "permission_missing"
         name = bv.name_aus_claims(claims)
-        if name:
-            return name
+        return (name, "") if name else (None, "unauthorized")
     if x_api_key:
         try:
-            return ag.betreiber_oder_instanz(x_api_key)
+            return ag.betreiber_oder_instanz(x_api_key), ""
         except HTTPException:
-            pass
+            return None, "unauthorized"
+    return None, "unauthorized"
+
+
+def aufrufer_pruefen(authorization: Optional[str], x_api_key: Optional[str]) -> Optional[str]:
+    return anmeldung(authorization, x_api_key)[0]
+
+
+def _anmelden(authorization: Optional[str], x_api_key: Optional[str]) -> str:
+    """Aufrufer fuers Kostenbuch. Ohne Anmeldung 401, ohne Recht 403, in OpenAI-Form."""
+    from ai.services.subq_durchreichen import openai_fehler
+    name, code = anmeldung(authorization, x_api_key)
+    if name:
+        return name
+    if code == "permission_missing":
+        raise openai_fehler(403, code, f"Recht {RECHT} fehlt (Vergabe ueber AuthAPI)", typ="permission_error")
+    if code == "agent_jwt_required":
+        raise openai_fehler(403, code, "Nur Agenten-JWT oder Schluessel der Instanz", typ="permission_error")
     raise openai_fehler(401, "unauthorized", "Agenten-JWT (Bearer) oder Schluessel der Instanz noetig",
                         typ="authentication_error")
 
@@ -81,6 +107,13 @@ async def subq_responses(request: Request, authorization: Optional[str] = Header
 
 
 @router.get("/subq/v1/models")
-async def subq_models():
+async def subq_models(authorization: Optional[str] = Header(default=None),
+                      x_api_key: Optional[str] = Header(default=None, alias="X-API-KEY")):
     from ai.services import subq_text as sq
-    return {"object": "list", "data": [{"id": m, "object": "model", "owned_by": "subq"} for m in sorted(sq.PREISE)]}
+    try:
+        _anmelden(authorization, x_api_key)
+    except HTTPException as e:
+        return _fehler_antwort(e)
+    return {"object": "list", "data": [{"id": m, "object": "model", "owned_by": "subq",
+                                        "context_window": sq.KONTEXT[m], "max_output_tokens": sq.MAX_AUSGABE_TOKENS}
+                                       for m in sorted(sq.PREISE)]}

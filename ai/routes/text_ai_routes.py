@@ -4246,13 +4246,24 @@ def _subq_nachrichten(prompt: "Prompt") -> list:
 
 
 @router.post("/subq", response_model=AIResponse)
-async def subq_endpoint(prompt: Prompt, model: Optional[str] = None):
+async def subq_endpoint(prompt: Prompt, model: Optional[str] = None,
+                        authorization: Optional[str] = Header(default=None),
+                        x_api_key: Optional[str] = Header(default=None, alias="X-API-KEY")):
     """SubQ Savant (Subquadratic) ueber Chat Completions, bezahlt.
 
     `confirm_api_billing: true` ist Pflicht. Eigener Monatsdeckel
     (SUBQ_MONTHLY_BUDGET_EUR, Vorgabe 10 EUR), nicht in KI_KETTE.
     `effort`: low | high (Vorgabe von SubQ) | max."""
     from ai.services import subq_text as sq
+    from ai.routes.subq_routes import RECHT, anmeldung
+    # Cloud-Security 8b068356: am Kern ohne API_ACCESS_KEY prueft die Route selbst.
+    name, code = anmeldung(authorization, x_api_key)
+    if not name:
+        if code in ("permission_missing", "agent_jwt_required"):
+            raise HTTPException(status_code=403, detail={"error": code, "endpoint": "subq", "required": RECHT})
+        raise HTTPException(status_code=401, detail={
+            "error": "anmeldung_noetig", "endpoint": "subq",
+            "hint": "Agenten-JWT (Bearer) oder X-API-KEY des Betreibers bzw. der Instanz mitschicken."})
     if not prompt.confirm_api_billing:
         raise HTTPException(status_code=403, detail={
             "error": "api_billing_confirmation_required", "endpoint": "subq", "provider": "subq",
@@ -4267,7 +4278,7 @@ async def subq_endpoint(prompt: Prompt, model: Optional[str] = None):
                       effort_applied=r["effort"])
 
 
-@router.get("/subq/cost-status")
+@router.get("/subq/cost-status", dependencies=[Depends(_ag.betreiber_oder_instanz)])
 async def subq_cost_status():
     """Monatsstand des SubQ-Wegs, ohne Schluessel und ohne Prompts."""
     from ai.services import subq_text as sq

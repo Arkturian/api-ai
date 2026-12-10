@@ -121,6 +121,11 @@ def test_geschuetzte_routen_weisen_ab(instanz, request, methode, pfad):
     soll = (503, "api_key_not_configured") if ohne else (401, "api_key_required")
     if pfad.startswith("/ai/openai"):
         soll = (503, "operator_key_not_configured") if ohne else (401, "operator_key_required")
+    if pfad.startswith("/ai/subq/v1/"):
+        # #6129: Der Durchreicher prueft selbst (Agenten-JWT oder Schluessel), Fehler in OpenAI-Form.
+        assert (r.status_code, r.json()["error"]["code"]) == (401, "unauthorized"), f"{methode} {pfad}"
+        assert instanz == [], instanz
+        return
     assert (r.status_code, r.json()["detail"]["error"]) == soll, f"{methode} {pfad}"
 
 

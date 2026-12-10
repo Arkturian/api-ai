@@ -179,6 +179,7 @@ _BEZAHLPFADE = (
     "/ai/realtime/live",
     "/ai/openai",        # #3640: Platform-Schluessel der Instanz
     "/ai/verarbeitung",  # #4095: je nach Instanz Schluesselweg (openai)
+    "/ai/subq",          # #5982/#6129: SubQ (Cloud-Security 8b068356); /v1/ prueft selbst
 )
 
 
@@ -362,6 +363,9 @@ async def _require_api_key(request, call_next):
     # #3640: Diese Routen pruefen selbst (betreiber_oder_instanz), auch ohne
     # gesetzten API_ACCESS_KEY. Hier wuerde nur der Betreiberschluessel scheitern.
     if pfad == "/ai/openai" or pfad.startswith("/ai/openai/"):
+        return await call_next(request)
+    # #6129: Der Durchreicher fuer codex-Agenten prueft selbst (Agenten-JWT oder Schluessel).
+    if pfad.startswith("/ai/subq/v1/"):
         return await call_next(request)
     if not erwartet:
         # #3607: Unser Kern bleibt ohne Schluessel offen (nginx schuetzt, #1755).

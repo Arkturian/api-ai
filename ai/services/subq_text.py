@@ -45,6 +45,7 @@ EUR_USD = 1.05                     # wie die Zaehler und das Kostenbuch
 # modell -> (Eingabe, Ausgabe) in USD je 1 Mio. Tokens (Drittlisten, SubQ selbst: Preview "Free")
 PREISE = {"subq-savant-1.4": (0.10, 0.50)}
 VORGABE_MODELL = "subq-savant-1.4"
+KONTEXT = {"subq-savant-1.4": 4_000_000}   # Eingabe und Ausgabe zusammen (docs.subq.ai)
 EFFORTS = ("low", "high", "max")   # Doku: Vorgabe high; "none" lehnt SubQ ab
 
 VORGABE_AUSGABE_TOKENS = 16000     # Doku empfiehlt > 16000 (Reasoning zaehlt mit)

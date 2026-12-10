@@ -43,6 +43,12 @@ def subq(monkeypatch, tmp_path):
     monkeypatch.setenv("VERBRAUCH_DIR", str(tmp_path / "verbrauch"))
     monkeypatch.setenv("KOSTENBUCH_DIR", str(tmp_path / "kostenbuch"))
     monkeypatch.setattr(sq, "_client", lambda: httpx.AsyncClient(transport=httpx.MockTransport(s.handler)))
+    from ai.services import bild_verbrauch as bv
+    monkeypatch.setattr(bv, "_claims_geprueft", lambda a: {
+        "Bearer gut": {"type": "agent", "sub": "agent:Tester", "permissions": ["ai:subq"]},
+        "Bearer ohne": {"type": "agent", "sub": "agent:Ohne", "permissions": ["ai:text"]},
+        "Bearer mensch": {"type": "user", "sub": "u-1", "email": "gast@example.org"},
+    }.get(a))
     s.tmp = tmp_path
     return s
 
@@ -54,8 +60,12 @@ def client():
     return TestClient(app)
 
 
+AGENT = {"Authorization": "Bearer gut"}
+
+
 def _rufe(client, **felder):
-    return client.post("/ai/subq", json={"prompt": "Fasse zusammen", "confirm_api_billing": True, **felder})
+    return client.post("/ai/subq", headers=AGENT,
+                       json={"prompt": "Fasse zusammen", "confirm_api_billing": True, **felder})
 
 
 def _buch(tmp):
@@ -66,7 +76,7 @@ def _buch(tmp):
 
 
 def test_ohne_freigabe_403_ohne_aufruf(subq, client):
-    r = client.post("/ai/subq", json={"prompt": "x"})
+    r = client.post("/ai/subq", headers=AGENT, json={"prompt": "x"})
     assert r.status_code == 403 and r.json()["detail"]["error"] == "api_billing_confirmation_required"
     assert subq.rumpfe == []
 
@@ -93,7 +103,7 @@ def test_aufruf_rumpf_antwort_buchung(subq, client):
                                   {"role": "assistant", "content": "ok"},
                                   {"role": "user", "content": "Fasse zusammen"}]}
     assert "temperature" not in rumpf
-    stand = client.get("/ai/subq/cost-status").json()
+    stand = sq.stand()
     assert stand["monat_usd"] == pytest.approx((1000 * 0.10 + 2000 * 0.50) / 1e6)
     assert stand["monat_erfolg"] == 1 and stand["deckel_eur"] == 10.0 and stand["schluessel"] is True
     assert SCHLUESSEL not in json.dumps(stand)
@@ -153,7 +163,7 @@ def test_abgelehnt_storniert_ohne_anbietertext(subq, client, status, code, erwar
         assert r.json()["detail"]["grund"] == grund
     else:
         assert r.json()["detail"]["upstream_code"] == code
-    stand = client.get("/ai/subq/cost-status").json()
+    stand = sq.stand()
     assert stand["monat_usd"] == 0 and stand["monat_anfragen"] == 0 and stand["monat_fehler"] == 1
 
 
@@ -161,7 +171,7 @@ def test_zeitueberschreitung_behaelt_reservierung(subq, client):
     subq.antwort = httpx.ReadTimeout("zu lang")
     r = _rufe(client, max_tokens=1000)
     assert r.status_code == 504
-    stand = client.get("/ai/subq/cost-status").json()
+    stand = sq.stand()
     assert stand["monat_usd"] == pytest.approx(sq.hoechstbetrag("subq-savant-1.4", len("Fasse zusammen"), 1000), abs=1e-6)
     assert stand["monat_usd"] > 0 and stand["monat_fehler"] == 1
 
@@ -192,3 +202,43 @@ def test_deckel_aus_config_ungueltig_heisst_aus(subq, client, monkeypatch, roh):
     r = _rufe(client)
     assert r.status_code == 503 and r.json()["detail"]["error"] == "subq_deckel_ungueltig"
     assert subq.rumpfe == []
+
+
+# --- Cloud-Security 8b068356 (M1): /ai/subq nicht anonym ------------------------
+
+@pytest.mark.parametrize("kopf,status", [({}, 401), ({"Authorization": "Bearer mensch"}, 403),
+                                         ({"Authorization": "Bearer falsch"}, 401)])
+def test_subq_ohne_agent_oder_schluessel_abgewiesen(subq, client, kopf, status):
+    r = client.post("/ai/subq", headers=kopf, json={"prompt": "x", "confirm_api_billing": True})
+    assert r.status_code == status
+    assert subq.rumpfe == []
+
+
+def test_subq_agent_ohne_recht_403(subq, client, monkeypatch):
+    monkeypatch.setenv("API_ACCESS_KEY", "instanz-k")
+    r = client.post("/ai/subq", headers={"Authorization": "Bearer ohne", "X-API-KEY": "instanz-k"},
+                    json={"prompt": "x", "confirm_api_billing": True})
+    assert r.status_code == 403 and r.json()["detail"]["error"] == "permission_missing"
+    assert subq.rumpfe == []
+
+
+def test_subq_mit_instanzschluessel_200(subq, client, monkeypatch):
+    monkeypatch.setenv("API_ACCESS_KEY", "instanz-k")
+    r = client.post("/ai/subq", headers={"X-API-KEY": "instanz-k"},
+                    json={"prompt": "x", "confirm_api_billing": True})
+    assert r.status_code == 200
+
+
+def test_cost_status_nur_mit_schluessel(subq, client, monkeypatch):
+    monkeypatch.setenv("API_ACCESS_KEY", "instanz-k")
+    assert client.get("/ai/subq/cost-status").status_code == 401
+    assert client.get("/ai/subq/cost-status", headers=AGENT).status_code == 401   # JWT genuegt hier nicht
+    r = client.get("/ai/subq/cost-status", headers={"X-API-KEY": "instanz-k"})
+    assert r.status_code == 200 and SCHLUESSEL not in r.text
+
+
+def test_subq_ist_bezahlpfad_v1_prueft_selbst():
+    import main
+    assert main._ist_bezahlpfad("/ai/subq") and main._ist_bezahlpfad("/ai/subq/cost-status")
+    assert main._ist_bezahlpfad("/ai/subq/v1/responses")
+    assert not main._ist_bezahlpfad("/ai/subqx")
