@@ -1,0 +1,189 @@
+"""#6129: OpenAI-kompatibler Durchreicher zu SubQ fuer codex-Agenten.
+
+Am echten REST-Pfad; ersetzt sind nur der Transport zu SubQ und die JWT-Pruefung.
+"""
+import json
+
+import httpx
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from ai.routes import subq_routes
+from ai.services import bild_verbrauch as bv
+from ai.services import subq_text as sq
+
+SCHLUESSEL = "subq-test-schluessel-nie-ausgeben"
+GUT = {"Authorization": "Bearer gut", "X-Confirm-Api-Billing": "true"}
+
+CHAT_JSON = {"id": "c1", "object": "chat.completion", "model": "subq-savant-1.4",
+             "choices": [{"index": 0, "message": {"role": "assistant", "content": "Hallo"},
+                          "finish_reason": "stop"}],
+             "usage": {"prompt_tokens": 1000, "completion_tokens": 2000, "total_tokens": 3000}}
+
+
+def _sse(*objekte, done=True) -> bytes:
+    teile = [b"data: " + json.dumps(o).encode() + b"\n\n" for o in objekte]
+    if done:
+        teile.append(b"data: [DONE]\n\n")
+    return b"".join(teile)
+
+
+CHAT_STROM = _sse(
+    {"id": "c1", "choices": [{"index": 0, "delta": {"role": "assistant", "content": "Hal"}}]},
+    {"id": "c1", "choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "id": "t1", "type": "function",
+                                                                   "function": {"name": "f", "arguments": "{}"}}]}}]},
+    {"id": "c1", "choices": [], "usage": {"prompt_tokens": 400, "completion_tokens": 600, "total_tokens": 1000}})
+
+RESP_STROM = _sse(
+    {"type": "response.output_text.delta", "delta": "Hal"},
+    {"type": "response.completed", "response": {"id": "r1", "usage": {"input_tokens": 500, "output_tokens": 700}}},
+    done=False)
+
+
+class SubQ:
+    def __init__(self):
+        self.anfragen = []
+        self.antwort = httpx.Response(200, json=CHAT_JSON)
+
+    def handler(self, req: httpx.Request):
+        assert req.headers["authorization"] == f"Bearer {SCHLUESSEL}"
+        self.anfragen.append((str(req.url), json.loads(req.content)))
+        return self.antwort
+
+
+@pytest.fixture
+def subq(monkeypatch, tmp_path):
+    s = SubQ()
+    monkeypatch.setenv("SUBQ_API_KEY", SCHLUESSEL)
+    monkeypatch.delenv("SUBQ_MONTHLY_BUDGET_EUR", raising=False)
+    monkeypatch.delenv("SUBQ_BASE_URL", raising=False)
+    monkeypatch.setenv("VERBRAUCH_DIR", str(tmp_path / "verbrauch"))
+    monkeypatch.setenv("KOSTENBUCH_DIR", str(tmp_path / "kostenbuch"))
+    monkeypatch.setattr(sq, "_client", lambda: httpx.AsyncClient(transport=httpx.MockTransport(s.handler)))
+    monkeypatch.setattr(bv, "_claims_geprueft",
+                        lambda a: {"sub": "agent:Tester"} if a == "Bearer gut" else None)
+    s.tmp = tmp_path
+    return s
+
+
+@pytest.fixture
+def client():
+    app = FastAPI()
+    app.include_router(subq_routes.router, prefix="/ai")
+    return TestClient(app)
+
+
+def _stand():
+    return sq.stand()
+
+
+def _buch(tmp):
+    zeilen = []
+    for p in (tmp / "kostenbuch").glob("*.jsonl"):
+        zeilen += [json.loads(z) for z in p.read_text().splitlines() if z.strip()]
+    return [z for z in zeilen if z.get("anbieter") == "subq"]
+
+
+def test_ohne_anmeldung_401_openai_form(subq, client):
+    r = client.post("/ai/subq/v1/chat/completions", headers={"X-Confirm-Api-Billing": "true"},
+                    json={"messages": [{"role": "user", "content": "x"}]})
+    assert r.status_code == 401 and r.json()["error"]["type"] == "authentication_error"
+    assert subq.anfragen == []
+
+
+def test_ohne_freigabe_403(subq, client):
+    r = client.post("/ai/subq/v1/chat/completions", headers={"Authorization": "Bearer gut"},
+                    json={"messages": [{"role": "user", "content": "x"}]})
+    assert r.status_code == 403 and r.json()["error"]["code"] == "api_billing_confirmation_required"
+    assert subq.anfragen == []
+
+
+def test_chat_ohne_strom_unveraendert_und_gebucht(subq, client):
+    r = client.post("/ai/subq/v1/chat/completions", headers=GUT,
+                    json={"messages": [{"role": "user", "content": "x"}], "tools": [{"type": "function",
+                          "function": {"name": "f", "parameters": {"type": "object"}}}]})
+    assert r.status_code == 200 and r.json() == CHAT_JSON
+    url, rumpf = subq.anfragen[0]
+    assert url == "https://api.subq.ai/v1/chat/completions"
+    assert rumpf["model"] == "subq-savant-1.4" and rumpf["max_tokens"] == 16000 and rumpf["tools"]
+    assert _stand()["monat_usd"] == pytest.approx((1000 * 0.10 + 2000 * 0.50) / 1e6, abs=1e-6)
+    b = _buch(subq.tmp)
+    assert len(b) == 1 and b[0]["aufrufer"] == "Tester" and b[0]["tokens_aus"] == 2000
+
+
+def test_chat_strom_durchgereicht_mit_nutzung(subq, client):
+    subq.antwort = httpx.Response(200, content=CHAT_STROM, headers={"content-type": "text/event-stream"})
+    with client.stream("POST", "/ai/subq/v1/chat/completions", headers=GUT,
+                       json={"stream": True, "max_completion_tokens": 500,
+                             "messages": [{"role": "user", "content": "x"}]}) as r:
+        assert r.status_code == 200 and r.headers["content-type"].startswith("text/event-stream")
+        roh = b"".join(r.iter_raw())
+    assert roh == CHAT_STROM
+    rumpf = subq.anfragen[0][1]
+    assert rumpf["stream_options"] == {"include_usage": True}
+    assert rumpf["max_tokens"] == 500 and "max_completion_tokens" not in rumpf
+    assert _stand()["monat_usd"] == pytest.approx((400 * 0.10 + 600 * 0.50) / 1e6, abs=1e-6)
+    assert _stand()["monat_erfolg"] == 1
+
+
+def test_responses_strom_nutzung_aus_completed(subq, client):
+    subq.antwort = httpx.Response(200, content=RESP_STROM, headers={"content-type": "text/event-stream"})
+    with client.stream("POST", "/ai/subq/v1/responses", headers=GUT,
+                       json={"stream": True, "input": "x"}) as r:
+        roh = b"".join(r.iter_raw())
+    assert roh == RESP_STROM
+    url, rumpf = subq.anfragen[0]
+    assert url == "https://api.subq.ai/v1/responses" and rumpf["max_output_tokens"] == 16000
+    assert "stream_options" not in rumpf
+    assert _stand()["monat_usd"] == pytest.approx((500 * 0.10 + 700 * 0.50) / 1e6, abs=1e-6)
+
+
+def test_strom_ohne_nutzung_behaelt_hoechstbetrag(subq, client):
+    subq.antwort = httpx.Response(200, content=_sse({"id": "c1", "choices": []}),
+                                  headers={"content-type": "text/event-stream"})
+    with client.stream("POST", "/ai/subq/v1/chat/completions", headers=GUT,
+                       json={"stream": True, "max_tokens": 100, "messages": [{"role": "user", "content": "x"}]}) as r:
+        b"".join(r.iter_raw())
+    s = _stand()
+    assert s["monat_usd"] > 0 and s["monat_fehler"] == 1
+
+
+@pytest.mark.parametrize("rumpf,code", [
+    ({"model": "gpt-6", "messages": []}, "model_not_allowed"),
+    ({"temperature": 0.2, "messages": []}, "temperature_fixed"),
+    ({"max_tokens": 64001, "messages": []}, "max_tokens_too_large"),
+    ({"max_tokens": True, "messages": []}, "invalid_max_tokens"),
+])
+def test_ungueltig_422_ohne_aufruf(subq, client, rumpf, code):
+    r = client.post("/ai/subq/v1/chat/completions", headers=GUT, json=rumpf)
+    assert r.status_code == 422 and r.json()["error"]["code"] == code
+    assert subq.anfragen == []
+
+
+@pytest.mark.parametrize("status,code,erwartet", [
+    (402, "insufficient_credits", 429), (429, "rate_limit_exceeded", 429),
+    (401, "invalid_api_key", 502), (400, "context_length_exceeded", 400)])
+def test_abgelehnt_storniert_ohne_anbietertext(subq, client, status, code, erwartet):
+    subq.antwort = httpx.Response(status, json={"error": {"message": f"geheim {SCHLUESSEL}", "code": code}})
+    r = client.post("/ai/subq/v1/chat/completions", headers=GUT, json={"messages": []})
+    assert r.status_code == erwartet and "geheim" not in r.text and SCHLUESSEL not in r.text
+    s = _stand()
+    assert s["monat_usd"] == 0 and s["monat_anfragen"] == 0
+
+
+def test_deckel_429_vor_dem_aufruf(subq, client, monkeypatch):
+    monkeypatch.setenv("SUBQ_MONTHLY_BUDGET_EUR", "0.0001")
+    r = client.post("/ai/subq/v1/chat/completions", headers=GUT, json={"messages": []})
+    assert r.status_code == 429 and "error" in r.json()
+    assert subq.anfragen == []
+
+
+def test_ohne_schluessel_403(subq, client, monkeypatch):
+    monkeypatch.delenv("SUBQ_API_KEY")
+    r = client.post("/ai/subq/v1/chat/completions", headers=GUT, json={"messages": []})
+    assert r.status_code == 403 and r.json()["error"]["code"] == "provider_not_configured"
+
+
+def test_models(client):
+    assert client.get("/ai/subq/v1/models").json()["data"][0]["id"] == "subq-savant-1.4"

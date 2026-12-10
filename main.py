@@ -581,7 +581,9 @@ app.include_router(verarbeitung_routes.router, prefix="/ai", tags=["Verarbeitung
 from ai.routes import wege_routes  # noqa: E402  (#4571)
 app.include_router(wege_routes.router, prefix="/ai", tags=["Wege (#4571)"])
 from ai.routes import claude_anmeldung_routes  # noqa: E402  (#4794)
+from ai.routes import subq_routes  # noqa: E402  (#6129)
 app.include_router(claude_anmeldung_routes.router, prefix="/ai", tags=["Claude-Anmeldung (#4794)"])
+app.include_router(subq_routes.router, prefix="/ai", tags=["SubQ fuer Agenten (#6129)"])
 from ai.routes import extern_routes  # noqa: E402
 app.include_router(extern_routes.router, prefix="/ai", tags=["Extern (#3656)"])
 from ai.routes import audio_mix_routes  # noqa: E402
