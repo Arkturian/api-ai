@@ -187,6 +187,9 @@ Zuletzt geprobt:
 - Code-Rückweg am Kern für #5694 (492eb78), zuletzt geprobt am 09.12.2026 über `app.prev`:
   - zurück auf 479a0ed um 02:37:07Z, Health grün um 02:37:14Z, `/ai/kette` mit `openai_schluessel` 422;
   - wieder vor um 02:37:19Z, Health grün mit 492eb784… um 02:37:25Z, dieselbe Probe 403 `weg_nicht_freigegeben`.
+- Code-Rückweg am Kern für #5976 und #5982 (a2390e8, mit 3773f60 und 59cd146), zuletzt geprobt am 10.12.2026 über `app.prev`:
+  - zurück auf 492eb78 um 10:40:05Z, Health grün um 10:40:14Z, `GET /ai/subq/cost-status` 404;
+  - wieder vor um 10:40:20Z, Health grün mit a2390e89… um 10:40:29Z, dieselbe Probe 200. Beide Schritte in einer Lücke ohne CLI-Aufrufe und narrate-Jobs.
 - `VISION_LOKALE_WURZELN` auf oneal: zuletzt am 01.12.2026 mit `tmp-ai`, zurück um 06:06:17Z und wieder vor um 06:06:21Z, Health 200 (OnealServ, #4439/#4440). Davor am 30.11.2026, 11:05:29Z zurück und 11:05:33Z vor.
 - Code-Rückweg am Kern: am 30.11.2026 mit `rollback.sh` (#4441).
   - Zurück auf `api-ai-20261129-195200`, den Stand vor 326d587: Start 11:11:22Z, Health grün 11:11:57Z.
