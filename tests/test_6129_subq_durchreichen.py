@@ -219,3 +219,11 @@ def test_instanzschluessel_geht(subq, client, monkeypatch):
                     json={"messages": []})
     assert r.status_code == 200
     assert _buch(subq.tmp)[0]["aufrufer"] == "instanz"
+
+
+def test_ungueltiges_jwt_kein_rueckfall_auf_schluessel(subq, client, monkeypatch):
+    """Cloud-Security 2006fd91: abgelaufenes JWT plus gueltiger Schluessel bleibt 401."""
+    monkeypatch.setenv("API_ACCESS_KEY", "instanz-k")
+    r = client.post("/ai/subq/v1/responses", headers={"Authorization": "Bearer abgelaufen", "X-API-KEY": "instanz-k",
+                                                       "X-Confirm-Api-Billing": "true"}, json={"input": "x"})
+    assert r.status_code == 401 and subq.anfragen == []

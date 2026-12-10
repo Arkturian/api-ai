@@ -39,6 +39,10 @@ def anmeldung(authorization: Optional[str], x_api_key: Optional[str]) -> Tuple[O
             return None, "permission_missing"
         name = bv.name_aus_claims(claims)
         return (name, "") if name else (None, "unauthorized")
+    if (authorization or "").strip():
+        # Ungueltiges oder abgelaufenes JWT: kein Rueckfall auf einen mitgeschickten Schluessel
+        # (Cloud-Security 2006fd91), sonst kaeme ein Agent ohne gueltige Kennung ueber den des MCP durch.
+        return None, "unauthorized"
     if x_api_key:
         try:
             return ag.betreiber_oder_instanz(x_api_key), ""
