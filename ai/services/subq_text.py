@@ -70,14 +70,41 @@ def schluessel() -> Optional[str]:
     return (os.getenv(KEY_ENV) or "").strip() or None
 
 
-def deckel_usd() -> Optional[float]:
-    """Gueltiger Monatsdeckel in USD oder None (aus)."""
-    roh = (os.getenv(DECKEL_ENV) or "").strip()
+DECKEL_CONFIG = "subq.monatsgrenze_eur"   # Config-API #6129 (Kern 7, p3 3), Zahl als Text
+
+
+def _als_eur(roh: Any) -> Optional[float]:
+    if isinstance(roh, bool):
+        return None
     try:
-        eur = float(roh) if roh else VORGABE_DECKEL_EUR
+        eur = float(str(roh).strip())
     except ValueError:
         return None
-    return eur * EUR_USD if math.isfinite(eur) and eur > 0 else None
+    return eur if math.isfinite(eur) and eur > 0 else None
+
+
+def deckel_usd() -> Optional[float]:
+    """Gueltiger Monatsdeckel in USD oder None (aus).
+
+    Reihenfolge: Schnappschuss der Config-API (`subq.monatsgrenze_eur`), dann die
+    Umgebung (`SUBQ_MONTHLY_BUDGET_EUR`), dann die Vorgabe. Ein ungueltiger Wert
+    an der ersten vorhandenen Stelle heisst aus, nie offen."""
+    from ai.services import config_schnappschuss as cs
+    roh = cs.wert(DECKEL_CONFIG)
+    if roh is None:
+        roh = (os.getenv(DECKEL_ENV) or "").strip() or VORGABE_DECKEL_EUR
+    eur = _als_eur(roh)
+    if eur is None:
+        logger.error("subq: Monatsdeckel %r ungueltig, Weg aus", roh)
+        return None
+    return eur * EUR_USD
+
+
+def deckel_herkunft() -> str:
+    from ai.services import config_schnappschuss as cs
+    if cs.wert(DECKEL_CONFIG) is not None:
+        return "config"
+    return "umgebung" if (os.getenv(DECKEL_ENV) or "").strip() else "vorgabe"
 
 
 def _jetzt() -> datetime:
@@ -308,6 +335,7 @@ def stand() -> dict:
     return {"modell": VORGABE_MODELL, "modelle": sorted(PREISE), "schluessel": bool(schluessel()),
             "deckel_usd": round(deckel, 4) if deckel else None,
             "deckel_eur": round(deckel / EUR_USD, 2) if deckel else None,
+            "deckel_herkunft": deckel_herkunft(),
             "monat_usd": round(float(d.get("usd") or 0), 6), "monat_anfragen": int(d.get("anfragen") or 0),
             "monat_erfolg": int(d.get("erfolg") or 0), "monat_fehler": int(d.get("fehler") or 0),
             "letzter_erfolg": d.get("letzter_erfolg"), "resets_at": _naechster_monat(jetzt),

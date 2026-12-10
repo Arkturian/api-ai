@@ -164,3 +164,31 @@ def test_zeitueberschreitung_behaelt_reservierung(subq, client):
     stand = client.get("/ai/subq/cost-status").json()
     assert stand["monat_usd"] == pytest.approx(sq.hoechstbetrag("subq-savant-1.4", len("Fasse zusammen"), 1000), abs=1e-6)
     assert stand["monat_usd"] > 0 and stand["monat_fehler"] == 1
+
+
+# --- #6129: Deckel aus der Config-API ------------------------------------------
+
+@pytest.mark.parametrize("config,env,erwartet_eur,herkunft", [
+    ("3", "10", 3.0, "config"),
+    (None, "5", 5.0, "umgebung"),
+    (None, None, 10.0, "vorgabe"),
+])
+def test_deckel_quelle(subq, monkeypatch, config, env, erwartet_eur, herkunft):
+    from ai.services import config_schnappschuss as cs
+    monkeypatch.setattr(cs, "wert", lambda k, ersatz=None: config if k == "subq.monatsgrenze_eur" else ersatz)
+    if env is None:
+        monkeypatch.delenv("SUBQ_MONTHLY_BUDGET_EUR", raising=False)
+    else:
+        monkeypatch.setenv("SUBQ_MONTHLY_BUDGET_EUR", env)
+    assert sq.deckel_usd() == pytest.approx(erwartet_eur * sq.EUR_USD)
+    assert sq.stand()["deckel_eur"] == erwartet_eur and sq.stand()["deckel_herkunft"] == herkunft
+
+
+@pytest.mark.parametrize("roh", ["0", "-1", "drei", True, [3]])
+def test_deckel_aus_config_ungueltig_heisst_aus(subq, client, monkeypatch, roh):
+    from ai.services import config_schnappschuss as cs
+    monkeypatch.setattr(cs, "wert", lambda k, ersatz=None: roh if k == "subq.monatsgrenze_eur" else ersatz)
+    monkeypatch.setenv("SUBQ_MONTHLY_BUDGET_EUR", "10")
+    r = _rufe(client)
+    assert r.status_code == 503 and r.json()["detail"]["error"] == "subq_deckel_ungueltig"
+    assert subq.rumpfe == []
