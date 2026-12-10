@@ -286,10 +286,11 @@ def test_leeres_claude_wird_vermerkt(client, wege):
     assert r.status_code == 429 and "claude" not in [a[0] for a in wege.aufrufe]
 
 
-def test_budget_obergrenze_vorgabe_120(client, wege):
-    """Ohne Einstellung bleibt die Obergrenze bei 120 s."""
-    assert client.post("/ai/kette", json={"prompt": "x", "budget_s": 120}).status_code == 200
-    r = client.post("/ai/kette", json={"prompt": "x", "budget_s": 121})
+def test_budget_obergrenze_vorgabe_300(client, wege):
+    """#6035: Ohne Einstellung liegt die Obergrenze bei 300 s, dem Budget des Planers
+    der project-api (vorher 120 s, 422 auf den Kundenboxen)."""
+    assert client.post("/ai/kette", json={"prompt": "x", "budget_s": 300}).status_code == 200
+    r = client.post("/ai/kette", json={"prompt": "x", "budget_s": 301})
     assert r.status_code == 422 and len(wege.aufrufe) == 1
 
 
@@ -301,7 +302,7 @@ def test_budget_obergrenze_einstellbar(client, wege, monkeypatch):
     assert client.post("/ai/kette", json={"prompt": "x", "budget_s": 301}).status_code == 422
 
 
-@pytest.mark.parametrize("wert,erwartet", [("300", 300.0), ("abc", 120.0), ("", 120.0), ("nan", 120.0),
+@pytest.mark.parametrize("wert,erwartet", [("120", 120.0), ("abc", 300.0), ("", 300.0), ("nan", 300.0),
                                            ("5", 30.0), ("5000", 600.0)])
 def test_budget_obergrenze_werte(monkeypatch, wert, erwartet):
     monkeypatch.setenv("KETTE_BUDGET_HOECHSTENS_S", wert)

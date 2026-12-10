@@ -44,7 +44,7 @@ DECKEL = {
     OPENAI_WEG: ("kette_openai", "KETTE_OPENAI_TAG_MAX", 0),
 }
 BUDGET_VORGABE_S = 30.0
-BUDGET_HOECHSTENS_S = 120.0          # Vorgabe der Obergrenze, wenn nichts gesetzt ist
+BUDGET_HOECHSTENS_S = 300.0          # Vorgabe der Obergrenze ohne Einstellung (#6035: Planer der project-api schickt 300)
 BUDGET_HOECHSTENS_ENV = "KETTE_BUDGET_HOECHSTENS_S"
 _BUDGET_GRENZEN_S = (30.0, 600.0)   # CLIs enden nach 300 s, nginx nach 600 s
 _MINDESTREST_S = 2.0
