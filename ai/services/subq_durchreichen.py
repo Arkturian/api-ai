@@ -10,7 +10,9 @@ Der Rumpf geht nach der Pruefung unveraendert an SubQ, ebenso die Antwort
 (auch als SSE-Strom). Eingegriffen wird nur an drei Stellen:
 - fehlt die Ausgabegrenze, setzt sie der Dienst (sonst ist der Hoechstbetrag offen);
 - bei Chat mit Strom fordert er die Nutzung im letzten Stueck an (`include_usage`);
-- Fehler von SubQ gehen ohne Anbietertext zurueck, nur Status und `code`.
+- Fehler von SubQ gehen ohne Anbietertext zurueck, nur Status und `code`;
+- bei Responses werden Werkzeug-Namensraeume (codex: MCP-Werkzeuge) flach gemacht
+  und in der Antwort zurueckuebersetzt (subq_namensraum, Schalter SUBQ_NAMENSRAUM_FLACH).
 """
 from __future__ import annotations
 
@@ -22,6 +24,7 @@ from typing import Any, AsyncIterator, Dict, Optional, Tuple
 import httpx
 from fastapi import HTTPException
 
+from ai.services import subq_namensraum as nr
 from ai.services import subq_text as sq
 
 logger = logging.getLogger(__name__)
@@ -155,6 +158,11 @@ def _fehler_aus_antwort(status: int, roh: bytes) -> HTTPException:
 async def senden(art: str, rumpf_roh: Any, aufrufer: Optional[str]):
     """Fuehrt den Aufruf aus. Liefert (status, json) ohne Strom bzw. (status, async-iterator) mit Strom."""
     import asyncio
+    zuordnung: nr.Zuordnung = {}
+    if art == "responses" and isinstance(rumpf_roh, dict) and nr.eingeschaltet():
+        rumpf_roh, zuordnung = nr.anfrage_flach(rumpf_roh)
+        if zuordnung:
+            logger.info("subq-durchreichen: %d Werkzeuge aus Namensraeumen flach", len(zuordnung))
     rumpf, modell, strom, hoechst = vorbereiten(art, rumpf_roh)
     key = sq.schluessel()
     if not key:
@@ -202,19 +210,29 @@ async def senden(art: str, rumpf_roh: Any, aufrufer: Optional[str]):
             _buchen(modell, r.usd, 0, 0, aufrufer, "fehler")
             if daten is None:
                 raise openai_fehler(502, "unreadable_response", "SubQ: Antwort unlesbar")
-            return 200, daten
+            return 200, nr.antwort_zurueck(daten, zuordnung)
         usd, ein, aus = nutzung_kosten(art, modell, usage)
         await asyncio.to_thread(sq.abrechnen, r, usd)
         _buchen(modell, usd, ein, aus, aufrufer, "ok")
-        return 200, daten
+        return 200, nr.antwort_zurueck(daten, zuordnung)
 
     leser = SseLeser(art)
+    umschreiber = nr.SseUmschreiber(zuordnung) if zuordnung else None
 
     async def strom_geben() -> AsyncIterator[bytes]:
         try:
             async for stueck in antwort.aiter_bytes():
                 leser.futter(stueck)
-                yield stueck
+                if umschreiber is None:
+                    yield stueck
+                    continue
+                fertig = umschreiber.futter(stueck)
+                if fertig:
+                    yield fertig
+            if umschreiber is not None:
+                rest = umschreiber.rest()
+                if rest:
+                    yield rest
         finally:
             await antwort.aclose()
             await client.aclose()

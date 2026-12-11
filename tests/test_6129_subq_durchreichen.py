@@ -3,6 +3,7 @@
 Am echten REST-Pfad; ersetzt sind nur der Transport zu SubQ und die JWT-Pruefung.
 """
 import json
+import re
 
 import httpx
 import pytest
@@ -227,3 +228,91 @@ def test_ungueltiges_jwt_kein_rueckfall_auf_schluessel(subq, client, monkeypatch
     r = client.post("/ai/subq/v1/responses", headers={"Authorization": "Bearer abgelaufen", "X-API-KEY": "instanz-k",
                                                        "X-Confirm-Api-Billing": "true"}, json={"input": "x"})
     assert r.status_code == 401 and subq.anfragen == []
+
+
+# --- Namensraeume (codex 0.177 schickt MCP-Werkzeuge als type=namespace; Cloud-worker d27cbe61, #5981/27271) ---
+
+LANG_NS = "mcp__" + "sehr_langer_server_name_" * 3
+NS_TOOLS = [
+    {"type": "function", "name": "exec_command", "parameters": {"type": "object"}},
+    {"type": "namespace", "name": "mcp__cloud", "description": "Server cloud",
+     "tools": [{"type": "function", "name": "send_message", "description": "IACP senden",
+                "parameters": {"type": "object", "properties": {"to_session": {"type": "string"}}}},
+               {"type": "function", "name": "inbox", "parameters": {"type": "object"}}]},
+    {"type": "namespace", "name": LANG_NS, "tools": [{"type": "function", "name": "werkzeug.mit.punkt",
+                                                     "parameters": {"type": "object"}}]},
+]
+NS_INPUT = [
+    {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "x"}]},
+    {"type": "function_call", "call_id": "c0", "namespace": "mcp__cloud", "name": "inbox", "arguments": "{}"},
+    {"type": "function_call_output", "call_id": "c0", "output": "leer"},
+]
+AUFRUF_FLACH = {"type": "function_call", "id": "fc1", "call_id": "c1", "name": "mcp__cloud__send_message",
+                "arguments": "{\"to_session\":\"Cloud-worker\"}", "status": "completed"}
+AUFRUF_NS = {**{k: v for k, v in AUFRUF_FLACH.items() if k != "name"},
+             "namespace": "mcp__cloud", "name": "send_message"}
+EINFACH = {"type": "function_call", "id": "fc2", "call_id": "c2", "name": "exec_command", "arguments": "{}"}
+
+
+def _ns_rumpf(**extra):
+    return {"input": NS_INPUT, "tools": NS_TOOLS,
+            "tool_choice": {"type": "function", "namespace": "mcp__cloud", "name": "send_message"}, **extra}
+
+
+def test_namensraum_hinweg_flach(subq, client, monkeypatch):
+    monkeypatch.delenv("SUBQ_NAMENSRAUM_FLACH", raising=False)
+    subq.antwort = httpx.Response(200, json={"id": "r1", "output": [], "usage": {"input_tokens": 1, "output_tokens": 1}})
+    r = client.post("/ai/subq/v1/responses", headers=GUT, json=_ns_rumpf())
+    assert r.status_code == 200
+    rumpf = subq.anfragen[0][1]
+    assert all(t["type"] == "function" for t in rumpf["tools"])
+    namen = [t["name"] for t in rumpf["tools"]]
+    assert namen[:3] == ["exec_command", "mcp__cloud__send_message", "mcp__cloud__inbox"]
+    lang = namen[3]
+    assert len(lang) <= 64 and re.match(r"^[A-Za-z0-9_-]+$", lang)
+    gesendet = rumpf["tools"][1]
+    assert gesendet["description"] == "IACP senden" and gesendet["parameters"] == NS_TOOLS[1]["tools"][0]["parameters"]
+    assert rumpf["input"][1] == {"type": "function_call", "call_id": "c0", "name": "mcp__cloud__inbox", "arguments": "{}"}
+    assert rumpf["input"][2] == NS_INPUT[2]
+    assert rumpf["tool_choice"] == {"type": "function", "name": "mcp__cloud__send_message"}
+
+
+def test_namensraum_rueckweg_ohne_strom(subq, client):
+    subq.antwort = httpx.Response(200, json={"id": "r1", "output": [AUFRUF_FLACH, EINFACH],
+                                             "usage": {"input_tokens": 10, "output_tokens": 5}})
+    r = client.post("/ai/subq/v1/responses", headers=GUT, json=_ns_rumpf())
+    assert r.status_code == 200
+    assert r.json()["output"] == [AUFRUF_NS, EINFACH]
+    assert _buch(subq.tmp)[0]["tokens_ein"] == 10
+
+
+def test_namensraum_rueckweg_strom(subq, client):
+    delta = {"type": "response.function_call_arguments.delta", "item_id": "fc1", "delta": "{}"}
+    text = {"type": "response.output_text.delta", "delta": "Hal"}
+    strom = _sse(
+        {"type": "response.output_item.added", "output_index": 0, "item": {**AUFRUF_FLACH, "arguments": ""}},
+        delta, text,
+        {"type": "response.output_item.done", "output_index": 0, "item": AUFRUF_FLACH},
+        {"type": "response.completed", "response": {"id": "r1", "output": [AUFRUF_FLACH, EINFACH],
+                                                    "usage": {"input_tokens": 500, "output_tokens": 700}}},
+        done=False)
+    subq.antwort = httpx.Response(200, content=strom, headers={"content-type": "text/event-stream"})
+    with client.stream("POST", "/ai/subq/v1/responses", headers=GUT, json=_ns_rumpf(stream=True)) as r:
+        roh = b"".join(r.iter_raw())
+    bloecke = [b for b in roh.split(b"\n\n") if b]
+    ereignisse = [json.loads(b[len(b"data: "):]) for b in bloecke]
+    assert ereignisse[0]["item"] == {**AUFRUF_NS, "arguments": ""}
+    assert bloecke[1] == b"data: " + json.dumps(delta).encode() and bloecke[2] == b"data: " + json.dumps(text).encode()
+    assert ereignisse[3]["item"] == AUFRUF_NS
+    assert ereignisse[4]["response"]["output"] == [AUFRUF_NS, EINFACH]
+    assert _stand()["monat_usd"] == pytest.approx((500 * 0.10 + 700 * 0.50) / 1e6, abs=1e-6)
+
+
+def test_namensraum_schalter_aus_unveraendert(subq, client, monkeypatch):
+    monkeypatch.setenv("SUBQ_NAMENSRAUM_FLACH", "aus")
+    subq.antwort = httpx.Response(200, json={"id": "r1", "output": [AUFRUF_FLACH],
+                                             "usage": {"input_tokens": 1, "output_tokens": 1}})
+    r = client.post("/ai/subq/v1/responses", headers=GUT, json=_ns_rumpf())
+    rumpf = subq.anfragen[0][1]
+    assert rumpf["tools"] == NS_TOOLS and rumpf["input"] == NS_INPUT
+    assert r.json()["output"] == [AUFRUF_FLACH]
