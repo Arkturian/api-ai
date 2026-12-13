@@ -16,7 +16,9 @@ Dazu im Cutover-Drop-in: `CLI_HOME=/var/lib/api-ai`, `HOME=/var/lib/api-ai`
 Laufzeit-Dateien, die der Prozess selbst liest (nicht systemd): beim Cutover
 auf `root:apiai 0640` stellen, sonst sperrt der jeweilige Weg (fail-closed).
 - `/etc/api-ai/google-ultra.env` (#2867, Gemini-Schluessel fuer das
-  Ultra-Guthaben, bis 13.12.2026; danach loeschen). Ohne Leserecht: 503.
+  Ultra-Guthaben): am 13.12.2026 geloescht, samt Schluessel und Abrechnung
+  des Projekts (#3150). Ohne die Datei: 503. Wieder freischalten braucht
+  Alex' Auftrag, einen neuen Schluessel und ein neues `GOOGLE_ULTRA_BIS`.
 
 Verzeichnisse, in die der Prozess schreibt: beim Cutover `apiai:apiai 0700`.
 - `/var/lib/api-ai/agentos_jwt` (#3155, Widerrufsstand von agentos_jwt).
