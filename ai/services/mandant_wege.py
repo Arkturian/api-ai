@@ -8,7 +8,8 @@ der cloud-api (ai/services/dienstweg.py).
 Auf dem Kern laeuft fuer Kunden heute nur der Schluesselweg von /ai/verarbeitung
 (eigene Pruefung dort, ebenso /ai/jev und /ai/decisions ueber urteil_pruefen) und
 der Pool-Weg: `weg: pool` heisst, der Mandant gehoert zum Pool des Kontoregisters
-und darf die Wege des Betreibers nutzen (edera, p3; Cloud 27.11.). Dann gilt ein
+und darf die Wege des Betreibers nutzen (edera, p3; Cloud 27.11.), aber nur in einem
+Pool aus `betreiber_pools()` (#6584), sonst 403 `pool_ohne_betreiberweg`. Dann gilt ein
 Tagesdeckel je Mandant und Dienst (MANDANT_POOL_TAG, Vorgabe bild 50, video 10,
 sonst 200 Aufrufe). Fuer alle anderen Wege gibt es auf dem Kern noch nichts mit
 dem Schluessel des Kunden: Abo- und lokale Wege laufen auf seinen Rechnern
@@ -27,6 +28,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
@@ -89,6 +91,61 @@ def _vermerken(zeile: dict) -> None:
         logger.warning("mandant_wege: Vermerk nicht geschrieben (%s)", type(e).__name__)
 
 
+#: #6584: Nur diese Pools des Kontoregisters tragen die Wege des Betreibers (Flow, Captcha,
+#: Abos). Ein anderer Pool (z. B. `martin`, nur das eigene Konto eines Menschen) bekommt
+#: 403 `pool_ohne_betreiberweg`. Quelle: Config-API `ki.betreiber_pools`, dann die Umgebung
+#: MANDANT_POOL_BETREIBER (Komma-Liste), dann die Vorgabe. Ungueltig heisst: keiner.
+BETREIBER_POOLS_CONFIG = "ki.betreiber_pools"
+BETREIBER_POOLS_ENV = "MANDANT_POOL_BETREIBER"
+BETREIBER_POOLS_VORGABE = ("alle",)
+_POOL_NAME = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+
+
+def _pools_lesen(roh) -> Optional[tuple]:
+    if isinstance(roh, str):
+        teile = [t.strip().lower() for t in roh.split(",")]
+    elif isinstance(roh, (list, tuple)):
+        teile = [str(t).strip().lower() for t in roh]
+    else:
+        return None
+    teile = [t for t in teile if t]
+    if not teile or not all(_POOL_NAME.fullmatch(t) for t in teile):
+        return None
+    return tuple(dict.fromkeys(teile))
+
+
+def betreiber_pools() -> tuple:
+    """Pools, deren Mitglieder die Wege des Betreibers nutzen duerfen (fail-closed: leer)."""
+    from ai.services import config_schnappschuss as cs
+    roh = cs.wert(BETREIBER_POOLS_CONFIG)
+    if roh is None:
+        roh = (os.getenv(BETREIBER_POOLS_ENV) or "").strip() or None
+    if roh is None:
+        return BETREIBER_POOLS_VORGABE
+    pools = _pools_lesen(roh)
+    if pools is None:
+        logger.error("mandant_wege: Betreiber-Pools %r ungueltig, kein Pool traegt Betreiberwege", roh)
+        return ()
+    return pools
+
+
+def betreiber_pools_herkunft() -> str:
+    from ai.services import config_schnappschuss as cs
+    if cs.wert(BETREIBER_POOLS_CONFIG) is not None:
+        return "config"
+    return "umgebung" if (os.getenv(BETREIBER_POOLS_ENV) or "").strip() else "vorgabe"
+
+
+def pool_sperre(w, mandant: str, dienst: str) -> Optional[HTTPException]:
+    """#6584: None, wenn der Pool-Weg `w` die Wege des Betreibers nutzen darf, sonst 403."""
+    if w.pool and w.pool in betreiber_pools():
+        return None
+    return HTTPException(status_code=403, detail={
+        "error": "dienstweg_nicht_nutzbar", "grund": "pool_ohne_betreiberweg", "mandant": mandant,
+        "dienst": dienst, "weg": "pool", "pool": w.pool,
+        "hint": "Dieser Pool traegt keine Wege des Betreibers. Es laeuft kein Weg des Betreibers."})
+
+
 POOL_DECKEL_VORGABE = {"bild": 50, "video": 10}
 POOL_DECKEL_SONST = 200
 
@@ -141,6 +198,9 @@ async def urteil(pfad: str, mandant: str, mensch: Optional[str]) -> Optional[HTT
     except HTTPException as e:
         return e
     if w.weg == "pool":
+        sperre = pool_sperre(w, mandant, dienst)
+        if sperre is not None:
+            return sperre
         grenze = pool_deckel(dienst)
         n = _zaehlen(mandant, dienst)
         if n > grenze:

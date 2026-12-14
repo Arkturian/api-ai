@@ -154,6 +154,19 @@ def test_pool_mandant_nimmt_die_einstellung_der_instanz(client, wege, register):
     assert r.json()["anbieter"] == "hydrogen" and wege == ["agy"]
 
 
+@pytest.mark.parametrize("pool", ["martin", None])
+def test_fremder_pool_nimmt_nie_die_einstellung_der_instanz(client, wege, register, monkeypatch, tmp_path, pool):
+    """#6584: Ein Pool ohne Konten des Betreibers (z. B. `martin`) laeuft nie ueber KI_VERARBEITUNG."""
+    from ai.services import dienstweg
+    monkeypatch.setenv("AGENTOS_CONFIG_DATEI", str(tmp_path / "fehlt.json"))
+    monkeypatch.delenv("MANDANT_POOL_BETREIBER", raising=False)
+    register["weg"] = dienstweg.Weg(weg="pool", anbieter=None, modell=None, zugang=None, tresor_verweis=None,
+                                    quelle="mandant", pool=pool)
+    r = _post(client, "Bearer lesser")
+    d = r.json()["detail"]
+    assert r.status_code == 403 and d["grund"] == "pool_ohne_betreiberweg" and d["pool"] == pool and wege == []
+
+
 def test_kunde_ohne_dienstausweis_kein_konto(client, wege, umgebung, register):
     register["weg"] = _weg(modell="gpt-5.4-mini")
     _zuweisen(umgebung, "lesser", {"deckel": {"tag_usd": 1, "monat_usd": 5}})

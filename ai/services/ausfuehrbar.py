@@ -47,7 +47,7 @@ def ausfuehrbar(dienst: str) -> Optional[dict]:
     wege = []
     for weg in WEGARTEN:
         if weg == "pool":
-            eintrag = {"weg": "pool", "status": "ausfuehrbar"}
+            eintrag = {"weg": "pool", "status": "ausfuehrbar", "pools": list(mandant_wege.betreiber_pools())}
             if not ueber_verarbeitung:
                 eintrag["deckel_tag"] = mandant_wege.pool_deckel(dienst)
             wege.append(eintrag)

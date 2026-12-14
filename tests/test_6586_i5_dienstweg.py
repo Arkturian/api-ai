@@ -134,9 +134,13 @@ def kern(monkeypatch, tmp_path):
     monkeypatch.setenv("MANDANT_WEGE_DIR", str(tmp_path / "mw"))
     monkeypatch.setenv("KOSTENBUCH_DIR", str(tmp_path / "kb"))
     monkeypatch.setenv("AUFRUFER_LOG_DIR", str(tmp_path / "auf"))
+    monkeypatch.setenv("AGENTOS_CONFIG_DATEI", str(tmp_path / "kein-schnappschuss.json"))
+    monkeypatch.delenv("MANDANT_POOL_BETREIBER", raising=False)
     tokens = {"Bearer edera": {"sub": "SaulGoodman", "type": "agent", "tenant": "edera"},
               "Bearer ark": {"sub": "Cloud", "type": "agent", "tenant": "arkturian"},
               "Bearer pool": {"sub": "SaulGoodman", "type": "agent", "tenant": "pooltest"},
+              "Bearer fremdpool": {"sub": "AnneUndMarie", "type": "agent", "tenant": "fremdpool"},
+              "Bearer namenlos": {"sub": "AnneUndMarie", "type": "agent", "tenant": "namenlos"},
               "Bearer lesser-dienst": {"sub": "service:conversation-api-lesser", "type": "service",
                                        "tenant": "lesser"}}
     monkeypatch.setattr(jwt_pruefung, "claims_oder_none", lambda a: tokens.get(a))
@@ -150,6 +154,9 @@ def kern(monkeypatch, tmp_path):
         if mandant == "pooltest":
             return dienstweg.Weg(weg="pool", anbieter=None, modell=None, zugang=None, tresor_verweis=None,
                                  quelle="mandant", pool="alle")
+        if mandant in ("fremdpool", "namenlos"):
+            return dienstweg.Weg(weg="pool", anbieter=None, modell=None, zugang=None, tresor_verweis=None,
+                                 quelle="mensch", pool="martin" if mandant == "fremdpool" else None)
         raise dienstweg.nicht_nutzbar("kein_dienstweg", mandant, dienst)
     monkeypatch.setattr(dienstweg, "aufloesen", aufloesen)
     return gerufen
@@ -266,3 +273,43 @@ def test_ohne_schluessel_bleibt_grund(cloud):
     with pytest.raises(HTTPException) as e:
         _aufloesen("lesser", "conversation")
     assert e.value.status_code == 403 and e.value.detail["grund"] == "ohne_schluessel"
+
+
+@pytest.mark.parametrize("token,pool", [("Bearer fremdpool", "martin"), ("Bearer namenlos", None)])
+def test_fremder_pool_bekommt_keine_wege_des_betreibers(kern, monkeypatch, tmp_path, token, pool):
+    """#6584: Nur Pools mit Konten des Betreibers (Vorgabe `alle`) laufen ueber Flow & Co.
+    Ein Pool wie `martin` (nur Martins eigenes Konto) oder ein Pool ohne Namen: 403."""
+    monkeypatch.setenv("MANDANT_WEGE", "an")
+    r = _flow(TestClient(main.app), token)
+    d = r.json()["detail"]
+    assert r.status_code == 403 and d["error"] == "dienstweg_nicht_nutzbar"
+    assert d["grund"] == "pool_ohne_betreiberweg" and d["pool"] == pool and d["dienst"] == "bild"
+    v = _vermerke(tmp_path)
+    assert v[-1]["status"] == 403 and v[-1]["grund"] == "pool_ohne_betreiberweg"
+    assert not (tmp_path / "mw" / "zaehler").exists()          # zaehlt nicht auf dem Deckel
+
+
+def test_fremder_pool_mit_freigabe_in_der_umgebung(kern, monkeypatch):
+    monkeypatch.setenv("MANDANT_WEGE", "an")
+    monkeypatch.setenv("MANDANT_POOL_BETREIBER", "alle, martin")
+    assert _flow(TestClient(main.app), "Bearer fremdpool").status_code == 404     # durch bis zum Routing
+
+
+def test_betreiber_pools_quellen(monkeypatch, tmp_path):
+    datei = tmp_path / "schnappschuss-api-ai.json"
+    monkeypatch.setenv("AGENTOS_CONFIG_DATEI", str(datei))
+    monkeypatch.delenv("MANDANT_POOL_BETREIBER", raising=False)
+    assert mandant_wege.betreiber_pools() == ("alle",) and mandant_wege.betreiber_pools_herkunft() == "vorgabe"
+    monkeypatch.setenv("MANDANT_POOL_BETREIBER", "alle,team")
+    assert mandant_wege.betreiber_pools() == ("alle", "team") and mandant_wege.betreiber_pools_herkunft() == "umgebung"
+    datei.write_text(json.dumps({"format": 1, "dienst": "api-ai", "werte": {"ki.betreiber_pools": ["alle"]}}))
+    assert mandant_wege.betreiber_pools() == ("alle",) and mandant_wege.betreiber_pools_herkunft() == "config"
+
+
+@pytest.mark.parametrize("roh", ["", " , ", "alle;rm", "Alle Leute", "[]"])
+def test_betreiber_pools_ungueltig_heisst_keiner(monkeypatch, tmp_path, roh):
+    datei = tmp_path / "schnappschuss-api-ai.json"
+    monkeypatch.setenv("AGENTOS_CONFIG_DATEI", str(datei))
+    wert = [] if roh == "[]" else roh
+    datei.write_text(json.dumps({"format": 1, "dienst": "api-ai", "werte": {"ki.betreiber_pools": wert}}))
+    assert mandant_wege.betreiber_pools() == ()

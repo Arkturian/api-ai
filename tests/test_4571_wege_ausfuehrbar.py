@@ -27,7 +27,7 @@ def test_bild_nur_pool_mit_deckel(client):
     assert r.status_code == 200, r.text
     w = _wege(r.json())
     assert r.json()["dienst"] == "bild"
-    assert w["pool"] == {"weg": "pool", "status": "ausfuehrbar", "deckel_tag": 50}
+    assert w["pool"] == {"weg": "pool", "status": "ausfuehrbar", "pools": ["alle"], "deckel_tag": 50}
     for weg in ("api", "abo", "lokal", "knoten"):
         assert w[weg] == {"weg": weg, "status": "nicht_ausfuehrbar", "grund": "weg_nicht_auf_dem_kern"}
 
@@ -38,7 +38,7 @@ def test_conversation_api_nur_mit_kundenanbieter(client):
     assert r.status_code == 200, r.text
     w = _wege(r.json())
     assert w["api"]["status"] == "ausfuehrbar" and w["api"]["anbieter"] == ["openai"]
-    assert w["pool"] == {"weg": "pool", "status": "ausfuehrbar"}
+    assert w["pool"] == {"weg": "pool", "status": "ausfuehrbar", "pools": ["alle"]}
     assert w["abo"]["grund"] == "weg_nicht_auf_dem_kern"
 
 
