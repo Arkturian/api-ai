@@ -276,7 +276,7 @@ async def mandant_weg(mandant: str, dienst: str, mensch: Optional[str]) -> Optio
     if w.weg == "pool":
         # Mandant im Pool des Kontoregisters (edera, p3; Cloud 27.11.): es gilt die
         # Einstellung der Instanz (KI_VERARBEITUNG), also die Abos des Betreibers.
-        # #6584: nur fuer Pools, die Wege des Betreibers tragen.
+        # #6584: nur fuer Pools, die Wege des Betreibers tragen (ohne Pfad: nur Dienst-Umfaenge).
         from ai.services import mandant_wege
         sperre = mandant_wege.pool_sperre(w, mandant, dienst)
         if sperre is not None:

@@ -9,9 +9,10 @@ Auf dem Kern laeuft fuer Kunden heute nur der Schluesselweg von /ai/verarbeitung
 (eigene Pruefung dort, ebenso /ai/jev und /ai/decisions ueber urteil_pruefen) und
 der Pool-Weg: `weg: pool` heisst, der Mandant gehoert zum Pool des Kontoregisters
 und darf die Wege des Betreibers nutzen (edera, p3; Cloud 27.11.), aber nur in einem
-Pool aus `betreiber_pools()` (#6584), sonst 403 `pool_ohne_betreiberweg`. Dann gilt ein
-Tagesdeckel je Mandant und Dienst (MANDANT_POOL_TAG, Vorgabe bild 50, video 10,
-sonst 200 Aufrufe). Fuer alle anderen Wege gibt es auf dem Kern noch nichts mit
+Pool aus `betreiber_freigaben()` (#6584), sonst 403 `pool_ohne_betreiberweg`; traegt der
+Pool nur einen Umfang (`bilder=/ai/genimage/flow`), gilt er nur dafuer, sonst 403
+`pool_dienst_nicht_freigegeben`. Dann gilt ein Tagesdeckel je Mandant und Dienst
+(MANDANT_POOL_TAG, Vorgabe bild 50, video 10, sonst 200 Aufrufe; `<pool>:<dienst>` zuerst). Fuer alle anderen Wege gibt es auf dem Kern noch nichts mit
 dem Schluessel des Kunden: Abo- und lokale Wege laufen auf seinen Rechnern
 (Knotenweg folgt). Die Antwort nennt den Grund, es laeuft nie ein Weg des Betreibers.
 
@@ -95,38 +96,65 @@ def _vermerken(zeile: dict) -> None:
 #: Abos). Ein anderer Pool (z. B. `martin`, nur das eigene Konto eines Menschen) bekommt
 #: 403 `pool_ohne_betreiberweg`. Quelle: Config-API `ki.betreiber_pools`, dann die Umgebung
 #: MANDANT_POOL_BETREIBER (Komma-Liste), dann die Vorgabe. Ungueltig heisst: keiner.
+#: Ein Eintrag `name` traegt alle Dienste, `name=umfang+umfang` nur diese: ein Dienst
+#: (`bild`) oder ein Pfad unter /ai/ (`/ai/genimage/flow`). Beispiel (Alex 14.12., Martin nur
+#: Flow-Bilder): `alle, bilder=/ai/genimage/flow`. Sonst 403 `pool_dienst_nicht_freigegeben`.
 BETREIBER_POOLS_CONFIG = "ki.betreiber_pools"
 BETREIBER_POOLS_ENV = "MANDANT_POOL_BETREIBER"
 BETREIBER_POOLS_VORGABE = ("alle",)
 _POOL_NAME = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 
 
-def _pools_lesen(roh) -> Optional[tuple]:
+_PFAD_UMFANG = re.compile(r"^/ai/[a-z0-9_-]+(/[a-z0-9_-]+)*$")
+
+
+def _umfang_gueltig(u: str) -> bool:
+    from ai.services import dienstweg
+    return u in dienstweg.DIENSTE or bool(_PFAD_UMFANG.fullmatch(u))
+
+
+def _freigaben_lesen(roh) -> Optional[dict]:
+    """{pool: None (alle Dienste) | (umfang, ...)}; None, wenn leer oder ein Eintrag ungueltig ist."""
     if isinstance(roh, str):
         teile = [t.strip().lower() for t in roh.split(",")]
     elif isinstance(roh, (list, tuple)):
         teile = [str(t).strip().lower() for t in roh]
     else:
         return None
-    teile = [t for t in teile if t]
-    if not teile or not all(_POOL_NAME.fullmatch(t) for t in teile):
-        return None
-    return tuple(dict.fromkeys(teile))
+    aus: dict = {}
+    for t in (t for t in teile if t):
+        name, gleich, rest = (x.strip() for x in t.partition("="))
+        if not _POOL_NAME.fullmatch(name) or name in aus:
+            return None
+        if not gleich:
+            aus[name] = None
+            continue
+        umfang = [u.strip() for u in rest.split("+")]
+        if not umfang or not all(_umfang_gueltig(u) for u in umfang):
+            return None
+        aus[name] = tuple(dict.fromkeys(umfang))
+    return aus or None
 
 
-def betreiber_pools() -> tuple:
-    """Pools, deren Mitglieder die Wege des Betreibers nutzen duerfen (fail-closed: leer)."""
+def betreiber_freigaben() -> dict:
+    """Pools, deren Mitglieder die Wege des Betreibers nutzen duerfen, je mit Umfang (None = alle Dienste).
+    Fail-closed: ein ungueltiger Wert heisst kein Pool."""
     from ai.services import config_schnappschuss as cs
     roh = cs.wert(BETREIBER_POOLS_CONFIG)
     if roh is None:
         roh = (os.getenv(BETREIBER_POOLS_ENV) or "").strip() or None
     if roh is None:
-        return BETREIBER_POOLS_VORGABE
-    pools = _pools_lesen(roh)
-    if pools is None:
+        return {p: None for p in BETREIBER_POOLS_VORGABE}
+    freigaben = _freigaben_lesen(roh)
+    if freigaben is None:
         logger.error("mandant_wege: Betreiber-Pools %r ungueltig, kein Pool traegt Betreiberwege", roh)
-        return ()
-    return pools
+        return {}
+    return freigaben
+
+
+def betreiber_pools() -> tuple:
+    """Namen der Pools aus `betreiber_freigaben()` (fail-closed: leer)."""
+    return tuple(betreiber_freigaben())
 
 
 def betreiber_pools_herkunft() -> str:
@@ -136,22 +164,39 @@ def betreiber_pools_herkunft() -> str:
     return "umgebung" if (os.getenv(BETREIBER_POOLS_ENV) or "").strip() else "vorgabe"
 
 
-def pool_sperre(w, mandant: str, dienst: str) -> Optional[HTTPException]:
-    """#6584: None, wenn der Pool-Weg `w` die Wege des Betreibers nutzen darf, sonst 403."""
-    if w.pool and w.pool in betreiber_pools():
+def umfang_deckt(umfang: Optional[tuple], dienst: str, pfad: Optional[str] = None) -> bool:
+    """None deckt alles; sonst der Dienst selbst oder ein Pfad-Umfang, unter dem `pfad` liegt."""
+    if umfang is None:
+        return True
+    return any(u == dienst or (u.startswith("/") and pfad is not None and _unter(pfad, u)) for u in umfang)
+
+
+def pool_sperre(w, mandant: str, dienst: str, pfad: Optional[str] = None) -> Optional[HTTPException]:
+    """#6584: None, wenn der Pool-Weg `w` fuer diesen Dienst (bzw. Pfad) die Wege des Betreibers nutzen darf,
+    sonst 403. Ohne `pfad` (z. B. /ai/verarbeitung) zaehlen nur Dienst-Umfaenge."""
+    freigaben = betreiber_freigaben()
+    if not w.pool or w.pool not in freigaben:
+        return HTTPException(status_code=403, detail={
+            "error": "dienstweg_nicht_nutzbar", "grund": "pool_ohne_betreiberweg", "mandant": mandant,
+            "dienst": dienst, "weg": "pool", "pool": w.pool,
+            "hint": "Dieser Pool traegt keine Wege des Betreibers. Es laeuft kein Weg des Betreibers."})
+    umfang = freigaben[w.pool]
+    if umfang_deckt(umfang, dienst, pfad):
         return None
     return HTTPException(status_code=403, detail={
-        "error": "dienstweg_nicht_nutzbar", "grund": "pool_ohne_betreiberweg", "mandant": mandant,
-        "dienst": dienst, "weg": "pool", "pool": w.pool,
-        "hint": "Dieser Pool traegt keine Wege des Betreibers. Es laeuft kein Weg des Betreibers."})
+        "error": "dienstweg_nicht_nutzbar", "grund": "pool_dienst_nicht_freigegeben", "mandant": mandant,
+        "dienst": dienst, "weg": "pool", "pool": w.pool, "umfang": list(umfang),
+        "hint": "Dieser Pool traegt die Wege des Betreibers nur fuer den genannten Umfang. "
+                "Es laeuft kein Weg des Betreibers."})
 
 
 POOL_DECKEL_VORGABE = {"bild": 50, "video": 10}
 POOL_DECKEL_SONST = 200
 
 
-def pool_deckel(dienst: str) -> int:
-    """Tagesdeckel je Mandant und Dienst auf dem Pool-Weg (MANDANT_POOL_TAG als JSON, z. B. {"bild": 50})."""
+def pool_deckel(dienst: str, pool: Optional[str] = None) -> int:
+    """Tagesdeckel je Mandant und Dienst auf dem Pool-Weg (MANDANT_POOL_TAG als JSON, z. B. {"bild": 50}).
+    Ein Schluessel `<pool>:<dienst>` (z. B. {"bilder:bild": 12}) gilt fuer diesen Pool vor dem Dienst."""
     werte = dict(POOL_DECKEL_VORGABE)
     roh = (os.getenv("MANDANT_POOL_TAG") or "").strip()
     if roh:
@@ -161,6 +206,8 @@ def pool_deckel(dienst: str) -> int:
                 werte.update({str(k): int(v) for k, v in d.items() if int(v) >= 0})
         except (ValueError, TypeError):
             logger.warning("mandant_wege: MANDANT_POOL_TAG ungueltig, Vorgabe gilt")
+    if pool and f"{pool}:{dienst}" in werte:
+        return int(werte[f"{pool}:{dienst}"])
     return int(werte.get(dienst, werte.get("sonst", POOL_DECKEL_SONST)))
 
 
@@ -198,10 +245,10 @@ async def urteil(pfad: str, mandant: str, mensch: Optional[str]) -> Optional[HTT
     except HTTPException as e:
         return e
     if w.weg == "pool":
-        sperre = pool_sperre(w, mandant, dienst)
+        sperre = pool_sperre(w, mandant, dienst, pfad)
         if sperre is not None:
             return sperre
-        grenze = pool_deckel(dienst)
+        grenze = pool_deckel(dienst, w.pool)
         n = _zaehlen(mandant, dienst)
         if n > grenze:
             return HTTPException(status_code=429, detail={

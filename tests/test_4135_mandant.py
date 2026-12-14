@@ -650,3 +650,15 @@ def test_verarbeitung_stand_nennt_den_eigenen_mandanten(client, monkeypatch):
     assert client.get("/ai/verarbeitung/stand", headers=k).json()["betreiber"]["mandant"] == "p3"
     monkeypatch.delenv(v.ENV)
     assert client.get("/ai/verarbeitung/stand", headers=k).json()["betreiber"]["mandant"] == "p3"
+
+
+def test_pool_mit_pfad_umfang_nimmt_nie_die_einstellung_der_instanz(client, wege, register, monkeypatch, tmp_path):
+    """#6584: `bilder=/ai/genimage/flow` gilt nie fuer /ai/verarbeitung (dort gibt es keinen Pfad-Umfang)."""
+    from ai.services import dienstweg
+    monkeypatch.setenv("AGENTOS_CONFIG_DATEI", str(tmp_path / "fehlt.json"))
+    monkeypatch.setenv("MANDANT_POOL_BETREIBER", "alle, bilder=/ai/genimage/flow")
+    register["weg"] = dienstweg.Weg(weg="pool", anbieter=None, modell=None, zugang=None, tresor_verweis=None,
+                                    quelle="mandant", pool="bilder")
+    r = _post(client, "Bearer lesser")
+    d = r.json()["detail"]
+    assert r.status_code == 403 and d["grund"] == "pool_dienst_nicht_freigegeben" and wege == []

@@ -47,7 +47,17 @@ def ausfuehrbar(dienst: str) -> Optional[dict]:
     wege = []
     for weg in WEGARTEN:
         if weg == "pool":
-            eintrag = {"weg": "pool", "status": "ausfuehrbar", "pools": list(mandant_wege.betreiber_pools())}
+            # #6584: nur Pools, die diesen Dienst tragen; ein Pool mit Pfad-Umfang steht unter `umfang`
+            pools, umfang = [], {}
+            for name, u in mandant_wege.betreiber_freigaben().items():
+                if u is None or dienst in u:
+                    pools.append(name)
+                elif any(x.startswith("/") and mandant_wege.dienst_fuer(x) == dienst for x in u):
+                    pools.append(name)
+                    umfang[name] = [x for x in u if x.startswith("/") and mandant_wege.dienst_fuer(x) == dienst]
+            eintrag = {"weg": "pool", "status": "ausfuehrbar", "pools": pools}
+            if umfang:
+                eintrag["umfang"] = umfang
             if not ueber_verarbeitung:
                 eintrag["deckel_tag"] = mandant_wege.pool_deckel(dienst)
             wege.append(eintrag)

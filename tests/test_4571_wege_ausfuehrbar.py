@@ -94,3 +94,14 @@ def test_recht_begrenzt_auf_die_route(client):
 
 def test_geschwister_wege_unberuehrt(client):
     assert client.get("/ai/wege").status_code == 401
+
+
+def test_pool_mit_umfang_nur_beim_passenden_dienst(client, monkeypatch, tmp_path):
+    """#6584: `bilder=/ai/genimage/flow` steht bei bild mit Umfang, bei video gar nicht."""
+    monkeypatch.setenv("AGENTOS_CONFIG_DATEI", str(tmp_path / "fehlt.json"))
+    monkeypatch.setenv("MANDANT_POOL_BETREIBER", "alle, bilder=/ai/genimage/flow")
+    kopf = _kopf(_token(sub=CA, permissions=["ai:wege:lesen"]))
+    bild = _wege(client.get(PFAD, params={"dienst": "bild"}, headers=kopf).json())["pool"]
+    video = _wege(client.get(PFAD, params={"dienst": "video"}, headers=kopf).json())["pool"]
+    assert bild["pools"] == ["alle", "bilder"] and bild["umfang"] == {"bilder": ["/ai/genimage/flow"]}
+    assert video["pools"] == ["alle"] and "umfang" not in video

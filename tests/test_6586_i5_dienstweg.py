@@ -141,6 +141,7 @@ def kern(monkeypatch, tmp_path):
               "Bearer pool": {"sub": "SaulGoodman", "type": "agent", "tenant": "pooltest"},
               "Bearer fremdpool": {"sub": "AnneUndMarie", "type": "agent", "tenant": "fremdpool"},
               "Bearer namenlos": {"sub": "AnneUndMarie", "type": "agent", "tenant": "namenlos"},
+              "Bearer bilder": {"sub": "AnneUndMarie", "type": "agent", "tenant": "bildmandant"},
               "Bearer lesser-dienst": {"sub": "service:conversation-api-lesser", "type": "service",
                                        "tenant": "lesser"}}
     monkeypatch.setattr(jwt_pruefung, "claims_oder_none", lambda a: tokens.get(a))
@@ -157,6 +158,9 @@ def kern(monkeypatch, tmp_path):
         if mandant in ("fremdpool", "namenlos"):
             return dienstweg.Weg(weg="pool", anbieter=None, modell=None, zugang=None, tresor_verweis=None,
                                  quelle="mensch", pool="martin" if mandant == "fremdpool" else None)
+        if mandant == "bildmandant":        # jeder Dienst auf `bilder`, als haette Martin ihn selbst gesetzt
+            return dienstweg.Weg(weg="pool", anbieter=None, modell=None, zugang=None, tresor_verweis=None,
+                                 quelle="mensch", pool="bilder")
         raise dienstweg.nicht_nutzbar("kein_dienstweg", mandant, dienst)
     monkeypatch.setattr(dienstweg, "aufloesen", aufloesen)
     return gerufen
@@ -313,3 +317,73 @@ def test_betreiber_pools_ungueltig_heisst_keiner(monkeypatch, tmp_path, roh):
     wert = [] if roh == "[]" else roh
     datei.write_text(json.dumps({"format": 1, "dienst": "api-ai", "werte": {"ki.betreiber_pools": wert}}))
     assert mandant_wege.betreiber_pools() == ()
+
+
+# --- #6584 Auftrag Alex 14.12.: ein Pool traegt Betreiberwege nur fuer einen Umfang ------
+
+FLOW_PROBE = "/ai/genimage/flow/probe/i5"
+FREIGABE = "alle, bilder=/ai/genimage/flow"
+
+
+def _post(client, pfad, token):
+    return client.post(pfad, json={"prompt": "x"}, headers={"Authorization": token})
+
+
+def test_pool_mit_umfang_nur_flow_bilder_mit_deckel(kern, monkeypatch, tmp_path):
+    """Martin (Pool `bilder`, Umfang /ai/genimage/flow): Flow-Bilder bis zum eigenen Deckel, dann 429."""
+    monkeypatch.setenv("MANDANT_WEGE", "an")
+    monkeypatch.setenv("MANDANT_POOL_BETREIBER", FREIGABE)
+    monkeypatch.setenv("MANDANT_POOL_TAG", json.dumps({"bilder:bild": 2}))
+    c = TestClient(main.app)
+    assert [_post(c, FLOW_PROBE, "Bearer bilder").status_code for _ in range(2)] == [404, 404]  # durch
+    r = _post(c, FLOW_PROBE, "Bearer bilder")
+    d = r.json()["detail"]
+    assert r.status_code == 429 and d["grund"] == "pool_tagesdeckel" and d["grenze"] == 2 and d["pool"] == "bilder"
+
+
+@pytest.mark.parametrize("pfad,dienst", [(PROBE, "bild"), ("/ai/genvideo/flow/probe/i5", "video"),
+                                         ("/ai/chatgpt/probe/i5", "conversation"), ("/ai/tts/probe/i5", "tts")])
+def test_pool_mit_umfang_weist_alles_andere_ab(kern, monkeypatch, tmp_path, pfad, dienst):
+    """Bezahlte Bildwege, Video, Text, Sprache: 403, auch wenn der Mensch den Pool selbst eingetragen hat."""
+    monkeypatch.setenv("MANDANT_WEGE", "an")
+    monkeypatch.setenv("MANDANT_POOL_BETREIBER", FREIGABE)
+    r = _post(TestClient(main.app), pfad, "Bearer bilder")
+    d = r.json()["detail"]
+    assert r.status_code == 403 and d["grund"] == "pool_dienst_nicht_freigegeben" and d["dienst"] == dienst
+    assert d["pool"] == "bilder" and d["umfang"] == ["/ai/genimage/flow"]
+    assert not (tmp_path / "mw" / "zaehler").exists()
+
+
+def test_pool_mit_umfang_ohne_freigabe_bleibt_zu(kern, monkeypatch):
+    """Ohne Eintrag in der Liste (Vorgabe `alle`) bekommt `bilder` nichts: Gegenprobe zur Luecke."""
+    monkeypatch.setenv("MANDANT_WEGE", "an")
+    r = _post(TestClient(main.app), FLOW_PROBE, "Bearer bilder")
+    assert r.status_code == 403 and r.json()["detail"]["grund"] == "pool_ohne_betreiberweg"
+
+
+def test_alle_bleibt_unbeschraenkt_neben_umfang(kern, monkeypatch):
+    monkeypatch.setenv("MANDANT_WEGE", "an")
+    monkeypatch.setenv("MANDANT_POOL_BETREIBER", FREIGABE)
+    c = TestClient(main.app)
+    assert _post(c, PROBE, "Bearer pool").status_code == 404 and _post(c, FLOW_PROBE, "Bearer pool").status_code == 404
+
+
+def test_freigaben_lesen(monkeypatch, tmp_path):
+    monkeypatch.setenv("AGENTOS_CONFIG_DATEI", str(tmp_path / "fehlt.json"))
+    monkeypatch.setenv("MANDANT_POOL_BETREIBER", "alle, Bilder = /ai/genimage/flow + video")
+    assert mandant_wege.betreiber_freigaben() == {"alle": None, "bilder": ("/ai/genimage/flow", "video")}
+    assert mandant_wege.betreiber_pools() == ("alle", "bilder")
+
+
+@pytest.mark.parametrize("roh", ["bilder=", "bilder=/etc/passwd", "bilder=malen", "alle,alle",
+                                 "bilder=/ai/../x", "bilder=/ai/genimage/flow+", "=bild"])
+def test_freigaben_ungueltig_heisst_keiner(monkeypatch, tmp_path, roh):
+    monkeypatch.setenv("AGENTOS_CONFIG_DATEI", str(tmp_path / "fehlt.json"))
+    monkeypatch.setenv("MANDANT_POOL_BETREIBER", roh)
+    assert mandant_wege.betreiber_freigaben() == {} and mandant_wege.betreiber_pools() == ()
+
+
+def test_pool_deckel_je_pool(monkeypatch):
+    monkeypatch.setenv("MANDANT_POOL_TAG", json.dumps({"bilder:bild": 12}))
+    assert (mandant_wege.pool_deckel("bild", "bilder"), mandant_wege.pool_deckel("bild", "alle"),
+            mandant_wege.pool_deckel("bild")) == (12, 50, 50)
