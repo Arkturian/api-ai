@@ -195,6 +195,9 @@ Zuletzt geprobt:
 - Code-Rückweg am Kern für #6129 (d18a69f und 4817707, Namensräume im SubQ-Durchreicher), Tagesprobe 11.12.2026 über `app.prev`:
   - zurück auf d18a69f um 18:10:01Z, Health grün mit d18a69fe… um 18:10:08Z;
   - wieder vor um 18:10:12Z, Health grün mit 48177076… um 18:10:18Z, `POST /ai/subq/v1/responses` ohne Anmeldung 401, kein Traceback im Journal. Beide Schritte in einer Lücke ohne CLI-Aufrufe und narrate-Jobs.
+- Code-Rückweg am Kern für #6584 (c333e5e, Pool-Sperre), Tagesprobe 14.12.2026 über `app.prev`:
+  - zurück auf 4817707 um 06:10:42Z, Health grün mit 48177076… um 06:10:49Z;
+  - wieder vor um 06:10:57Z, Health grün mit c333e5e7… um 06:11:06Z. Danach `mandant_wege.pool_sperre` im ausgerollten Code: `alle` frei, `martin` und ohne Poolnamen 403 `pool_ohne_betreiberweg`. Beide Schritte in einer Lücke ohne CLI-Aufrufe und narrate-Jobs.
 - `VISION_LOKALE_WURZELN` auf oneal: zuletzt am 01.12.2026 mit `tmp-ai`, zurück um 06:06:17Z und wieder vor um 06:06:21Z, Health 200 (OnealServ, #4439/#4440). Davor am 30.11.2026, 11:05:29Z zurück und 11:05:33Z vor.
 - Code-Rückweg am Kern: am 30.11.2026 mit `rollback.sh` (#4441).
   - Zurück auf `api-ai-20261129-195200`, den Stand vor 326d587: Start 11:11:22Z, Health grün 11:11:57Z.
