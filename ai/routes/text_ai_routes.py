@@ -118,9 +118,12 @@ def _weg_ok(weg: str) -> None:
     ki_wege.ausgang(weg, "ok")
 
 
-def _codex_refresh_vermerken(*texte: Optional[str]) -> bool:
+def _codex_abgelehnt_pruefen(status: int, result, antwort: Optional[str] = None) -> None:
+    """#6822: Wirft den festen Fehler, wenn OpenAI den Refresh-Token abgelehnt hat."""
     from ai.services import ki_wege
-    return ki_wege.refresh_vermerken("codex", *texte)
+    e = ki_wege.refresh_ablehnung("codex", status, result.stderr, antwort)
+    if e is not None:
+        raise e
 
 
 def _cli_nicht_installiert(weg: str, text: str) -> HTTPException:
@@ -2331,7 +2334,7 @@ async def _chatgpt_einmal(
             if result.returncode != 0:
                 error_msg = result.stderr or "Unknown error from codex CLI (empty response)"
                 logger.error(f"Codex CLI error (empty stdout): {error_msg}")
-                _codex_refresh_vermerken(result.stderr)
+                _codex_abgelehnt_pruefen(500, result)
                 raise _cli_fehler("codex", 500, f"Codex CLI error: {error_msg}")
             raise HTTPException(status_code=500, detail="Codex CLI returned empty response")
 
@@ -2400,12 +2403,12 @@ async def _chatgpt_einmal(
                 )
             if upstream_error:
                 logger.error(f"Codex upstream error: {upstream_error}")
-                _codex_refresh_vermerken(result.stderr, upstream_error)
+                _codex_abgelehnt_pruefen(502, result, upstream_error)
                 raise _cli_fehler("codex", 502, f"Codex CLI upstream error: {upstream_error}")
             logger.error(f"No agent_message found in Codex output: {raw_output[:500]}")
-            if result.returncode != 0 and _codex_refresh_vermerken(result.stderr):
+            if result.returncode != 0:
                 # #6822: stdout traegt nur thread.started, der Grund steht allein in stderr.
-                raise _cli_fehler("codex", 500, f"Codex CLI error: {result.stderr}")
+                _codex_abgelehnt_pruefen(500, result)
             raise HTTPException(status_code=500, detail="No response from Codex CLI")
 
         # Track usage

@@ -66,6 +66,8 @@ _REFRESH_ABGELEHNT = re.compile(r"your refresh token (?:was already used|has exp
 _SCHON_BENUTZT = re.compile(r"your refresh token was already used", re.I)
 # So lange vor der Ablehnung darf ein anderer Lauf die Anmeldung erneuert haben (codex-Frist 300 s, reichlich).
 _RENNEN_S = 900
+# Fester Text: stderr kann alles Moegliche enthalten. „could not be refreshed“ erkennt auch die cloud-api.
+_HINT_ABGELEHNT = "CLI error: access token could not be refreshed, refresh token rejected. Please sign in again."
 # agy meldet Anmeldung und Zeitueberschreitung mit demselben Satz.
 _UNKLAR = re.compile(r"authentication failed", re.I)
 # Formen wie in cloud-api `wieder_ab` (#3128): "Resets in 42h15m28s", "reset after 9h15m42s",
@@ -163,7 +165,7 @@ def ausgang(weg: str, art: str, bis: Optional[str] = None) -> None:
     """Bucht den letzten Ausgang. Ein Fehler hier trifft nie den Aufruf."""
     if weg not in _CLI_WEGE:
         return
-    neu = {"art": art, "bis": bis, "zeit": time.time()}
+    neu = {"art": art, "bis": bis, "zeit": time.time(), "schon_benutzt": None}
     if art == "ok":
         neu["letzter_erfolg"] = datetime.now().astimezone().isoformat(timespec="seconds")
     if art in ("ok", "kontingent"):
@@ -171,18 +173,26 @@ def ausgang(weg: str, art: str, bis: Optional[str] = None) -> None:
     _ausgang_schreiben(weg, neu)
 
 
-def refresh_vermerken(weg: str, *texte: Optional[str]) -> bool:
-    """#6822: Merkt, dass der Anbieter den Refresh-Token abgelehnt hat. Aufrufen nur nach einem
-    gescheiterten Lauf. Gespeichert werden Zeitpunkte, nie der Text."""
-    if weg not in _CLI_WEGE or not any(_REFRESH_ABGELEHNT.search(t or "") for t in texte):
-        return False
+def refresh_ablehnung(weg: str, status: int, protokoll: Optional[str],
+                      antwort: Optional[str] = None) -> Optional[HTTPException]:
+    """#6822: Hat der Anbieter den Refresh-Token abgelehnt? Dann genau eine Buchung und ein fester
+    Fehler, sonst None. Aufrufen nur nach einem gescheiterten Lauf.
+
+    `protokoll` ist stderr, `antwort` der Fehler des Anbieters zum Lauf. Begleitzeilen in stderr
+    deuten die Ablehnung nicht um. Nennt aber der Anbieter selbst ein leeres Kontingent, kam der
+    Lauf an ihm an: Dann gilt die Anmeldung. Weder gespeichert noch ausgegeben wird Text der CLI."""
+    texte = [protokoll or "", antwort or ""]
+    if weg not in _CLI_WEGE or _QUOTA.search(texte[1]) or not any(_REFRESH_ABGELEHNT.search(t) for t in texte):
+        return None
     r = _ausgang_lesen(weg).get("refresh")
     jetzt = time.time()
     seit = r.get("seit") if isinstance(r, dict) else None
-    _ausgang_schreiben(weg, {"refresh": {"seit": seit or jetzt, "zuletzt": jetzt, "schon_benutzt": any(
-        _SCHON_BENUTZT.search(t or "") for t in texte)}})
+    _ausgang_schreiben(weg, {"art": "nicht_angemeldet", "bis": None, "zeit": jetzt,
+                             "schon_benutzt": any(_SCHON_BENUTZT.search(t) for t in texte),
+                             "refresh": {"seit": seit or jetzt, "zuletzt": jetzt}})
     logger.error("ki_wege: %s lehnt den Refresh-Token ab, neue Anmeldung noetig", weg)
-    return True
+    return HTTPException(status_code=status, detail={
+        "error": "cli_fehlt", "weg": weg, "resets_at": None, "grund": "refresh_abgelehnt", "hint": _HINT_ABGELEHNT})
 
 
 def anmeldung_belegt(weg: str) -> None:
@@ -196,16 +206,14 @@ def anmeldung_belegt(weg: str) -> None:
 
 
 def _verlorenes_rennen(weg: str, a: dict) -> bool:
-    """Meldete der letzte Aufruf „already used“, weil ein anderer Lauf kurz vorher erneuert hat? Nur
-    fragen, wenn der Zugriffstoken auf der Platte gilt. Andere Ablehnungen sind nie ein Rennen."""
-    r = a.get("refresh")
-    if not isinstance(r, dict) or not r.get("schon_benutzt"):
+    """Meldete der letzte gebuchte Aufruf „already used“, weil ein anderer Lauf kurz vorher erneuert
+    hat? Nur fragen, wenn der Zugriffstoken auf der Platte gilt. Andere Ablehnungen sind nie ein
+    Rennen. `schon_benutzt` gehoert zu genau dieser Buchung, jede andere loescht es."""
+    if not a.get("schon_benutzt"):
         return False
     stand = _anmeldung_mtime(weg)
     try:
-        zuletzt = float(r.get("zuletzt") or 0)
-        return (stand is not None and abs(float(a.get("zeit") or 0) - zuletzt) < 5
-                and zuletzt - _RENNEN_S < stand)
+        return stand is not None and float(a.get("zeit") or 0) - _RENNEN_S < stand
     except (TypeError, ValueError):
         return False
 
@@ -235,7 +243,7 @@ def _ausgang_schreiben(weg: str, felder: dict) -> None:
     try:
         pfad = _ausgang_pfad(weg)
         pfad.parent.mkdir(parents=True, exist_ok=True)
-        a = {k: v for k, v in {**_ausgang_lesen(weg), **felder}.items() if k != "refresh" or v}
+        a = {k: v for k, v in {**_ausgang_lesen(weg), **felder}.items() if k not in ("refresh", "schon_benutzt") or v}
         fd, tmp = tempfile.mkstemp(dir=pfad.parent, prefix=f".ki_weg_{weg}.")   # 0600
         with os.fdopen(fd, "w") as f:
             json.dump(a, f)

@@ -356,7 +356,7 @@ async def generate_with_codex_imagegen(
     text, fehler = agentenantwort_aus_jsonl(result.stdout or "")
     if not text:
         from ai.services import ki_wege
-        ki_wege.refresh_vermerken("codex", fehler, result.stderr)      # #6822
+        ki_wege.refresh_ablehnung("codex", 502, result.stderr, fehler)      # #6822: nur buchen
     if fehler and not text:
         raise HTTPException(status_code=502, detail={"error": "codex_imagegen_failed", "message": fehler[:400]})
 
