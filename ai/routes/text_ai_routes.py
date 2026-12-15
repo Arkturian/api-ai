@@ -118,6 +118,11 @@ def _weg_ok(weg: str) -> None:
     ki_wege.ausgang(weg, "ok")
 
 
+def _codex_refresh_vermerken(*texte: Optional[str]) -> None:
+    from ai.services import ki_wege
+    ki_wege.refresh_vermerken("codex", *texte)
+
+
 def _cli_nicht_installiert(weg: str, text: str) -> HTTPException:
     from ai.services import ki_wege
     return ki_wege.nicht_installiert(weg, text)
@@ -2326,6 +2331,7 @@ async def _chatgpt_einmal(
             if result.returncode != 0:
                 error_msg = result.stderr or "Unknown error from codex CLI (empty response)"
                 logger.error(f"Codex CLI error (empty stdout): {error_msg}")
+                _codex_refresh_vermerken(result.stderr)
                 raise _cli_fehler("codex", 500, f"Codex CLI error: {error_msg}")
             raise HTTPException(status_code=500, detail="Codex CLI returned empty response")
 
@@ -2394,6 +2400,7 @@ async def _chatgpt_einmal(
                 )
             if upstream_error:
                 logger.error(f"Codex upstream error: {upstream_error}")
+                _codex_refresh_vermerken(result.stderr, upstream_error)
                 raise _cli_fehler("codex", 502, f"Codex CLI upstream error: {upstream_error}")
             logger.error(f"No agent_message found in Codex output: {raw_output[:500]}")
             raise HTTPException(status_code=500, detail="No response from Codex CLI")

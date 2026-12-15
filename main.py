@@ -739,6 +739,12 @@ def _codex_auth_status() -> dict:
             out["reason"] = "expired"
             out["hint"] = ("Access-Token abgelaufen; Erneuerung beim naechsten Aufruf nur, wenn "
                            "der Refresh-Token noch gilt — sonst 502. Fix: `codex login` als Dienstbenutzer.")
+            from ai.services import ki_wege
+            seit = ki_wege.refresh_abgelehnt("codex", out["access_token_expires_at"])
+            if seit:
+                out["reason"] = "refresh_abgelehnt"
+                out["refresh_abgelehnt_seit"] = seit
+                out["hint"] = "Anbieter lehnt den Refresh-Token ab. Fix: `codex login` als Dienstbenutzer."
         return out
     except Exception as exc:
         return {"ok": False, "reason": "unreadable", "hint": f"{type(exc).__name__}: {exc}"[:200]}

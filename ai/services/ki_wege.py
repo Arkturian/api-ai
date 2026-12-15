@@ -15,6 +15,10 @@ der cloud-api bekommt feste Fehlercodes statt Freitext:
 - `cli_fehlt`: nicht installiert oder nicht angemeldet.
 - `kontingent`: zeitweise leer, mit `resets_at`, falls die CLI es nennt.
 
+Lehnt der Anbieter den Refresh-Token ab und ist der Zugriffstoken abgelaufen, bleibt
+codex `nicht_angemeldet` (grund `refresh_abgelehnt`, `seit`), bis ein Aufruf gelingt oder
+eine neue Anmeldung da ist (#6822: auf einer Kundeninstanz 17 Tage unbemerkt).
+
 Die HTTP-Status bleiben, und der alte Wortlaut steht in `hint`, weil die cloud-api
 bis zu ihrem Umbau daran erkennt. Gespeichert werden nie Prompt oder Fehlertext.
 """
@@ -53,6 +57,11 @@ _QUOTA = re.compile(r"individual quota|resource_exhausted|usage.?limit|rate.?lim
                     r"quota (?:reached|exceeded)|exhausted your|out of credits", re.I)
 _ANMELDUNG = re.compile(r"not logged in|please (?:run|use) .{0,20}login|could not be refreshed|"
                         r"invalid[_ ]grant|unauthorized|token_expired", re.I)
+# #6822: Ausdrueckliche Ablehnung des Refresh-Tokens (Wortlaute aus codex 0.177). Enger als
+# `_ANMELDUNG`: ein `unauthorized` kann voruebergehen, diese Ablehnung nicht.
+_REFRESH_ABGELEHNT = re.compile(r"refresh token (?:was already used|has expired|was revoked)|"
+                                r"could not be refreshed[^\n]{0,120}sign in again|"
+                                r"failed to refresh token[^\n]{0,80}\b401\b", re.I)
 # agy meldet Anmeldung und Zeitueberschreitung mit demselben Satz.
 _UNKLAR = re.compile(r"authentication failed", re.I)
 # Formen wie in cloud-api `wieder_ab` (#3128): "Resets in 42h15m28s", "reset after 9h15m42s",
@@ -74,7 +83,7 @@ def einordnen(text: str) -> Optional[tuple]:
         return "kontingent", "kontingent"
     if _UNKLAR.search(t):
         return "cli_fehlt", "fehler"
-    if _ANMELDUNG.search(t):
+    if _ANMELDUNG.search(t) or _REFRESH_ABGELEHNT.search(t):
         return "cli_fehlt", "nicht_angemeldet"
     return None
 
@@ -150,14 +159,53 @@ def ausgang(weg: str, art: str, bis: Optional[str] = None) -> None:
     """Bucht den letzten Ausgang. Ein Fehler hier trifft nie den Aufruf."""
     if weg not in _CLI_WEGE:
         return
+    neu = {"art": art, "bis": bis, "zeit": time.time()}
+    if art == "ok":
+        neu["letzter_erfolg"] = datetime.now().astimezone().isoformat(timespec="seconds")
+    if art in ("ok", "kontingent"):
+        neu["refresh"] = None                  # beides belegt: Die Anmeldung gilt.
+    _ausgang_schreiben(weg, neu)
+
+
+def refresh_vermerken(weg: str, *texte: Optional[str]) -> bool:
+    """#6822: Merkt, dass der Anbieter den Refresh-Token abgelehnt hat. Aufrufen nur nach einem
+    gescheiterten Lauf. Gespeichert werden Zeitpunkte, nie der Text."""
+    if weg not in _CLI_WEGE or not any(_REFRESH_ABGELEHNT.search(t or "") for t in texte):
+        return False
+    r = _ausgang_lesen(weg).get("refresh")
+    jetzt = time.time()
+    seit = r.get("seit") if isinstance(r, dict) else None
+    _ausgang_schreiben(weg, {"refresh": {"seit": seit or jetzt, "zuletzt": jetzt}})
+    logger.error("ki_wege: %s lehnt den Refresh-Token ab, neue Anmeldung noetig", weg)
+    return True
+
+
+def refresh_abgelehnt(weg: str, ablauf: Optional[str]) -> Optional[str]:
+    """Seit wann die Anmeldung tot ist (ISO), sonst None.
+
+    Tot heisst: Der Zugriffstoken ist abgelaufen (`ablauf`), und die letzte Ablehnung kam danach.
+    Eine fruehere Ablehnung zaehlt nicht: Erneuern zwei Laeufe zugleich, verliert einer mit
+    „already used“, obwohl der andere die neue Anmeldung geschrieben hat. Eine neue Anmeldung
+    hebt den Vermerk so von selbst auf."""
+    r = _ausgang_lesen(weg).get("refresh")
+    if not isinstance(r, dict) or not ablauf:
+        return None
+    try:
+        ende = datetime.fromisoformat(ablauf.replace("Z", "+00:00")).timestamp()
+        zuletzt, seit = float(r.get("zuletzt") or 0), float(r.get("seit") or 0)
+        if not ende < zuletzt or ende > time.time():
+            return None
+        return datetime.fromtimestamp(max(seit, ende)).astimezone().isoformat(timespec="seconds")
+    except (TypeError, ValueError, OverflowError, OSError, AttributeError):
+        return None
+
+
+def _ausgang_schreiben(weg: str, felder: dict) -> None:
     tmp = None
     try:
         pfad = _ausgang_pfad(weg)
         pfad.parent.mkdir(parents=True, exist_ok=True)
-        a = _ausgang_lesen(weg)
-        a.update(art=art, bis=bis, zeit=time.time())
-        if art == "ok":
-            a["letzter_erfolg"] = datetime.now().astimezone().isoformat(timespec="seconds")
+        a = {k: v for k, v in {**_ausgang_lesen(weg), **felder}.items() if k != "refresh" or v}
         fd, tmp = tempfile.mkstemp(dir=pfad.parent, prefix=f".ki_weg_{weg}.")   # 0600
         with os.fdopen(fd, "w") as f:
             json.dump(a, f)
@@ -232,7 +280,11 @@ def codex(cli_status: Callable[[str], dict]) -> dict:
     grund = auth.get("reason")
     if grund == "not_readable_by_service" or auth.get("ok") is None:
         return _weg("fehler", grund="anmeldung_nicht_lesbar")
-    if grund == "expired" and auth.get("has_refresh_token"):
+    if grund in ("expired", "refresh_abgelehnt") and auth.get("has_refresh_token"):
+        # Frisch gelesen: `auth` ist bis zu 5 min alt, ein gelungener Aufruf zaehlt sofort (#6822).
+        seit = refresh_abgelehnt("codex", auth.get("access_token_expires_at"))
+        if seit:
+            return _weg("nicht_angemeldet", grund="refresh_abgelehnt", seit=seit)
         # Der Zugriffstoken laeuft regelmaessig ab, codex erneuert ihn beim naechsten Aufruf.
         return _weg("angemeldet", grund="access_token_abgelaufen")
     if grund in ("absent", "expired", "unreadable"):
