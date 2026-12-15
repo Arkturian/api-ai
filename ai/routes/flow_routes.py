@@ -292,22 +292,45 @@ VIDEO_HINWEIS_LANG = ("Laut Anbieter scheitern Bearbeitungen hochgeladener Video
                       "Besser mit video_start_s/video_end_s in Stuecke teilen.")
 
 
+def _mp4_vollstaendig(inhalt: bytes) -> bool:
+    """Ein MP4 ist eine Folge von Kaesten (Laenge, Art). Vorn steht `ftyp` mit einer MP4-Marke, jeder Kasten liegt ganz
+    in der Datei, und Verzeichnis (`moov`) und Bilddaten (`mdat`) sind da. Eine abgeschnittene Datei faellt hier auf."""
+    if inhalt[4:8] != b"ftyp" or not VIDEO_MARKEN.fullmatch(inhalt[8:12]):
+        return False
+    stelle, arten = 0, set()
+    while stelle < len(inhalt):
+        kopf = 8
+        laenge = int.from_bytes(inhalt[stelle:stelle + 4], "big")
+        if laenge == 1:                                             # 64-Bit-Laenge hinter der Art
+            kopf, laenge = 16, int.from_bytes(inhalt[stelle + 8:stelle + 16], "big")
+        elif laenge == 0:                                           # reicht bis zum Ende der Datei
+            laenge = len(inhalt) - stelle
+        if laenge < kopf or stelle + laenge > len(inhalt):
+            return False
+        arten.add(inhalt[stelle + 4:stelle + 8])
+        stelle += laenge
+    return {b"moov", b"mdat"} <= arten
+
+
 def _video_messen(inhalt: bytes) -> Dict[str, Any]:
     """Laenge und Masse. Gemessen wird vor dem Hochladen: Danach laege der Film schon bei Google.
 
-    Dass es ein MP4 ist, belegen die ersten Bytes, bevor ffprobe die fremde Datei liest. ffprobe selbst darf nur den
-    einen Demuxer und nur die lokale Datei benutzen. Fehler nennen nie Text aus der Datei oder von ffprobe."""
+    Dass es ein ganzes MP4 ist, belegt sein Aufbau, bevor ffprobe die fremde Datei liest. ffprobe selbst darf nur den
+    einen Demuxer und nur die lokale Datei benutzen. Es zaehlt die Bilder, die wirklich in der Datei stehen: Das
+    Verzeichnis allein verspricht auch Bilder, die fehlen. Dekodiert wird nicht. Fehler nennen nie Text aus der Datei
+    oder von ffprobe."""
     unlesbar = HTTPException(status_code=422, detail={"error": "video_unreadable",
-                                                      "hint": "Erwartet wird ein MP4 mit Bildspur."})
-    if inhalt[4:8] != b"ftyp" or not VIDEO_MARKEN.fullmatch(inhalt[8:12]):
+                                                      "hint": ("Erwartet wird ein vollstaendiges MP4 mit Bildspur "
+                                                               "(nicht fragmentiert).")})
+    if not _mp4_vollstaendig(inhalt):
         raise unlesbar
     with tempfile.NamedTemporaryFile(suffix=".mp4") as f:
         f.write(inhalt)
         f.flush()
         try:
             r = subprocess.run(["ffprobe", "-v", "error", "-protocol_whitelist", "file", "-f", "mov",
-                                "-select_streams", "V:0", "-show_entries",
-                                "stream=width,height,duration:stream_side_data=rotation:format=duration",
+                                "-select_streams", "V:0", "-count_packets", "-show_entries",
+                                "stream=width,height,duration,nb_frames,nb_read_packets:stream_side_data=rotation:format=duration",
                                 "-of", "json", f.name], capture_output=True, text=True, timeout=30)
         except FileNotFoundError:
             raise HTTPException(status_code=503, detail={"error": "ffprobe_missing"})
@@ -322,6 +345,8 @@ def _video_messen(inhalt: bytes) -> Dict[str, Any]:
         dauer = float(bild.get("duration") or d["format"]["duration"])       # die Tonspur ist oft laenger als das Bild
         if breite <= 0 or hoehe <= 0 or not (math.isfinite(dauer) and dauer > 0):
             raise ValueError("Masse")
+        if not 0 < int(bild["nb_frames"]) == int(bild["nb_read_packets"]):      # fehlt eines: KeyError
+            raise ValueError("Bilder fehlen")
         gedreht = any(abs(int(float(x.get("rotation") or 0))) % 180 == 90 for x in bild.get("side_data_list") or [])
     except (ValueError, KeyError, IndexError, TypeError):
         raise unlesbar

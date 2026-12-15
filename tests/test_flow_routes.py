@@ -771,6 +771,48 @@ def test_video_kein_mp4_mit_bildspur(vup, client, tmp_path, monkeypatch, art):
     assert r.status_code == 422 and r.json()["detail"]["error"] == "video_unreadable" and vup.aufrufe == []
 
 
+def _mdat(b):
+    """Stelle und Laenge des Bilddaten-Kastens."""
+    i = b.index(b"mdat") - 4
+    return i, int.from_bytes(b[i:i + 4], "big")
+
+
+def _kasten(inhalt):
+    return (len(inhalt) + 8).to_bytes(4, "big") + b"mdat" + inhalt
+
+
+@pytest.mark.parametrize("schaden", [
+    None, "ohne Bilddaten", "nur der Kopf", "halbe Bilddaten", "letztes Byte fehlt", "leerer Kasten", "kuerzerer Kasten"])
+def test_video_bilddaten_muessen_da_sein(vup, client, tmp_path, schaden):
+    """ReviewCodex 32796: Mit vorangestelltem Verzeichnis (+faststart) sah ein abgeschnittener Film ganz aus."""
+    ganz = _mp4(tmp_path / "fs.mp4", 5, extra=("-movflags", "+faststart"))
+    i, n = _mdat(ganz)
+    assert ganz.index(b"moov") < i
+    vup.film.inhalt = {None: ganz, "ohne Bilddaten": ganz[:i], "nur der Kopf": ganz[:i + 8],
+                       "halbe Bilddaten": ganz[:i + n // 2], "letztes Byte fehlt": ganz[:-1],
+                       "leerer Kasten": ganz[:i] + _kasten(b""),
+                       "kuerzerer Kasten": ganz[:i] + _kasten(ganz[i + 8:i + n // 2])}[schaden]
+    r = _bearbeite(client)
+    if schaden is None:
+        assert r.status_code == 200 and vup.hochgeladen[1] == ganz
+    else:
+        assert r.status_code == 422 and r.json()["detail"]["error"] == "video_unreadable" and vup.aufrufe == []
+
+
+@pytest.mark.parametrize("art", ["Schnitt ohne Neukodierung", "andere Bildrate", "fragmentiert"])
+def test_video_gewoehnliche_dateien(vup, client, tmp_path, art):
+    """Schnittlisten und andere Bildraten sind in Ordnung. Fragmentierte MP4 nennen keine Bildzahl, also kein Beleg."""
+    quelle, ziel = tmp_path / "q.mp4", tmp_path / "z.mp4"
+    _mp4(quelle, 6, extra=("-bf", "2", "-g", "48"))
+    wie = {"Schnitt ohne Neukodierung": ["-ss", "1.3", "-i", str(quelle), "-t", "4", "-c", "copy"],
+           "andere Bildrate": ["-i", str(quelle), "-r", "30000/1001"],
+           "fragmentiert": ["-i", str(quelle), "-c", "copy", "-movflags", "frag_keyframe+empty_moov"]}[art]
+    subprocess.run(["ffmpeg", "-v", "error", *wie, str(ziel)], check=True)
+    vup.film.inhalt = ziel.read_bytes()
+    r = _bearbeite(client)
+    assert r.status_code == (422 if art == "fragmentiert" else 200), r.text
+
+
 def test_video_hinweis_dass_der_ganze_film_hinausgeht():
     """ReviewCodex 32754/H1: steht am Feld, also vor dem Aufruf."""
     felder = fr.FlowVideoRequest.model_fields
