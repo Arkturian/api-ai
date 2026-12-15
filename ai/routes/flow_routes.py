@@ -284,56 +284,66 @@ async def _bild_hochladen(wert: str) -> str:
 VIDEO_MODELL = "omni-flash-1.2"     # nur dieses Modell nimmt ein Video an (useapi-Doku 14.12.2026)
 VIDEO_MAX_MB = 100
 VIDEO_BILDER_JE_S = 24              # Flow zaehlt den Ausschnitt immer mit 24 Bildern je Sekunde
-VIDEO_MIN_S, VIDEO_MAX_S, VIDEO_SICHER_S = 1.0, 15.0, 10.0
+# 3 s wie beim Erzeugen: Am 15.12.2026 lehnte Google 2 s ab (UNSUPPORTED_MODEL_PARAMETERS) und nahm 3 s.
+VIDEO_MIN_BILDER, VIDEO_MAX_BILD, VIDEO_SICHER_BILDER = 72, 360, 240     # 3 s, 15 s, 10 s
+# Marken im ftyp-Kasten von MP4-Dateien. QuickTime (`qt  `) benutzt denselben Aufbau und wird hier abgelehnt.
+VIDEO_MARKEN = re.compile(rb"iso[m2-9]|mp4[12]|avc1|M4V[ HP]|MSNV|dash")
 VIDEO_HINWEIS_LANG = ("Laut Anbieter scheitern Bearbeitungen hochgeladener Videos ueber 10 s meist bei Google. "
                       "Besser mit video_start_s/video_end_s in Stuecke teilen.")
 
 
 def _video_messen(inhalt: bytes) -> Dict[str, Any]:
-    """Laenge und Masse mit ffprobe. Gemessen wird vor dem Hochladen: Danach laege der Film schon bei Google."""
+    """Laenge und Masse. Gemessen wird vor dem Hochladen: Danach laege der Film schon bei Google.
+
+    Dass es ein MP4 ist, belegen die ersten Bytes, bevor ffprobe die fremde Datei liest. ffprobe selbst darf nur den
+    einen Demuxer und nur die lokale Datei benutzen. Fehler nennen nie Text aus der Datei oder von ffprobe."""
+    unlesbar = HTTPException(status_code=422, detail={"error": "video_unreadable",
+                                                      "hint": "Erwartet wird ein MP4 mit Bildspur."})
+    if inhalt[4:8] != b"ftyp" or not VIDEO_MARKEN.fullmatch(inhalt[8:12]):
+        raise unlesbar
     with tempfile.NamedTemporaryFile(suffix=".mp4") as f:
         f.write(inhalt)
         f.flush()
         try:
-            r = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
-                                "stream=width,height:stream_side_data=rotation:format=duration,format_name",
+            r = subprocess.run(["ffprobe", "-v", "error", "-protocol_whitelist", "file", "-f", "mov",
+                                "-select_streams", "V:0", "-show_entries",
+                                "stream=width,height,duration:stream_side_data=rotation:format=duration",
                                 "-of", "json", f.name], capture_output=True, text=True, timeout=30)
         except FileNotFoundError:
             raise HTTPException(status_code=503, detail={"error": "ffprobe_missing"})
         except subprocess.TimeoutExpired:
-            raise HTTPException(status_code=422, detail={"error": "video_unreadable", "reason": "timeout"})
+            raise unlesbar
+    if r.returncode != 0:
+        raise unlesbar
     try:
-        d = json.loads(r.stdout or "{}")
-        bild, dauer = d["streams"][0], float(d["format"]["duration"])
+        d = json.loads(r.stdout)
+        bild = d["streams"][0]
         breite, hoehe = int(bild["width"]), int(bild["height"])
-        if "mp4" not in d["format"]["format_name"].split(",") or not math.isfinite(dauer):
-            raise ValueError("kein MP4")
+        dauer = float(bild.get("duration") or d["format"]["duration"])       # die Tonspur ist oft laenger als das Bild
+        if breite <= 0 or hoehe <= 0 or not (math.isfinite(dauer) and dauer > 0):
+            raise ValueError("Masse")
+        gedreht = any(abs(int(float(x.get("rotation") or 0))) % 180 == 90 for x in bild.get("side_data_list") or [])
     except (ValueError, KeyError, IndexError, TypeError):
-        raise HTTPException(status_code=422, detail={"error": "video_unreadable",
-                                                     "hint": "Erwartet wird ein MP4 mit Bildspur."})
-    if any(abs(int(float(x.get("rotation") or 0))) % 180 == 90 for x in bild.get("side_data_list") or []):
+        raise unlesbar
+    if gedreht:
         breite, hoehe = hoehe, breite
     return {"dauer_s": dauer, "seite": "portrait" if hoehe > breite else "landscape"}
 
 
 def _ausschnitt(dauer: float, von: float, bis: Optional[float]) -> tuple:
-    """-> (Flow-Felder, Laenge in s). Flow zaehlt Bilder nur bis 360, der Ausschnitt muss also in den ersten 15 s
-    liegen. Was darueber hinausgeht, schnitte Flow still ab, hier wird es abgelehnt."""
-    ende = dauer if bis is None else min(bis, dauer)
-    laenge = ende - von
-    # Ein Film von 15 s misst oft 15,02 s: ein Bild Spielraum.
-    if laenge < VIDEO_MIN_S or ende > VIDEO_MAX_S + 1 / VIDEO_BILDER_JE_S:
+    """-> (erstes Bild, Endbild), genau so, wie sie an Flow gehen. Laenge, Hinweis und Kosten folgen nur daraus.
+    Flow zaehlt bis 360, der Ausschnitt muss also in den ersten 15 s liegen. Was darueber hinausgeht, schnitte Flow
+    still ab, hier wird es abgelehnt."""
+    film = math.floor(dauer * VIDEO_BILDER_JE_S + 0.01)         # nur ganze Bilder; 15,02 s sind 360
+    start = round(von * VIDEO_BILDER_JE_S)
+    ende = film if bis is None else min(round(bis * VIDEO_BILDER_JE_S), film)
+    if ende > VIDEO_MAX_BILD or ende - start < VIDEO_MIN_BILDER:
         raise HTTPException(status_code=422, detail={
             "error": "video_range_invalid", "video_duration_s": round(dauer, 2),
-            "range": [von, round(ende, 2)], "min_s": VIDEO_MIN_S, "latest_end_s": VIDEO_MAX_S,
+            "range": [von, round(ende / VIDEO_BILDER_JE_S, 2)], "min_s": 3, "latest_end_s": 15,
             "hint": ("Flow liest nur die ersten 15 s. Ausschnitt mit video_start_s und video_end_s waehlen, "
                      "spaetere Stellen vorher als eigenes MP4 schneiden.")})
-    felder = {}
-    if von > 0:
-        felder["startFrameIndex_1"] = round(von * VIDEO_BILDER_JE_S)
-    if ende < dauer:
-        felder["endFrameIndex_1"] = round(ende * VIDEO_BILDER_JE_S)
-    return felder, laenge
+    return start, ende
 
 
 # --- Ergebnis sichern --------------------------------------------------------
@@ -571,17 +581,19 @@ class FlowVideoRequest(BaseModel):
     start_image: Optional[str] = Field(default=None, description="Startbild: Storage-ID oder https-Adresse")
     end_image: Optional[str] = Field(default=None, description="Endbild (braucht start_image)")
     reference_video: Optional[str] = Field(default=None, description=(
-        "Video bearbeiten: MP4 als Storage-ID oder https-Adresse, hoechstens 100 MB. Nur omni-flash-1.2, nicht mit "
-        "start_image/end_image/duration. Das Ergebnis ist so lang wie der Ausschnitt; er muss in den ersten 15 s liegen und ist sicher bis 10 s lang"))
-    video_start_s: float = Field(default=0, ge=0, description="Beginn des Ausschnitts in Sekunden")
-    video_end_s: Optional[float] = Field(default=None, gt=0, description="Ende des Ausschnitts in Sekunden")
+        "Video bearbeiten: MP4 als Storage-ID oder https-Adresse, hoechstens 100 MB. ACHTUNG: Der ganze Film geht an "
+        "useapi.net und Google und bleibt dort, auch mit private=true und auch, wenn nur ein Ausschnitt bearbeitet "
+        "wird. Wer weniger weitergeben darf, schneidet vorher selbst. Nur omni-flash-1.2, nicht mit "
+        "start_image/end_image/duration. Das Ergebnis ist so lang wie der Ausschnitt; er ist mindestens 3 s lang, liegt in den ersten 15 s und klappt sicher nur bis 10 s"))
+    video_start_s: float = Field(default=0, ge=0, description="Beginn des bearbeiteten Ausschnitts in Sekunden; gesendet wird der ganze Film")
+    video_end_s: Optional[float] = Field(default=None, gt=0, description="Ende des bearbeiteten Ausschnitts in Sekunden; gesendet wird der ganze Film")
     wait_for_result: bool = Field(default=False, description="true = bis zum Ende warten (60-180 s)")
     timeout_s: int = Field(default=300, ge=30, le=600)
     save_to_storage: bool = Field(default=True, description="Google-Links verfallen nach ~6 h")
     collection_id: Optional[str] = Field(default="ai-generated-video")
     link_id: Optional[str] = None
     max_credits: Optional[int] = Field(default=None, description="Abbruch vor dem Auftrag, wenn die Schaetzung hoeher liegt")
-    private: bool = Field(default=False, description="true = Clips vertraulich ablegen (anonym 403), an den angemeldeten Agenten gebunden")
+    private: bool = Field(default=False, description="true = Clips vertraulich ablegen (anonym 403), an den angemeldeten Agenten gebunden. Gilt nur fuer das Ergebnis, Vorlagen gehen immer an useapi.net und Google")
     confirm_api_billing: Optional[bool] = Field(
         default=False, description="Pflicht true: verbraucht Flow-Credits des Ultra-Kontos und Captcha-Loesungen")
 
@@ -643,11 +655,12 @@ async def flow_video(request: FlowVideoRequest,
     if bearbeiten:
         film, _ = await _quelle_laden(request.reference_video, "video", VIDEO_MAX_MB, ("video/mp4",))
         mass = await asyncio.to_thread(_video_messen, film)
-        felder, laenge = _ausschnitt(mass["dauer_s"], request.video_start_s, request.video_end_s)
-        body.update(felder)
+        start, ende = _ausschnitt(mass["dauer_s"], request.video_start_s, request.video_end_s)
+        body.update({"startFrameIndex_1": start, "endFrameIndex_1": ende})
+        bilder = ende - start
         if "aspect_ratio" not in request.model_fields_set:
             body["aspectRatio"] = mass["seite"]
-        dauer = math.ceil(round(laenge, 1))
+        dauer = math.ceil(bilder / VIDEO_BILDER_JE_S)          # angefangene Sekunden zaehlen voll
     else:
         body["duration"] = dauer
     schaetzung = credits_schaetzung(modell, dauer, aufl, request.count)
@@ -686,8 +699,8 @@ async def flow_video(request: FlowVideoRequest,
         if modell in EINGESTELLT:
             out["runs_as"] = EINGESTELLT[modell]
         if bearbeiten:
-            out["edit_seconds"] = round(laenge, 2)
-            if laenge > VIDEO_SICHER_S + 1 / VIDEO_BILDER_JE_S:
+            out["edit_seconds"] = round(bilder / VIDEO_BILDER_JE_S, 2)
+            if bilder > VIDEO_SICHER_BILDER:
                 out["warning"] = VIDEO_HINWEIS_LANG
         return out
 

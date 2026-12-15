@@ -633,7 +633,8 @@ def test_video_bearbeiten_sendet_den_film_und_keine_dauer(vup, client):
     r = _bearbeite(client, resolution="360p", private=True)
     assert r.status_code == 200, r.text
     assert vup.gesendet == {"prompt": "Studiolicht", "model": "omni-flash-1.2", "aspectRatio": "landscape",
-                            "resolution": "360p", "count": 1, "async": True, "referenceVideo_1": "user:1-video:abc"}
+                            "resolution": "360p", "count": 1, "async": True, "referenceVideo_1": "user:1-video:abc",
+                            "startFrameIndex_1": 0, "endFrameIndex_1": 120}
     assert vup.hochgeladen == ("video/mp4", vup.film.inhalt)
     assert vup.film.adressen[0].endswith("/storage/media/4711")            # kein variant: das Original
     assert r.json()["estimated_credits"] == 5 and r.json()["edit_seconds"] == 5 and "warning" not in r.json()
@@ -641,15 +642,15 @@ def test_video_bearbeiten_sendet_den_film_und_keine_dauer(vup, client):
 
 
 def test_video_ausschnitt_in_bildern_und_credits_dafuer(vup, client):
-    r = _bearbeite(client, video_start_s=1, video_end_s=3.5)
+    r = _bearbeite(client, video_start_s=1, video_end_s=4.5)
     assert r.status_code == 200, r.text
-    assert (vup.gesendet["startFrameIndex_1"], vup.gesendet["endFrameIndex_1"]) == (24, 84)
-    assert r.json()["estimated_credits"] == 9                               # 2,5 s -> 3 s zu 3 Credits
+    assert (vup.gesendet["startFrameIndex_1"], vup.gesendet["endFrameIndex_1"]) == (24, 108)
+    assert r.json()["estimated_credits"] == 12                              # 3,5 s -> 4 s zu 3 Credits
 
 
 @pytest.mark.parametrize("masse,extra,seite", [("36x64", (), "portrait"), ("64x36", (), "landscape")])
 def test_video_seite_kommt_aus_dem_film(vup, client, tmp_path, masse, extra, seite):
-    vup.film.inhalt = _mp4(tmp_path / "x.mp4", 2, masse, extra)
+    vup.film.inhalt = _mp4(tmp_path / "x.mp4", 3, masse, extra)
     assert _bearbeite(client).status_code == 200 and vup.gesendet["aspectRatio"] == seite
     assert _bearbeite(client, aspect_ratio="9:16").status_code == 200 and vup.gesendet["aspectRatio"] == "portrait"
 
@@ -671,7 +672,7 @@ def test_video_ausschnitt_ohne_video_422(vup, client):
 
 
 @pytest.mark.parametrize("felder,status,fehler", [
-    ({"video_start_s": 4.5}, 422, "video_range_invalid"), ({"video_start_s": 9}, 422, "video_range_invalid"),
+    ({"video_start_s": 2.1}, 422, "video_range_invalid"), ({"video_start_s": 9}, 422, "video_range_invalid"),
     ({"max_credits": 14}, 422, "over_max_credits")])
 def test_video_abgelehnt_bevor_der_film_hinausgeht(vup, client, felder, status, fehler):
     """Gemessen und gerechnet wird vor dem Hochladen: Danach laege der Film schon bei Google."""
@@ -701,9 +702,10 @@ def test_video_zu_gross(vup, client, monkeypatch):
 
 
 @pytest.mark.parametrize("dauer,von,bis,erwartet", [
-    (15.02, 0, None, ({}, 15.02)), (15.02, 0, 15.02, ({}, 15.02)), (60, 0, 15, ({"endFrameIndex_1": 360}, 15)),
-    (60, 5, 15, ({"startFrameIndex_1": 120, "endFrameIndex_1": 360}, 10)), (10, 2, 99, ({"startFrameIndex_1": 48}, 8)),
-    (15.1, 0, None, None), (60, 0, None, None), (60, 20, 30, None), (10, 9.5, None, None), (10, 12, None, None)])
+    (15.02, 0, None, (0, 360)), (15.02, 0, 15.02, (0, 360)), (60, 0, 15, (0, 360)), (60, 5, 15, (120, 360)),
+    (10, 2, 99, (48, 240)), (10, 0, None, (0, 240)), (3.04, 0, None, (0, 72)), (5, 0, 3.04, (0, 73)), (5, 2, 5, (48, 120)),
+    (15.1, 0, None, None), (20, 0, 15.04, None), (60, 0, None, None), (60, 20, 30, None), (10, 9.5, None, None),
+    (10, 12, None, None), (10, 0, 2.95, None), (2, 0, None, None)])
 def test_ausschnitt_grenzen(dauer, von, bis, erwartet):
     """Flow zaehlt nur bis Bild 360: Alles muss in den ersten 15 s liegen."""
     if erwartet is None:
@@ -711,8 +713,69 @@ def test_ausschnitt_grenzen(dauer, von, bis, erwartet):
             fr._ausschnitt(dauer, von, bis)
         assert e.value.status_code == 422
     else:
-        felder, laenge = fr._ausschnitt(dauer, von, bis)
-        assert felder == erwartet[0] and laenge == pytest.approx(erwartet[1])
+        assert fr._ausschnitt(dauer, von, bis) == erwartet
+
+
+@pytest.mark.parametrize("felder,bilder,credits", [
+    ({"video_end_s": 3}, (0, 72), 9), ({"video_end_s": 3.04}, (0, 73), 12), ({"video_end_s": 3.06}, (0, 73), 12),
+    ({"video_start_s": 1, "video_end_s": 4.04}, (24, 97), 12), ({"video_start_s": 1.02, "video_end_s": 4}, (24, 96), 9)])
+def test_video_kosten_folgen_den_gesendeten_bildern(vup, client, felder, bilder, credits):
+    """ReviewCodex 32754/M2: Derselbe Auftrag (zwei Enden, gleiches Bild) kostete geschaetzt verschieden viel."""
+    r = _bearbeite(client, max_credits=credits, **felder)
+    assert r.status_code == 200 and r.json()["estimated_credits"] == credits
+    assert (vup.gesendet["startFrameIndex_1"], vup.gesendet["endFrameIndex_1"]) == bilder
+    vup.aufrufe.clear()
+    assert _bearbeite(client, max_credits=credits - 1, **felder).status_code == 422 and vup.aufrufe == []
+
+
+@pytest.mark.parametrize("ende,credits,hinweis", [(10, 10, False), (10.05, 12, True), (15, 20, True)])
+def test_video_tarifsprung_bei_zehn_sekunden(vup, client, tmp_path, ende, credits, hinweis):
+    vup.film.inhalt = _mp4(tmp_path / "lang.mp4", 16)
+    r = _bearbeite(client, resolution="360p", video_end_s=ende)
+    assert r.status_code == 200 and r.json()["estimated_credits"] == credits and ("warning" in r.json()) is hinweis
+
+
+def test_video_messung_gescheitert_geht_nicht_hinaus(vup, client, monkeypatch):
+    """ReviewCodex 32754/M1: rc 9 mit brauchbarem JSON galt als gemessen."""
+    echt = fr.subprocess.run
+
+    def lauf(befehl, **k):
+        r = echt(befehl, **k)
+        assert json.loads(r.stdout)["streams"]
+        return subprocess.CompletedProcess(befehl, 9, r.stdout, "geheim aus der Datei")
+    monkeypatch.setattr(fr.subprocess, "run", lauf)
+    r = _bearbeite(client)
+    assert r.status_code == 422 and "geheim" not in r.text and vup.aufrufe == []
+
+
+@pytest.mark.parametrize("art", ["mov", "mkv", "nur ton", "titelbild", "abgeschnitten"])
+def test_video_kein_mp4_mit_bildspur(vup, client, tmp_path, monkeypatch, art):
+    """Gemeldet wird immer video/mp4. Was kein MP4 ist, liest auch ffprobe nicht."""
+    quelle, ziel = tmp_path / "q.mp4", tmp_path / {"mov": "x.mov", "mkv": "x.mkv"}.get(art, "x.mp4")
+    inhalt = _mp4(quelle, 2)
+    ton = ["-f", "lavfi", "-i", "sine=d=2", "-c:a", "aac"]
+    if art in ("mov", "mkv"):
+        subprocess.run(["ffmpeg", "-v", "error", "-i", str(quelle), "-c", "copy", str(ziel)], check=True)
+        monkeypatch.setattr(fr.subprocess, "run", lambda *a, **k: pytest.fail("ffprobe auf fremdem Container"))
+    elif art == "nur ton":
+        subprocess.run(["ffmpeg", "-v", "error", *ton, str(ziel)], check=True)
+    elif art == "titelbild":
+        bild = tmp_path / "b.png"
+        subprocess.run(["ffmpeg", "-v", "error", "-i", str(quelle), "-frames:v", "1", str(bild)], check=True)
+        subprocess.run(["ffmpeg", "-v", "error", "-i", str(bild), *ton, "-map", "0", "-map", "1", "-c:v", "copy",
+                        "-disposition:v:0", "attached_pic", str(ziel)], check=True)
+    else:
+        ziel.write_bytes(inhalt[:40])
+    vup.film.inhalt = ziel.read_bytes()
+    r = _bearbeite(client)
+    assert r.status_code == 422 and r.json()["detail"]["error"] == "video_unreadable" and vup.aufrufe == []
+
+
+def test_video_hinweis_dass_der_ganze_film_hinausgeht():
+    """ReviewCodex 32754/H1: steht am Feld, also vor dem Aufruf."""
+    felder = fr.FlowVideoRequest.model_fields
+    assert "ganze Film" in felder["reference_video"].description and "private=true" in felder["reference_video"].description
+    assert all("ganze Film" in felder[n].description for n in ("video_start_s", "video_end_s"))
 
 
 def test_video_ueber_zehn_sekunden_mit_hinweis(vup, client, tmp_path):
