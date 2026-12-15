@@ -59,19 +59,18 @@ MODELLE: Dict[str, tuple] = {
 }
 VORGABE_MODELL = os.getenv("FLOW_DEFAULT_MODEL", "veo-3.1-fast")
 
-# Credits je Clip mit Ultra (Doku 14.11.2026). Nur Schaetzung fuer
+# Google hat diese Modelle am 05.12.2026 eingestellt. useapi nimmt die Namen weiter an und rechnet mit dem Nachfolger.
+EINGESTELLT = {"veo-3.1-fast": "veo-3.1-lite", "veo-3.1-quality": "omni-flash-1.2", "omni-flash": "omni-flash-1.2"}
+
+# Credits je Clip mit Ultra (Doku 14.12.2026). Nur Schaetzung fuer
 # max_credits und die Antwort; die Wahrheit ist `remainingCredits`.
-_CREDITS_FEST = {"veo-3.1-fast": 10, "veo-3.1-quality": 100, "veo-3.1-lite": 5,
-                 "veo-3.1-lite-low-priority": 0}
-_OMNI_FLASH_720 = {4: 7, 6: 10, 8: 12, 10: 15}
-_OMNI_FLASH_360 = {4: 4, 6: 5, 8: 6, 10: 7}
+_CREDITS_FEST = {"veo-3.1-lite": 5, "veo-3.1-lite-low-priority": 0}
 
 
 def credits_schaetzung(modell: str, dauer: int, aufloesung: str, anzahl: int) -> Optional[int]:
+    modell = EINGESTELLT.get(modell, modell)
     if modell in _CREDITS_FEST:
         je = _CREDITS_FEST[modell]
-    elif modell == "omni-flash":
-        je = (_OMNI_FLASH_360 if aufloesung == "360p" else _OMNI_FLASH_720).get(dauer)
     elif modell == "omni-flash-1.2":
         basis = 1 if aufloesung == "360p" else 3
         je = basis * min(dauer, 10) + 2 * basis * max(0, dauer - 10)
@@ -684,6 +683,8 @@ async def flow_video(request: FlowVideoRequest,
         out = {"job_id": job_id, "status": antwort.get("status") or "created", "model": modell,
                "estimated_credits": schaetzung,
                "hint": f"Stand: GET /ai/genvideo/flow/status/{job_id} (meist 60-180 s)"}
+        if modell in EINGESTELLT:
+            out["runs_as"] = EINGESTELLT[modell]
         if bearbeiten:
             out["edit_seconds"] = round(laenge, 2)
             if laenge > VIDEO_SICHER_S + 1 / VIDEO_BILDER_JE_S:

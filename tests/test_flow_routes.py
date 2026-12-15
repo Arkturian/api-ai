@@ -91,9 +91,9 @@ def test_ohne_token_503(up, client, monkeypatch):
 
 def test_max_credits_bremst(up, client):
     r = client.post("/ai/genvideo/flow", json={"prompt": "x", "model": "veo-3.1-quality",
-                                               "max_credits": 50, "confirm_api_billing": True})
+                                               "max_credits": 20, "confirm_api_billing": True})
     assert r.status_code == 422
-    assert r.json()["detail"]["estimated_credits"] == 100
+    assert r.json()["detail"]["estimated_credits"] == 24
     assert up.aufrufe == []
 
 
@@ -103,7 +103,7 @@ def test_auftrag_geht_async_mit_hochformat(up, client):
     assert r.status_code == 200, r.text
     b = r.json()
     assert b["job_id"] == up.job["jobid"]
-    assert b["estimated_credits"] == 10
+    assert b["estimated_credits"] == 5 and b["runs_as"] == "veo-3.1-lite"
     assert up.gesendet == {"prompt": "Katze", "model": "veo-3.1-fast", "aspectRatio": "portrait",
                            "duration": 6, "resolution": "720p", "count": 1, "async": True}
     akte = fr._lesen(up.job["jobid"])
@@ -206,7 +206,10 @@ def test_konto_kuerzt_adresse(up, client, monkeypatch):
 def test_credits_schaetzung():
     assert fr.credits_schaetzung("omni-flash-1.2", 15, "720p", 1) == 60
     assert fr.credits_schaetzung("omni-flash-1.2", 8, "360p", 1) == 8
-    assert fr.credits_schaetzung("veo-3.1-fast", 8, "720p", 2) == 20
+    # seit 05.12.2026 eingestellt, laufen als Nachfolger
+    assert fr.credits_schaetzung("veo-3.1-fast", 8, "720p", 2) == 10
+    assert fr.credits_schaetzung("veo-3.1-quality", 8, "720p", 1) == 24
+    assert fr.credits_schaetzung("omni-flash", 10, "360p", 1) == 10
 
 
 # --- Bilder -------------------------------------------------------------------
