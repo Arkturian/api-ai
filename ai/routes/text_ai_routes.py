@@ -2326,15 +2326,15 @@ async def _chatgpt_einmal(
         logger.info(f"Codex CLI returncode: {result.returncode}")
         logger.info(f"Codex CLI stdout length: {len(result.stdout) if result.stdout else 0}")
         if result.stderr:
-            logger.info(f"Codex CLI stderr: {result.stderr[:200]}")
+            logger.info(f"Codex CLI stderr length: {len(result.stderr)}")
 
         raw_output = result.stdout.strip() if result.stdout else ""
 
         if not raw_output:
             if result.returncode != 0:
                 error_msg = result.stderr or "Unknown error from codex CLI (empty response)"
+                _codex_abgelehnt_pruefen(500, result)      # vor dem Log: stderr steht sonst ganz im Journal
                 logger.error(f"Codex CLI error (empty stdout): {error_msg}")
-                _codex_abgelehnt_pruefen(500, result)
                 raise _cli_fehler("codex", 500, f"Codex CLI error: {error_msg}")
             raise HTTPException(status_code=500, detail="Codex CLI returned empty response")
 
@@ -2402,13 +2402,13 @@ async def _chatgpt_einmal(
                     ),
                 )
             if upstream_error:
-                logger.error(f"Codex upstream error: {upstream_error}")
                 _codex_abgelehnt_pruefen(502, result, upstream_error)
+                logger.error(f"Codex upstream error: {upstream_error}")
                 raise _cli_fehler("codex", 502, f"Codex CLI upstream error: {upstream_error}")
-            logger.error(f"No agent_message found in Codex output: {raw_output[:500]}")
             if result.returncode != 0:
                 # #6822: stdout traegt nur thread.started, der Grund steht allein in stderr.
                 _codex_abgelehnt_pruefen(500, result)
+            logger.error(f"No agent_message found in Codex output: {raw_output[:500]}")
             raise HTTPException(status_code=500, detail="No response from Codex CLI")
 
         # Track usage

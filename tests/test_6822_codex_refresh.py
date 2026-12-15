@@ -295,13 +295,15 @@ def test_401_nach_der_ablehnung_behaelt_den_dauerhaften_vermerk(codex):
 
 
 @pytest.mark.parametrize("aus", ["", START, json.dumps({"type": "turn.failed", "error": {"message": "stream disconnected"}})])
-def test_fremde_zeilen_in_stderr(codex, aus):
-    """M3: Nichts aus stderr geht hinaus, und eine Begleitzeile deutet die Ablehnung nicht um."""
+def test_fremde_zeilen_in_stderr(codex, caplog, aus):
+    """M3: Nichts aus stderr geht hinaus, auch nicht ins Log, und eine Begleitzeile deutet nichts um."""
+    caplog.set_level("DEBUG")
     codex.aus, codex.err = aus, STDERR + "\nLABOR_MARKIERUNG\nINFO: rate limit headers missing"
     r = codex.rufen()
     d = r.json()["detail"]
     assert (d["error"], d["grund"]) == ("cli_fehlt", "refresh_abgelehnt") and d["resets_at"] is None
     assert "LABOR" not in r.text and "codex_login" not in r.text
+    assert "LABOR" not in caplog.text and "codex_login" not in caplog.text
     w = codex.weg()
     assert (w["zustand"], w["grund"]) == ("nicht_angemeldet", "refresh_abgelehnt")
 
@@ -312,3 +314,25 @@ def test_leeres_kontingent_vom_anbieter_geht_vor(codex):
     codex.aus = json.dumps({"type": "turn.failed", "error": {"message": "You've hit your usage limit."}})
     assert codex.rufen().json()["detail"]["error"] == "kontingent"
     assert codex.weg()["zustand"] == "kontingent"
+
+
+@pytest.mark.parametrize("aus", ["", json.dumps({"type": "turn.failed", "error": {
+    "message": "LABOR_MARKIERUNG: your refresh token was revoked"}})])
+def test_bildweg_gibt_den_festen_fehler_weiter(codex, caplog, aus):
+    """ReviewCodex 32289, ueber REST wie der Aufrufer: auch im Bildfehler steht nichts aus der CLI."""
+    caplog.set_level("DEBUG")
+    codex.aus, codex.err = aus, STDERR + "\nLABOR_MARKIERUNG"
+    client = TestClient(main.app, raise_server_exceptions=False)
+    r = client.post("/ai/genimage", json={"prompt": "Apfel", "model": "codex-imagegen", "route": "subscription"})
+    d = r.json()["detail"]
+    assert (r.status_code, d["error"], d["grund"]) == (502, "cli_fehlt", "refresh_abgelehnt"), d
+    assert "LABOR" not in r.text and "LABOR" not in caplog.text
+    assert codex.weg()["grund"] == "refresh_abgelehnt"
+
+
+def test_anderer_bildfehler_bleibt_wie_bisher(codex):
+    from fastapi import HTTPException
+    codex.aus, codex.err = json.dumps({"type": "turn.failed", "error": {"message": "model overloaded"}}), ""
+    with pytest.raises(HTTPException) as e:
+        asyncio.run(ci.generate_with_codex_imagegen("Apfel", "probe", None))
+    assert e.value.detail == {"error": "codex_imagegen_failed", "message": "model overloaded"}
