@@ -1,7 +1,7 @@
 """
 Google-Flow-Routen — Veo/Omni-Videos ueber useapi.net (Alex, 14.11.2026).
 
-POST /ai/genvideo/flow               — Auftrag abgeben (Text oder Startbild)
+POST /ai/genvideo/flow               — Auftrag abgeben (Text, Startbild oder ein Video zum Bearbeiten)
 GET  /ai/genvideo/flow/status/{id}   — Stand abfragen; fertige Clips landen
                                        einmal im Storage und werden einmal gebucht
 GET  /ai/genvideo/flow/account       — verknuepfte Konten, Guthaben, Captchas
@@ -24,8 +24,11 @@ import fcntl
 import hashlib
 import json
 import logging
+import math
 import os
 import re
+import subprocess
+import tempfile
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -56,19 +59,18 @@ MODELLE: Dict[str, tuple] = {
 }
 VORGABE_MODELL = os.getenv("FLOW_DEFAULT_MODEL", "veo-3.1-fast")
 
-# Credits je Clip mit Ultra (Doku 14.11.2026). Nur Schaetzung fuer
+# Google hat diese Modelle am 05.12.2026 eingestellt. useapi nimmt die Namen weiter an und rechnet mit dem Nachfolger.
+EINGESTELLT = {"veo-3.1-fast": "veo-3.1-lite", "veo-3.1-quality": "omni-flash-1.2", "omni-flash": "omni-flash-1.2"}
+
+# Credits je Clip mit Ultra (Doku 14.12.2026). Nur Schaetzung fuer
 # max_credits und die Antwort; die Wahrheit ist `remainingCredits`.
-_CREDITS_FEST = {"veo-3.1-fast": 10, "veo-3.1-quality": 100, "veo-3.1-lite": 5,
-                 "veo-3.1-lite-low-priority": 0}
-_OMNI_FLASH_720 = {4: 7, 6: 10, 8: 12, 10: 15}
-_OMNI_FLASH_360 = {4: 4, 6: 5, 8: 6, 10: 7}
+_CREDITS_FEST = {"veo-3.1-lite": 5, "veo-3.1-lite-low-priority": 0}
 
 
 def credits_schaetzung(modell: str, dauer: int, aufloesung: str, anzahl: int) -> Optional[int]:
+    modell = EINGESTELLT.get(modell, modell)
     if modell in _CREDITS_FEST:
         je = _CREDITS_FEST[modell]
-    elif modell == "omni-flash":
-        je = (_OMNI_FLASH_360 if aufloesung == "360p" else _OMNI_FLASH_720).get(dauer)
     elif modell == "omni-flash-1.2":
         basis = 1 if aufloesung == "360p" else 3
         je = basis * min(dauer, 10) + 2 * basis * max(0, dauer - 10)
@@ -213,21 +215,21 @@ def privat_ablage(privat: bool, agent: str, quelle: str) -> Dict[str, Any]:
     return {"privat": True, "grant_scope": scope_fuer(agent) if quelle == "jwt" else None}
 
 
-def _bild_adresse(wert: str) -> str:
+def _quell_adresse(wert: str, anfrage: str = "?variant=full") -> str:
     """Storage-ID oder Adresse -> Adresse."""
     w = str(wert).strip()
     if w.isdigit():
         basis = os.getenv("STORAGE_API_URL", "https://api-storage.arkturian.com").rstrip("/")
-        return f"{basis}/storage/media/{int(w)}?variant=full"
+        return f"{basis}/storage/media/{int(w)}{anfrage}"
     return w
 
 
-async def _bild_hochladen(wert: str) -> str:
-    """Bild holen (SSRF-geprueft, Storage-Schluessel nur fuer eigene Links) und
-    bei useapi als Asset ablegen. Liefert die mediaGenerationId."""
+async def _quelle_laden(wert: str, was: str, grenze_mb: int, arten: tuple) -> tuple:
+    """Datei des Aufrufers holen (SSRF-geprueft, Storage-Schluessel nur fuer eigene Links) -> (Bytes, Typ).
+    `was` (image, video) steht in den Fehlern."""
     from ai.clients import storage_abruf as sa
-    url = _bild_adresse(wert)
-    grenze = 20 * 1024 * 1024
+    url = _quell_adresse(wert, "" if was == "video" else "?variant=full")
+    grenze = grenze_mb * 1024 * 1024
     frist = time.monotonic() + sa.SAFETY_WARTEN_S
     try:
         while True:
@@ -239,8 +241,8 @@ async def _bild_hochladen(wert: str) -> str:
                         async for teil in r.aiter_bytes(65536):
                             buf.extend(teil)
                             if len(buf) > grenze:
-                                raise HTTPException(status_code=422, detail={"error": "image_too_large",
-                                                                             "max_mb": 20})
+                                raise HTTPException(status_code=422, detail={"error": f"{was}_too_large",
+                                                                             "max_mb": grenze_mb})
                 break
             except sa.SicherheitAusstehend:
                 # Frisch hochgeladen, Storage prueft noch (~1 min, Tschepp 14.11.): warten statt scheitern.
@@ -256,16 +258,118 @@ async def _bild_hochladen(wert: str) -> str:
     except sa.ZielGesperrt as e:
         raise HTTPException(status_code=422, detail=sa.ziel_gesperrt_detail(e))
     except Exception as e:
-        raise HTTPException(status_code=422, detail={"error": "image_fetch_failed",
+        raise HTTPException(status_code=422, detail={"error": f"{was}_fetch_failed",
                                                      "url": sa.ohne_anfrage(url), "reason": type(e).__name__})
-    if typ not in ("image/png", "image/jpeg", "image/webp"):
-        raise HTTPException(status_code=422, detail={"error": "image_type_not_supported", "got": typ,
-                                                     "allowed": ["image/png", "image/jpeg", "image/webp"]})
-    antwort = await _flow("POST", "/assets", inhalt=bytes(buf), content_type=typ)
+    if typ not in arten:
+        raise HTTPException(status_code=422, detail={"error": f"{was}_type_not_supported", "got": typ,
+                                                     "allowed": list(arten)})
+    return bytes(buf), typ
+
+
+async def _asset_anlegen(inhalt: bytes, typ: str, timeout: float = 60.0) -> str:
+    """Bei useapi ablegen, also an Google geben. Liefert die mediaGenerationId."""
+    antwort = await _flow("POST", "/assets", inhalt=inhalt, content_type=typ, timeout=timeout)
     mid = (antwort.get("mediaGenerationId") or {}).get("mediaGenerationId")
     if not mid:
         raise HTTPException(status_code=502, detail={"error": "flow_asset_without_id"})
     return mid
+
+
+async def _bild_hochladen(wert: str) -> str:
+    return await _asset_anlegen(*await _quelle_laden(wert, "image", 20, ("image/png", "image/jpeg", "image/webp")))
+
+
+# --- Video bearbeiten (#6886) ---------------------------------------------------
+
+VIDEO_MODELL = "omni-flash-1.2"     # nur dieses Modell nimmt ein Video an (useapi-Doku 14.12.2026)
+VIDEO_MAX_MB = 100
+VIDEO_BILDER_JE_S = 24              # Flow zaehlt den Ausschnitt immer mit 24 Bildern je Sekunde
+# 3 s wie beim Erzeugen: Am 15.12.2026 lehnte Google 2 s ab (UNSUPPORTED_MODEL_PARAMETERS) und nahm 3 s.
+VIDEO_MIN_BILDER, VIDEO_MAX_BILD, VIDEO_SICHER_BILDER = 72, 360, 240     # 3 s, 15 s, 10 s
+# Marken im ftyp-Kasten von MP4-Dateien. QuickTime (`qt  `) benutzt denselben Aufbau und wird hier abgelehnt.
+VIDEO_MARKEN = re.compile(rb"iso[m2-9]|mp4[12]|avc1|M4V[ HP]|MSNV|dash")
+VIDEO_HINWEIS_LANG = ("Laut Anbieter scheitern Bearbeitungen hochgeladener Videos ueber 10 s meist bei Google. "
+                      "Besser mit video_start_s/video_end_s in Stuecke teilen.")
+
+
+def _mp4_vollstaendig(inhalt: bytes) -> bool:
+    """Ein MP4 ist eine Folge von Kaesten (Laenge, Art). Vorn steht `ftyp` mit einer MP4-Marke, jeder Kasten liegt ganz
+    in der Datei, und Verzeichnis (`moov`) und Bilddaten (`mdat`) sind da. Eine abgeschnittene Datei faellt hier auf."""
+    if inhalt[4:8] != b"ftyp" or not VIDEO_MARKEN.fullmatch(inhalt[8:12]):
+        return False
+    stelle, arten = 0, set()
+    while stelle < len(inhalt):
+        kopf = 8
+        laenge = int.from_bytes(inhalt[stelle:stelle + 4], "big")
+        if laenge == 1:                                             # 64-Bit-Laenge hinter der Art
+            kopf, laenge = 16, int.from_bytes(inhalt[stelle + 8:stelle + 16], "big")
+        elif laenge == 0:                                           # reicht bis zum Ende der Datei
+            laenge = len(inhalt) - stelle
+        if laenge < kopf or stelle + laenge > len(inhalt):
+            return False
+        arten.add(inhalt[stelle + 4:stelle + 8])
+        stelle += laenge
+    return {b"moov", b"mdat"} <= arten
+
+
+def _video_messen(inhalt: bytes) -> Dict[str, Any]:
+    """Laenge und Masse. Gemessen wird vor dem Hochladen: Danach laege der Film schon bei Google.
+
+    Dass es ein ganzes MP4 ist, belegt sein Aufbau, bevor ffprobe die fremde Datei liest. ffprobe selbst darf nur den
+    einen Demuxer und nur die lokale Datei benutzen. Es zaehlt die Bilder, die wirklich in der Datei stehen: Das
+    Verzeichnis allein verspricht auch Bilder, die fehlen. Dekodiert wird nicht. Fehler nennen nie Text aus der Datei
+    oder von ffprobe."""
+    unlesbar = HTTPException(status_code=422, detail={"error": "video_unreadable",
+                                                      "hint": ("Erwartet wird ein vollstaendiges MP4 mit Bildspur "
+                                                               "(nicht fragmentiert).")})
+    if not _mp4_vollstaendig(inhalt):
+        raise unlesbar
+    with tempfile.NamedTemporaryFile(suffix=".mp4") as f:
+        f.write(inhalt)
+        f.flush()
+        try:
+            r = subprocess.run(["ffprobe", "-v", "error", "-protocol_whitelist", "file", "-f", "mov",
+                                "-select_streams", "V:0", "-count_packets", "-show_entries",
+                                "stream=width,height,duration,nb_frames,nb_read_packets:stream_side_data=rotation:format=duration",
+                                "-of", "json", f.name], capture_output=True, text=True, timeout=30)
+        except FileNotFoundError:
+            raise HTTPException(status_code=503, detail={"error": "ffprobe_missing"})
+        except subprocess.TimeoutExpired:
+            raise unlesbar
+    # Auch bei rc 0 meldet ffprobe Schaeden nur als Text, etwa ein angeschnittenes letztes Bild, das mitgezaehlt wird.
+    if r.returncode != 0 or r.stderr.strip():
+        raise unlesbar
+    try:
+        d = json.loads(r.stdout)
+        bild = d["streams"][0]
+        breite, hoehe = int(bild["width"]), int(bild["height"])
+        dauer = float(bild.get("duration") or d["format"]["duration"])       # die Tonspur ist oft laenger als das Bild
+        if breite <= 0 or hoehe <= 0 or not (math.isfinite(dauer) and dauer > 0):
+            raise ValueError("Masse")
+        if not 0 < int(bild["nb_frames"]) == int(bild["nb_read_packets"]):      # fehlt eines: KeyError
+            raise ValueError("Bilder fehlen")
+        gedreht = any(abs(int(float(x.get("rotation") or 0))) % 180 == 90 for x in bild.get("side_data_list") or [])
+    except (ValueError, KeyError, IndexError, TypeError):
+        raise unlesbar
+    if gedreht:
+        breite, hoehe = hoehe, breite
+    return {"dauer_s": dauer, "seite": "portrait" if hoehe > breite else "landscape"}
+
+
+def _ausschnitt(dauer: float, von: float, bis: Optional[float]) -> tuple:
+    """-> (erstes Bild, Endbild), genau so, wie sie an Flow gehen. Laenge, Hinweis und Kosten folgen nur daraus.
+    Flow zaehlt bis 360, der Ausschnitt muss also in den ersten 15 s liegen. Was darueber hinausgeht, schnitte Flow
+    still ab, hier wird es abgelehnt."""
+    film = math.floor(dauer * VIDEO_BILDER_JE_S + 0.01)         # nur ganze Bilder; 15,02 s sind 360
+    start = round(von * VIDEO_BILDER_JE_S)
+    ende = film if bis is None else min(round(bis * VIDEO_BILDER_JE_S), film)
+    if ende > VIDEO_MAX_BILD or ende - start < VIDEO_MIN_BILDER:
+        raise HTTPException(status_code=422, detail={
+            "error": "video_range_invalid", "video_duration_s": round(dauer, 2),
+            "range": [von, round(ende / VIDEO_BILDER_JE_S, 2)], "min_s": 3, "latest_end_s": 15,
+            "hint": ("Flow liest nur die ersten 15 s. Ausschnitt mit video_start_s und video_end_s waehlen, "
+                     "spaetere Stellen vorher als eigenes MP4 schneiden.")})
+    return start, ende
 
 
 # --- Ergebnis sichern --------------------------------------------------------
@@ -497,20 +601,43 @@ class FlowVideoRequest(BaseModel):
     prompt: str = Field(..., min_length=1, description="Szene/Bewegung")
     model: Optional[str] = Field(default=None, description=f"{', '.join(MODELLE)}; Vorgabe {VORGABE_MODELL}")
     aspect_ratio: str = Field(default="landscape", description="landscape (16:9) | portrait (9:16)")
-    duration: int = Field(default=8, description="Sekunden; Veo 4/6/8, quality nur 8, omni-flash 4-10, omni-flash-1.2 3-15")
+    duration: int = Field(default=8, description="Sekunden; Veo 4/6/8, quality nur 8, omni-flash 4-10, omni-flash-1.2 3-15. Nicht mit reference_video")
     resolution: str = Field(default="720p", description="720p | 360p (360p nur Omni)")
     count: int = Field(default=1, ge=1, le=4, description="Clips je Auftrag (1-4), jeder kostet")
     start_image: Optional[str] = Field(default=None, description="Startbild: Storage-ID oder https-Adresse")
     end_image: Optional[str] = Field(default=None, description="Endbild (braucht start_image)")
+    reference_video: Optional[str] = Field(default=None, description=(
+        "Video bearbeiten: MP4 als Storage-ID oder https-Adresse, hoechstens 100 MB. ACHTUNG: Der ganze Film geht an "
+        "useapi.net und Google und bleibt dort, auch mit private=true und auch, wenn nur ein Ausschnitt bearbeitet "
+        "wird. Wer weniger weitergeben darf, schneidet vorher selbst. Nur omni-flash-1.2, nicht mit "
+        "start_image/end_image/duration. Das Ergebnis ist so lang wie der Ausschnitt; er ist mindestens 3 s lang, liegt in den ersten 15 s und klappt sicher nur bis 10 s"))
+    video_start_s: float = Field(default=0, ge=0, description="Beginn des bearbeiteten Ausschnitts in Sekunden; gesendet wird der ganze Film")
+    video_end_s: Optional[float] = Field(default=None, gt=0, description="Ende des bearbeiteten Ausschnitts in Sekunden; gesendet wird der ganze Film")
     wait_for_result: bool = Field(default=False, description="true = bis zum Ende warten (60-180 s)")
     timeout_s: int = Field(default=300, ge=30, le=600)
     save_to_storage: bool = Field(default=True, description="Google-Links verfallen nach ~6 h")
     collection_id: Optional[str] = Field(default="ai-generated-video")
     link_id: Optional[str] = None
     max_credits: Optional[int] = Field(default=None, description="Abbruch vor dem Auftrag, wenn die Schaetzung hoeher liegt")
-    private: bool = Field(default=False, description="true = Clips vertraulich ablegen (anonym 403), an den angemeldeten Agenten gebunden")
+    private: bool = Field(default=False, description="true = Clips vertraulich ablegen (anonym 403), an den angemeldeten Agenten gebunden. Gilt nur fuer das Ergebnis, Vorlagen gehen immer an useapi.net und Google")
     confirm_api_billing: Optional[bool] = Field(
         default=False, description="Pflicht true: verbraucht Flow-Credits des Ultra-Kontos und Captcha-Loesungen")
+
+
+def _bearbeiten_pruefen(request: FlowVideoRequest, modell: str) -> None:
+    """Was sich mit einem Video nicht vertraegt, vor jedem Aufruf."""
+    if modell != VIDEO_MODELL:
+        raise HTTPException(status_code=422, detail={"error": "model_without_video_input", "got": modell,
+                                                     "allowed": [VIDEO_MODELL]})
+    stoert = [n for n in ("duration", "start_image", "end_image")
+              if n in request.model_fields_set and getattr(request, n) is not None]
+    if stoert:
+        raise HTTPException(status_code=422, detail={
+            "error": "not_with_reference_video", "fields": stoert,
+            "hint": "Das Ergebnis ist so lang wie der Ausschnitt: video_start_s und video_end_s."})
+    if request.video_end_s is not None and request.video_end_s <= request.video_start_s:
+        raise HTTPException(status_code=422, detail={"error": "video_range_invalid",
+                                                     "hint": "video_end_s muss nach video_start_s liegen."})
 
 
 @router.post("/genvideo/flow")
@@ -524,11 +651,16 @@ async def flow_video(request: FlowVideoRequest,
             "hint": ("Verbraucht Flow-Credits des Google-Ultra-Kontos und je Clip eine Captcha-Loesung. "
                      "`confirm_api_billing: true` mitschicken."),
         })
-    modell = (request.model or VORGABE_MODELL).strip()
+    bearbeiten = request.reference_video is not None
+    modell = (request.model or (VIDEO_MODELL if bearbeiten else VORGABE_MODELL)).strip()
     if modell not in MODELLE:
         raise HTTPException(status_code=422, detail={"error": "unknown_model", "got": modell,
                                                      "available": list(MODELLE)})
-    if request.duration not in MODELLE[modell]:
+    if bearbeiten:
+        _bearbeiten_pruefen(request, modell)
+    elif request.video_start_s or request.video_end_s is not None:
+        raise HTTPException(status_code=422, detail={"error": "video_range_requires_reference_video"})
+    elif request.duration not in MODELLE[modell]:
         raise HTTPException(status_code=422, detail={"error": "duration_not_supported", "model": modell,
                                                      "got": request.duration, "allowed": list(MODELLE[modell])})
     seite = _SEITEN.get(request.aspect_ratio.strip().lower())
@@ -541,16 +673,29 @@ async def flow_video(request: FlowVideoRequest,
                                                      "hint": "720p; 360p nur bei omni-flash*"})
     if request.end_image and not request.start_image:
         raise HTTPException(status_code=422, detail={"error": "end_image_requires_start_image"})
-    schaetzung = credits_schaetzung(modell, request.duration, aufl, request.count)
+    _token()  # 503 vor jedem Laden und Hochladen
+
+    body: Dict[str, Any] = {"prompt": request.prompt, "model": modell, "aspectRatio": seite,
+                            "resolution": aufl, "count": request.count, "async": True}
+    dauer, film = request.duration, None
+    if bearbeiten:
+        film, _ = await _quelle_laden(request.reference_video, "video", VIDEO_MAX_MB, ("video/mp4",))
+        mass = await asyncio.to_thread(_video_messen, film)
+        start, ende = _ausschnitt(mass["dauer_s"], request.video_start_s, request.video_end_s)
+        body.update({"startFrameIndex_1": start, "endFrameIndex_1": ende})
+        bilder = ende - start
+        if "aspect_ratio" not in request.model_fields_set:
+            body["aspectRatio"] = mass["seite"]
+        dauer = math.ceil(bilder / VIDEO_BILDER_JE_S)          # angefangene Sekunden zaehlen voll
+    else:
+        body["duration"] = dauer
+    schaetzung = credits_schaetzung(modell, dauer, aufl, request.count)
     if request.max_credits is not None and schaetzung is not None and schaetzung > request.max_credits:
         raise HTTPException(status_code=422, detail={"error": "over_max_credits",
                                                      "estimated_credits": schaetzung,
                                                      "max_credits": request.max_credits})
-    _token()  # 503 vor jedem Bild-Upload
-
-    body: Dict[str, Any] = {"prompt": request.prompt, "model": modell, "aspectRatio": seite,
-                            "duration": request.duration, "resolution": aufl,
-                            "count": request.count, "async": True}
+    if film is not None:
+        body["referenceVideo_1"] = await _asset_anlegen(film, "video/mp4", timeout=300.0)
     if request.start_image:
         body["startImage"] = await _bild_hochladen(request.start_image)
     if request.end_image:
@@ -558,7 +703,8 @@ async def flow_video(request: FlowVideoRequest,
 
     from ai.services import bild_verbrauch as bv
     agent, quelle = bv.aufrufer(authorization, x_agent_name)
-    antwort = await _flow("POST", "/videos", json_body=body)
+    # Nach einem Upload wartet useapi auch bei async rund 30 s, bis Google das Video verarbeitet hat.
+    antwort = await _flow("POST", "/videos", json_body=body, timeout=240.0 if bearbeiten else 60.0)
     job_id = antwort.get("jobid") or antwort.get("jobId")
     if not job_id:
         raise HTTPException(status_code=502, detail={"error": "flow_without_job_id"})
@@ -569,13 +715,20 @@ async def flow_video(request: FlowVideoRequest,
                             "private": bool(request.private),
                             **_konto_fuer_akte(),
                             "angelegt": time.time(), "estimated_credits": schaetzung})
-    logger.info("flow: Auftrag %s (%s, %ss, x%d) von %s", job_id, modell, request.duration,
-                request.count, agent)
+    logger.info("flow: Auftrag %s (%s, %s, %ss, x%d) von %s", job_id, modell,
+                "Bearbeitung" if bearbeiten else "neu", dauer, request.count, agent)
 
     if not request.wait_for_result:
-        return {"job_id": job_id, "status": antwort.get("status") or "created", "model": modell,
-                "estimated_credits": schaetzung,
-                "hint": f"Stand: GET /ai/genvideo/flow/status/{job_id} (meist 60-180 s)"}
+        out = {"job_id": job_id, "status": antwort.get("status") or "created", "model": modell,
+               "estimated_credits": schaetzung,
+               "hint": f"Stand: GET /ai/genvideo/flow/status/{job_id} (meist 60-180 s)"}
+        if modell in EINGESTELLT:
+            out["runs_as"] = EINGESTELLT[modell]
+        if bearbeiten:
+            out["edit_seconds"] = round(bilder / VIDEO_BILDER_JE_S, 2)
+            if bilder > VIDEO_SICHER_BILDER:
+                out["warning"] = VIDEO_HINWEIS_LANG
+        return out
 
     frist = time.monotonic() + request.timeout_s
     job: Dict[str, Any] = antwort
