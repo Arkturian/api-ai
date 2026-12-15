@@ -289,14 +289,47 @@ async def _video_sichern(url: str, collection_id: Optional[str], link_id: Option
     return await _datei_sichern(url, None, "video/mp4", collection_id, link_id, name, **ablage)
 
 
+def _host(url: Optional[str]) -> Optional[str]:
+    """Nur der Host einer Adresse: Pfad und Abfrage von Google sind signiert."""
+    from urllib.parse import urlparse
+    try:
+        return urlparse(url or "").netloc or None
+    except ValueError:
+        return None
+
+
+async def _laden(c: httpx.AsyncClient, url: str, mime: str, grenze: int):
+    async with c.stream("GET", url, follow_redirects=True) as r:
+        r.raise_for_status()
+        buf = bytearray()
+        async for teil in r.aiter_bytes(65536):
+            buf.extend(teil)
+            if len(buf) > grenze:
+                raise ValueError("file exceeds size cap")
+        return buf, (r.headers.get("content-type") or mime).split(";")[0].strip() or mime
+
+
+async def _asset_adresse(media_id: str) -> Optional[str]:
+    """Frische signierte Adresse ueber useapi (GET /assets/{mediaGenerationId}).
+
+    Seit 15.12.2026 antwortet Google auf die fifeUrl (lh3.googleusercontent.com/asb/…)
+    mit 403; /assets liefert eine Adresse auf flow-content.google (#6724)."""
+    from urllib.parse import quote
+    antwort = await _flow("GET", f"/assets/{quote(media_id, safe='')}")
+    return antwort.get("url") or None
+
+
 async def _datei_sichern(url: Optional[str], inhalt: Optional[bytes], mime: str,
                          collection_id: Optional[str], link_id: Optional[str], name: str,
                          privat: bool = False, grant_scope: Optional[str] = None,
-                         mandant: Optional[str] = None, konto=None) -> Dict[str, Any]:
+                         mandant: Optional[str] = None, konto=None,
+                         media_id: Optional[str] = None) -> Dict[str, Any]:
     """Ergebnis von Google (Link oder Bytes) in den Storage legen.
 
     `mandant`: Herkunft fuer storage-api (#4132). Spaet gesicherte Videos nehmen
-    ihn aus der Akte des Auftrags, sonst gilt der gepruefte Mandant des Aufrufs."""
+    ihn aus der Akte des Auftrags, sonst gilt der gepruefte Mandant des Aufrufs.
+    `media_id`: mediaGenerationId; scheitert der Link mit einem HTTP-Status, holt
+    AiApi einmal eine frische Adresse ueber /assets (#6724)."""
     from ai.services import aufruf
     from ai.clients.storage_client import storage_api_key
     storage_url = os.getenv("STORAGE_API_URL", "https://api-storage.arkturian.com")
@@ -306,14 +339,23 @@ async def _datei_sichern(url: Optional[str], inhalt: Optional[bytes], mime: str,
             if inhalt is not None:
                 buf = bytearray(inhalt)
             else:
-                async with c.stream("GET", url, follow_redirects=True) as r:
-                    r.raise_for_status()
-                    buf = bytearray()
-                    async for teil in r.aiter_bytes(65536):
-                        buf.extend(teil)
-                        if len(buf) > grenze:
-                            raise ValueError("file exceeds size cap")
-                    mime = (r.headers.get("content-type") or mime).split(";")[0].strip() or mime
+                try:
+                    buf, mime = await _laden(c, url, mime, grenze)
+                except httpx.HTTPStatusError as e:
+                    if not media_id:
+                        raise
+                    logger.warning("flow: Link %s von %s, hole Adresse ueber /assets",
+                                   e.response.status_code, _host(str(e.request.url)))
+                    try:
+                        frisch = await _asset_adresse(media_id)
+                    except HTTPException as fe:
+                        logger.warning("flow: /assets gescheitert: %s",
+                                       (fe.detail or {}).get("flow_status") if isinstance(fe.detail, dict)
+                                       else fe.status_code)
+                        raise e
+                    if not frisch:
+                        raise
+                    buf, mime = await _laden(c, frisch, mime, grenze)
             daten = {"is_public": "false" if privat else "true", "analyze": "false", "ai_mode": "none",
                      "reuse_existing": "false"}
             if privat:
@@ -345,8 +387,13 @@ async def _datei_sichern(url: Optional[str], inhalt: Optional[bytes], mime: str,
                                    "lesen nur Besitzer und Admins.")
             return out
     except Exception as e:
-        logger.warning("flow: Sichern fehlgeschlagen: %s", type(e).__name__)
-        return {"storage_object_id": None, "save_error": type(e).__name__}
+        out = {"storage_object_id": None, "save_error": type(e).__name__}
+        if isinstance(e, httpx.HTTPStatusError):
+            out["save_status"] = e.response.status_code
+            out["save_host"] = _host(str(e.request.url))
+        logger.warning("flow: Sichern fehlgeschlagen: %s %s von %s", out["save_error"],
+                       out.get("save_status", "-"), out.get("save_host", "-"))
+        return out
 
 
 def _clips(job: Dict[str, Any]) -> List[Dict[str, Any]]:
@@ -375,7 +422,8 @@ async def _abschliessen(job_id: str, job: Dict[str, Any], *, sichern: bool,
                                                   **privat_ablage(bool(akte.get("private")),
                                                                   akte.get("agent") or "", akte.get("quelle") or ""),
                                                   **({"mandant": akte["mandant"]} if akte.get("mandant") else {}),
-                                                  konto=_konto_aus_akte(akte))
+                                                  konto=_konto_aus_akte(akte),
+                                                  media_id=m.get("mediaGenerationId"))
         akte["gesichert"] = gesichert
         if not akte.get("gebucht") and _clips(job):
             from ai.services import bild_verbrauch as bv
@@ -682,13 +730,14 @@ async def flow_image(request: FlowImageRequest,
             inhalt = base64.b64decode(g["encodedImage"])
         ablage = privat_ablage(bool(request.private), agent, quelle)
         gesichert = await _datei_sichern(g.get("fifeUrl"), inhalt, "image/png", request.collection_id,
-                                         request.link_id, f"flow_{modell}_{i}_{int(time.time())}.png", **ablage)
+                                         request.link_id, f"flow_{modell}_{i}_{int(time.time())}.png", **ablage,
+                                         media_id=g.get("mediaGenerationId"))
         eintrag = {"storage_object_id": gesichert.get("storage_object_id"),
                    "image_url": gesichert.get("storage_url"),
                    "media_generation_id": g.get("mediaGenerationId"),
                    "model_name_type": g.get("modelNameType"),  # Rohwert von Flow: welches Modell wirklich lief
                    "seed": g.get("seed"), "save_error": gesichert.get("save_error")}
-        for k in ("private", "grant_scope", "hint"):
+        for k in ("private", "grant_scope", "hint", "save_status", "save_host"):
             if k in gesichert:
                 eintrag[k] = gesichert[k]
         if hoch and g.get("mediaGenerationId"):
@@ -719,6 +768,14 @@ async def flow_image(request: FlowImageRequest,
                   storage_id=eintrag.get("storage_object_id"), request_id=job_id)
     if not bilder:
         raise HTTPException(status_code=502, detail={"error": "flow_no_images", "job_id": job_id})
+    if not any(b.get("storage_object_id") for b in bilder):
+        # #6724: kein Bild gesichert -> kein 200 ohne Adresse; der Aufrufer darf es erneut versuchen.
+        erstes = bilder[0]
+        raise HTTPException(status_code=502, detail={
+            "error": "flow_save_failed", "retryable": True, "job_id": job_id,
+            "media_generation_ids": [b.get("media_generation_id") for b in bilder],
+            "save_error": erstes.get("save_error"), "save_status": erstes.get("save_status"),
+            "save_host": erstes.get("save_host")})
     out: Dict[str, Any] = {"job_id": job_id, "model": modell, "routed_via": "google-flow", "images": bilder,
                            "image_url": bilder[0]["image_url"], "storage_object_id": bilder[0]["storage_object_id"]}
     if antwort.get("remainingCredits") is not None:

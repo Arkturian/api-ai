@@ -462,3 +462,71 @@ def test_scope_fuer_wie_storage_mcp():
     assert fr.scope_fuer("Ä b") == "cloud-session-x:" + "Ä b".encode().hex()
     assert fr.privat_ablage(True, "A", "header") == {"privat": True, "grant_scope": None}
     assert fr.privat_ablage(False, "A", "jwt") == {}
+
+
+# --- #6724: fifeUrl 403 -> Adresse ueber /assets, sonst 502 statt 200 ohne Bild ---
+
+class Fife403(BildUpstream):
+    """Google sperrt die fifeUrl (15.12.2026), /assets liefert eine neue Adresse."""
+    assets_ok = True
+
+    def handler(self, req):
+        u = str(req.url)
+        if req.method == "POST" and u.endswith("/images"):
+            self.aufrufe.append((req.method, u))
+            return httpx.Response(200, json={"jobId": "ji6724", "media": [
+                {"image": {"generatedImage": {"mediaGenerationId": "g/1", "seed": 5,
+                                              "fifeUrl": "https://lh3.example/asb/geheim"}}}]})
+        if req.method == "GET" and u.startswith("https://lh3.example/"):
+            self.aufrufe.append((req.method, u))
+            return httpx.Response(403, text="<html>Error 403</html>")
+        if req.method == "GET" and "/assets/" in u:
+            self.aufrufe.append((req.method, u))
+            if not self.assets_ok:
+                return httpx.Response(503, json={"error": "noch nicht"})
+            return httpx.Response(200, json={"url": "https://flow-content.example/x.jpg",
+                                             "mediaGenerationId": "g/1"})
+        if req.method == "GET" and u.startswith("https://flow-content.example/"):
+            self.aufrufe.append((req.method, u))
+            return httpx.Response(200, content=b"JPG", headers={"content-type": "image/jpeg"})
+        return super().handler(req)
+
+
+@pytest.fixture
+def f403(monkeypatch, tmp_path):
+    u = Fife403()
+    monkeypatch.setenv("USEAPI_TOKEN", "t")
+    monkeypatch.setenv("FLOW_JOBS_DIR", str(tmp_path / "jobs"))
+    monkeypatch.setenv("VERBRAUCH_DIR", str(tmp_path / "verbrauch"))
+    monkeypatch.setattr(fr, "_client", lambda timeout=60.0: httpx.AsyncClient(
+        transport=httpx.MockTransport(u.handler)))
+    import ai.clients.storage_client as sc
+    monkeypatch.setattr(sc, "storage_api_key", lambda: "k")
+    u.tmp = tmp_path
+    return u
+
+
+def test_6724_fife_403_holt_adresse_ueber_assets(f403, client, caplog):
+    import logging
+    caplog.set_level(logging.WARNING, logger="ai.routes.flow_routes")
+    r = client.post("/ai/genimage/flow", json={"prompt": "Haus", "confirm_api_billing": True})
+    assert r.status_code == 200, r.text
+    b = r.json()
+    assert b["storage_object_id"] == 701 and b["image_url"].endswith("/storage/media/701")
+    assert ("GET", "https://api.useapi.net/v1/google-flow/assets/g%2F1") in f403.aufrufe
+    log = caplog.text
+    assert "403" in log and "lh3.example" in log and "geheim" not in log
+
+
+def test_6724_ohne_bytes_502_statt_200_ohne_adresse(f403, client, caplog):
+    import logging
+    caplog.set_level(logging.WARNING, logger="ai.routes.flow_routes")
+    f403.assets_ok = False
+    r = client.post("/ai/genimage/flow", json={"prompt": "Haus", "confirm_api_billing": True})
+    assert r.status_code == 502, r.text
+    d = r.json()["detail"]
+    assert d["error"] == "flow_save_failed" and d["retryable"] is True
+    assert d["job_id"] == "ji6724" and d["media_generation_ids"] == ["g/1"]
+    assert d["save_status"] == 403 and d["save_host"] == "lh3.example"
+    assert f403.uploads == 0
+    assert "geheim" not in caplog.text and "geheim" not in r.text
