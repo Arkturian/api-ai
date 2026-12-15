@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import ctypes
 import errno
 import fcntl
 import grp
@@ -50,7 +51,7 @@ import time
 import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Dict, Iterator, List, Optional, Tuple
+from typing import Callable, Dict, Iterator, List, Optional, Set, Tuple
 
 DIENST, CLI_GRUPPE, CODEX, AGY = "apiai", "apiai-cli", "apiai-codex", "apiai-agy"
 HEIME = {DIENST: "/var/lib/api-ai", CODEX: "/var/lib/api-ai-codex", AGY: "/var/lib/apiai-agy"}   # fest in den Wrappern
@@ -96,6 +97,15 @@ def _besitz(ziel, uid: int, gid: int, dir_fd: Optional[int] = None) -> None:
         os.chown(ziel, uid, gid, dir_fd=dir_fd, follow_symlinks=False)
 
 
+def _umbenennen_neu(von: str, nach: str, ordner: int) -> None:
+    """Umbenennen in einem Schritt, ohne ein vorhandenes Ziel zu ersetzen (renameat2, RENAME_NOREPLACE). link und
+    danach unlink waeren zwei Schritte: Ein harter Abbruch dazwischen hinterliesse eine Datei mit zwei Namen."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.renameat2(ordner, os.fsencode(von), ordner, os.fsencode(nach), ctypes.c_uint(1)) != 0:
+        nummer = ctypes.get_errno()
+        raise OSError(nummer, os.strerror(nummer), nach)
+
+
 def _abdruck(inhalt: bytes) -> str:
     return hashlib.sha256(inhalt).hexdigest()
 
@@ -111,10 +121,13 @@ class Dienstbenutzer:
     lauf: Callable[..., subprocess.CompletedProcess] = _lauf
     health: Callable[[int], dict] = _health
     besitz: Callable[..., None] = _besitz
+    umbenennen_neu: Callable[[str, str, int], None] = _umbenennen_neu
     warten: Callable[[float], None] = time.sleep
     # Kennung des Laufs: Zwischendateien tragen sie im Namen. So sind nach einem harten Abbruch genau die eigenen
     # erkennbar, und fremde bleiben liegen.
     kennung: str = field(default_factory=lambda: secrets.token_hex(8))
+    # Zwischendateien, die dieser Prozess selbst angelegt und noch nicht abgelegt oder entfernt hat.
+    angelegt: Set[str] = field(default_factory=set)
 
     # --- Orte ------------------------------------------------------------------
 
@@ -204,7 +217,8 @@ class Dienstbenutzer:
             # Scheitert schon das Anlegen, gehoert eine vorhandene Datei dieses Namens nicht uns.
             fd = os.open(zwischen, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600,
                          dir_fd=ofd)
-            abgelegt = False
+            meine, abgelegt = str(p.parent / zwischen), False
+            self.angelegt.add(meine)
             try:
                 with os.fdopen(fd, "wb") as f:
                     f.write(inhalt)
@@ -215,19 +229,20 @@ class Dienstbenutzer:
                     os.fchmod(f.fileno(), rechte)
                     os.fsync(f.fileno())
                 if neu:
-                    # link scheitert, wenn es das Ziel gibt; nach dem Entfernen ist es wieder genau ein Eintrag.
-                    os.link(zwischen, p.name, src_dir_fd=ofd, dst_dir_fd=ofd, follow_symlinks=False)
+                    self.umbenennen_neu(zwischen, p.name, ofd)
                     abgelegt = True
-                    os.unlink(zwischen, dir_fd=ofd)
                 else:
                     os.replace(zwischen, p.name, src_dir_fd=ofd, dst_dir_fd=ofd)
+                self.angelegt.discard(meine)
                 os.fsync(ofd)
             except Exception:
                 # Ganz oder gar nicht: Ein neu abgelegtes Ziel verschwindet wieder, sonst hiesse „gescheitert“ beim
                 # Aufrufer etwas anderes als auf der Platte.
-                for name in [zwischen] + ([p.name] if abgelegt else []):
-                    with contextlib.suppress(FileNotFoundError):
-                        os.unlink(name, dir_fd=ofd)
+                if abgelegt:
+                    os.unlink(p.name, dir_fd=ofd)
+                elif meine in self.angelegt:
+                    os.unlink(zwischen, dir_fd=ofd)
+                    self.angelegt.discard(meine)
                 raise
 
     def _zwischen(self, name: str) -> str:
@@ -591,14 +606,27 @@ class Dienstbenutzer:
             self._vermerken(v, "rueckgabe")
             self._anmeldung_verschieben(ziel, v["quelle"], *v["quelle_rechte"])
 
-    def _reste_weg(self, v: dict) -> None:
-        """Eigene Zwischendateien eines harten Abbruchs. Eine davon kann die Anmeldung enthalten oder als zweiter
-        Eintrag auf sie zeigen."""
+    def _reste_weg(self) -> None:
+        """Zwischendateien dieses Laufs, deren Entfernen gescheitert war. Nur belegt eigene: Eine fremde Datei, die
+        zufaellig so heisst, steht nicht in der Liste."""
+        for pfad in sorted(self.angelegt):
+            self.weg(pfad)
+            self.angelegt.discard(pfad)
+
+    def _reste_eines_abbruchs(self, v: dict) -> None:
+        """Zwischendateien eines frueheren, hart abgebrochenen Laufs, erkennbar an seiner Kennung im Vermerk. Eine
+        davon kann die Anmeldung enthalten."""
         self.kennung = v["kennung"]
         orte = [f"{self.konto_home}/auth.json", self.VERMERK, *v["dateien"]] + ([v["quelle"]] if v["quelle"] else [])
         for pfad in orte:
             p = Path(pfad)
             self.weg(str(p.parent / self._zwischen(p.name)))
+
+    def _konflikte(self, v: dict, laeuft: bool) -> None:
+        """Alles, woran die Ruecknahme scheitern wuerde. Nur lesen."""
+        self._lage(v)
+        self._eigene_dateien(v)
+        self._bestand(laeuft)
 
     def _eigene_dateien(self, v: dict) -> List[str]:
         """Drop-in und Umgebung, die dieses Skript geschrieben hat. Liegt dort etwas anderes, wird nichts geloescht."""
@@ -848,27 +876,37 @@ class Dienstbenutzer:
                 raise Abgelehnt(f"der Vermerk gehoert zu {v['unit']}")
             self.konto, self.port, self.agy, self.app = v["konto"], v["port"], v["agy"], v["app"]
             try:
-                self._reste_weg(v)
-            except Gescheitert as e:
-                raise Abgelehnt(f"Lage unklar: {e}") from None
-            self._lage(v)                                    # unklar: ablehnen, solange der Dienst noch laeuft
-            self._eigene_dateien(v)
-            self._zurueck(v)
+                self._reste_eines_abbruchs(v)
+                if v["phase"] != "angehalten":
+                    self._konflikte(v, laeuft=True)          # ablehnen, solange der Dienst noch laeuft
+            except (Abgelehnt, Gescheitert, OSError) as e:
+                if v["phase"] == "fertig":
+                    raise Abgelehnt(f"Lage unklar: {e}") from None
+                raise Gescheitert(f"Lage unklar: {e}. {self.UNFERTIG}") from None
+            try:
+                self._zurueck(v)
+            except Abgelehnt as e:                           # ab hier ist schon etwas geaendert
+                raise Gescheitert(f"{e}. {self.UNFERTIG}") from e
+
+    UNFERTIG = "Der Rueckweg ist nicht fertig: Ursache beheben, dann `zurueck` erneut aufrufen"
 
     def _zurueck(self, v: dict) -> None:
         """Entscheidet nach dem, was wirklich da ist, nicht nach der Phase. Ist die Lage der Anmeldung unklar, startet
         der Dienst nicht, und der Vermerk bleibt."""
-        self._reste_weg(v)
+        self._reste_weg()
         if v["phase"] == "angehalten":                       # bis hierher wurde nur angehalten
             self._starten()
             self.weg(self.VERMERK)
             return
         try:
             self._anhalten()
-        except Gescheitert as e:
+            self._konflikte(v, laeuft=False)                 # nochmals, jetzt kann niemand mehr etwas austauschen
+        except (Abgelehnt, Gescheitert, OSError) as e:
+            if v["phase"] != "fertig":                       # halber Stand: so darf der Dienst nicht starten
+                raise Gescheitert(f"{e}. Der Dienst steht. {self.UNFERTIG}") from e
             self._starten()
             raise Gescheitert(f"{e}. Nichts zurueckgerollt, der Dienst laeuft weiter") from e
-        self._eigene_dateien(v)                              # vor der ersten Ruecknahme
+        self._vermerken(v, "rueckgabe")                      # ab hier ist der Stand nicht mehr vollstaendig
         self._anmeldung_zurueck(v)
         vorher = v["bestand"]
         w_uid, w_gid = vorher["."][2:4]

@@ -148,15 +148,19 @@ $D zurueck    --unit agentos-api-ai                               # Rückweg
   Abbruch. Die Anmeldung geht in ihrer neuesten Fassung an den Ort zurück, von dem sie kam.
   - Liegt dort inzwischen eine andere oder fehlt sie an beiden Orten, lehnt `zurueck` ab, und der Dienst läuft weiter.
     Ein Mensch entscheidet dann, welche gilt, und entfernt die falsche. Überschrieben wird nie.
-  - Läuft nach dem Anhalten noch ein Prozess eines Dienstkontos, oder lässt sich ein laufender Prozess nicht lesen, ändert
-    er nichts und startet den Dienst wieder.
+  - Liegt im Zustandsordner etwas, das root nicht gefahrlos umbesitzen kann, etwa eine Datei mit zwei Namen, lehnt er
+    ebenso ab, bevor er den Dienst anhält.
+  - Läuft nach dem Anhalten noch ein Prozess eines Dienstkontos, lässt sich einer nicht lesen oder taucht erst jetzt ein
+    Konflikt auf, ändert er nichts und startet den Dienst wieder (Exit 4). War der Stand schon vorher nur halb, bleibt
+    der Dienst stehen, bis `zurueck` durchläuft.
   - Bricht er mittendrin ab, ruft man `zurueck` einfach erneut auf. Er erkennt die eigene, auch die inzwischen erneuerte
     Anmeldung wieder und räumt nur eigene Zwischendateien weg.
   - Drop-in und Umgebungsdatei löscht er nur, wenn ihr Inhalt noch der geschriebene ist. Hat sie jemand geändert, lehnt er
     ab, solange der Dienst läuft. Gibt es einen der beiden Orte schon vorher, lehnt `umschalten` ab.
   - Dateien, die seit dem Umschalten neu oder ersetzt sind, gehören danach root und behalten ihre Rechte ohne setuid.
 - **Exit:** 2 = abgelehnt, nichts geändert. 3 = gescheitert und von selbst zurückgerollt. 4 = der Vermerk liegt noch, ein
-  Mensch muss hin. Er liegt in `/var/lib/api-ai-sicherung` (nur root) und enthält keine Anmeldung, nur ihren Abdruck.
+  Mensch muss hin und danach `zurueck` erneut aufrufen. Der Vermerk liegt in `/var/lib/api-ai-sicherung` (nur root) und
+  enthält keine Anmeldung, nur ihren Abdruck.
 - **Dienstkonten,** die es schon gibt, müssen getrennte Kennungen, die eigene Hauptgruppe und außer `apiai-cli` keine
   weitere Gruppe haben. Kein fremdes Konto darf in einer ihrer Gruppen sein, auch nicht über seine Hauptgruppe. Sonst lehnt
   schon `einrichten` ab.

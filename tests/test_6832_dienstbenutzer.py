@@ -127,6 +127,13 @@ class Box:
         return subprocess.CompletedProcess(befehl, rc, aus, "")
 
 
+@pytest.fixture(autouse=True)
+def ohne_fsync(monkeypatch):
+    """Was ein Stromausfall auf der Platte anrichtet, prueft hier niemand. Echtes fsync macht die Laeufe ueber alle
+    Zugriffe auf einem belasteten Rechner um ein Vielfaches langsamer. Gezaehlt und gestoert wird der Aufruf trotzdem."""
+    monkeypatch.setattr(os, "fsync", lambda fd: None)
+
+
 @pytest.fixture
 def box(tmp_path, monkeypatch):
     return _box(tmp_path / "box", monkeypatch)
@@ -151,6 +158,7 @@ def _box(w, monkeypatch):
     def besitz(ziel, uid, gid, dir_fd=None):
         s = os.fstat(ziel) if isinstance(ziel, int) else os.stat(ziel, dir_fd=dir_fd, follow_symlinks=False)
         b.besitz[s.st_ino] = (uid, gid)
+    b.besitz_setzen = besitz
     b.lege("/usr/bin/node")
     b.lege("/usr/lib/node_modules/@openai/codex/package.json", json.dumps({"version": "0.177.4"}))
     b.lege("/opt/agentos/api-ai/.env", "API_ACCESS_KEY=geheim-wert")
@@ -364,11 +372,11 @@ def test_fremde_anmeldung_am_alten_ort_wird_nie_ueberschrieben(bereit, konto_da)
     assert (b.w / KONTO).exists() is konto_da
 
 
-@pytest.mark.parametrize("stelle", ["link", "fsync", "unlink", "fchmod"])
+@pytest.mark.parametrize("stelle", ["umbenennen", "fsync", "unlink", "fchmod"])
 def test_abbruch_beim_verschieben_hinterlaesst_genau_eine_anmeldung(bereit, monkeypatch, stelle):
     """Auch die Zwischendatei enthaelt eine Anmeldung. Bei `unlink` liegt sie schon an beiden Orten."""
     b = bereit
-    echt, scharf = getattr(os, stelle), []
+    echt, scharf = b.d.umbenennen_neu if stelle == "umbenennen" else getattr(os, stelle), []
 
     def kaputt(*a, **k):
         if scharf and scharf.pop():
@@ -389,7 +397,7 @@ def test_abbruch_beim_verschieben_hinterlaesst_genau_eine_anmeldung(bereit, monk
             scharf.clear()
             monkeypatch.setattr(b.d, "weg", lambda p: db.Dienstbenutzer.weg(b.d, p))
             monkeypatch.setattr(b.d, "_anmeldung_verschieben", echt_verschieben)
-    monkeypatch.setattr(os, stelle, kaputt)
+    monkeypatch.setattr(*((b.d, "umbenennen_neu") if stelle == "umbenennen" else (os, stelle)), kaputt)
     monkeypatch.setattr(b.d, "_anmeldung_verschieben", verschieben)
     with pytest.raises(db.Gescheitert, match="Zurueckgerollt"):
         b.d.umschalten("verschieben")
@@ -415,43 +423,6 @@ def test_harter_abbruch_in_jeder_phase_ist_mit_zurueck_heilbar(bereit, monkeypat
         b.d.umschalten("verschieben")
     b.d.zurueck()
     assert anmeldungen(b) == [HAUPT] and not b.umgestellt and not vermerk(b).exists() and b.gesund
-
-
-@pytest.mark.parametrize("richtung", ["hin", "zurueck"])
-@pytest.mark.parametrize("stelle", ["link", "unlink", "replace", "nach link"])
-def test_harter_abbruch_mitten_im_verschieben(bereit, monkeypatch, richtung, stelle):
-    """Zwischen Schreiben, Ablegen und Entfernen. Die Zwischendatei enthaelt die Anmeldung und ist nach dem Ablegen
-    ein zweiter Eintrag auf sie. Danach gibt es genau eine, und `zurueck` laesst sich wiederholen."""
-    b = bereit
-    soll = "anmeldung-haupt"
-    if richtung == "zurueck":
-        b.d.umschalten("verschieben")
-        soll = "anmeldung-erneuert"
-        b.lege(KONTO, soll)
-    echt_v, name = b.d._anmeldung_verschieben, stelle.split()[-1]
-    echt_os = getattr(os, name)
-
-    def hart(*a, **k):
-        if stelle == "nach link":
-            echt_os(*a, **k)
-        raise Hart
-
-    def verschieben(*a):
-        with monkeypatch.context() as m:
-            m.setattr(os, name, hart)
-            if name == "link":                               # kill -9 raeumt auch im finally nichts weg
-                m.setattr(os, "unlink", lambda *x, **y: None)
-            echt_v(*a)
-        raise Hart
-    monkeypatch.setattr(b.d, "_anmeldung_verschieben", verschieben)
-    with pytest.raises(Hart):
-        b.d.umschalten("verschieben") if richtung == "hin" else b.d.zurueck()
-    monkeypatch.setattr(b.d, "_anmeldung_verschieben", echt_v)
-    frisch = db.Dienstbenutzer(unit=UNIT, wurzel=b.w, lauf=b.lauf, health=b.health, besitz=b.d.besitz,
-                               warten=lambda s: None)        # ein neuer Lauf, mit eigener Kennung
-    frisch.zurueck()
-    assert anmeldungen(b) == [HAUPT] and (b.w / HAUPT).read_text() == soll
-    assert b.gesund and not b.umgestellt and not vermerk(b).exists()
 
 
 def test_rueckweg_nach_erneuerung_ist_nach_einem_fehler_wiederholbar(bereit, monkeypatch):
@@ -627,9 +598,11 @@ def test_unlesbarer_teilbaum_ist_kein_fertiger_rueckweg(bereit, monkeypatch):
         return echt(p, *a, **k)
     monkeypatch.setattr(os, "open", auf)
     assert ("zustand besitz", False) in [(n, g) for g, n, _ in b.d.pruefen()]
-    with pytest.raises((db.Gescheitert, OSError)):
+    b.rufe = []
+    with pytest.raises(db.Abgelehnt):                                        # vor dem Anhalten, nichts geaendert
         b.d.zurueck()
-    assert vermerk(b).exists() and not (b.gesund and not b.umgestellt)       # nie als root auf halbem Stand
+    assert vermerk(b).exists() and b.gesund and b.umgestellt and anmeldungen(b) == [KONTO]
+    assert not [r for r in b.rufe if r[:2] == ["systemctl", "stop"]]
     zu[0] = False
     b.d.zurueck()
     assert b.eigner("var/lib/api-ai/verbrauch/zaehler.json")[:2] == (os.getuid(), os.getgid())
@@ -650,12 +623,15 @@ def test_fremde_datei_mit_unserem_zwischennamen_bleibt(bereit):
 class Stoerung:
     """Der n-te Zugriff auf die Platte, der n-te Systembefehl oder Besitzwechsel scheitert, alle anderen gehen durch.
     Ersetzt die Funktionen im Modul `os` selbst: So scheitern auch die Zugriffe in glob(), exists() oder fwalk(), die
-    Fehler gern verschlucken. Was die Box als Attrappe tut, zaehlt nicht."""
+    Fehler gern verschlucken. Was die Box als Attrappe tut, zaehlt nicht.
+
+    Mit `hart` gelingt der n-te Zugriff noch, dann ist der Prozess tot: Kein weiterer Zugriff wirkt, auch keiner aus
+    einem except oder finally."""
     ZUGRIFFE = ("open", "stat", "lstat", "fstat", "listdir", "scandir", "mkdir", "link", "unlink", "replace", "fchmod",
                 "fsync", "utime")
 
-    def __init__(self, monkeypatch):
-        self.n, self.ziel, self.was, self.an = 0, None, None, False
+    def __init__(self, monkeypatch, hart=False):
+        self.n, self.ziel, self.was, self.an, self.hart, self.tot = 0, None, None, False, hart, False
         for name in self.ZUGRIFFE:
             monkeypatch.setattr(os, name, self._huelle(name, getattr(os, name)))
         monkeypatch.setattr(io, "open", self._huelle("io.open", io.open))
@@ -663,6 +639,11 @@ class Stoerung:
     def _huelle(self, name, echt):
         def ruf(*a, **k):
             if self.trifft(f"{name}{a[:1]}"):
+                if self.hart:
+                    ergebnis = echt(*a, **k)
+                    if name == "open":
+                        os.close(ergebnis)
+                    raise Hart
                 raise OSError(5, "EIO")
             return echt(*a, **k)
         return ruf
@@ -670,9 +651,11 @@ class Stoerung:
     def trifft(self, was):
         if not self.an:
             return False
+        if self.tot:
+            raise Hart
         self.n += 1
         if self.n == self.ziel:
-            self.was = was
+            self.was, self.tot = was, self.hart
             return True
         return False
 
@@ -689,18 +672,26 @@ class Stoerung:
         lauf, besitz = self._ohne(d.lauf), self._ohne(d.besitz)
         d.health = self._ohne(d.health)
 
-        def befehl(c, **k):
-            return subprocess.CompletedProcess(c, 1, "", "gestoert") if self.trifft(" ".join(c[:4])) else lauf(c, **k)
+        def stelle(echt, was, fehler):
+            def ruf(*a, **k):
+                if self.trifft(was(*a)):
+                    if self.hart:
+                        echt(*a, **k)
+                        raise Hart
+                    return fehler(*a)
+                return echt(*a, **k)
+            return ruf
 
-        def wechsel(*a, **k):
-            if self.trifft(f"besitz{a[:1]}"):
-                raise PermissionError(1, "EPERM")
-            besitz(*a, **k)
-        d.lauf, d.besitz = befehl, wechsel
+        def wirf(e):
+            raise e
+        d.lauf = stelle(lauf, lambda c: " ".join(c[:4]), lambda c: subprocess.CompletedProcess(c, 1, "", "gestoert"))
+        d.besitz = stelle(besitz, lambda *a: f"besitz{a[:1]}", lambda *a: wirf(PermissionError(1, "EPERM")))
+        d.umbenennen_neu = stelle(self._ohne(d.umbenennen_neu), lambda *a: f"umbenennen{a[:2]}",
+                                  lambda *a: wirf(OSError(5, "EIO")))
 
     @contextlib.contextmanager
     def scharf(self, n):
-        self.n, self.ziel, self.an = 0, n, True
+        self.n, self.ziel, self.an, self.tot = 0, n, True, False
         try:
             yield
         finally:
@@ -758,6 +749,114 @@ def test_jeder_zugriff_scheitert_einmal(tmp_path, monkeypatch, weg):
     print(f"{weg}: {gesamt} Zugriffe")
     ausgaenge = {lauf(n)[1] for n in range(1, gesamt + 1)}
     assert "gescheitert" in ausgaenge or "zurueckgerollt" in ausgaenge
+
+
+def _frisch(b):
+    """Ein neuer Prozess: eigene Kennung, nichts im Gedaechtnis, ungestoert."""
+    d = db.Dienstbenutzer(unit=UNIT, wurzel=b.w, lauf=b.lauf, health=b.health, besitz=b.besitz_setzen,
+                          warten=lambda s: None)
+    d.eigner_von = b.d.eigner_von
+    return d
+
+
+@pytest.mark.parametrize("weg", ["hin", "zurueck"])
+def test_harter_abbruch_nach_jedem_zugriff(tmp_path, monkeypatch, weg):
+    """kill -9 oder Stromausfall an jeder Stelle (ReviewCodex 32603/M1). Liegt ein Vermerk, fuehrt `zurueck` heim.
+    Liegt keiner, ist der alte Stand da, und beides geht wieder. Die Anmeldung bleibt die neueste und wird nie zwei."""
+    stoerung = Stoerung(monkeypatch, hart=True)
+
+    def lauf(n):
+        b = _box(tmp_path / f"{weg}{n}", monkeypatch)
+        soll = "anmeldung-haupt"
+        b.d.einrichten()
+        if weg == "zurueck":
+            b.d.umschalten("verschieben")
+            soll = "anmeldung-erneuert"
+            b.lege(KONTO, soll)
+        stoerung.einbauen(b.d)
+        tot = False
+        try:
+            with stoerung.scharf(n):
+                b.d.umschalten("verschieben") if weg == "hin" else b.d.zurueck()
+        except Hart:
+            tot = True
+        anzahl, wo = stoerung.n, f"{n} {stoerung.was}"
+        assert tot is (n is not None), wo
+        if vermerk(b).exists():
+            _frisch(b).zurueck()
+        elif weg == "hin":
+            _frisch(b).umschalten("verschieben")
+            assert _zustand(b) == "nachher", f"{wo}: umschalten danach {_zustand(b)}"
+            _frisch(b).zurueck()
+        assert _zustand(b) == "vorher", f"{wo}: {_zustand(b)}"
+        assert (b.w / HAUPT).read_text() == soll, wo
+        shutil.rmtree(b.w)
+        return anzahl
+
+    gesamt = lauf(None)
+    assert gesamt > 100
+    print(f"{weg}: Abbruch nach {gesamt} Zugriffen")
+    for n in range(1, gesamt + 1):
+        lauf(n)
+
+
+def _aufruf(b, monkeypatch, schritt):
+    """main() wie der Kundenlauf, gegen diese Box. Gibt den Exit-Code zurueck."""
+    alt = os.umask(0o022)
+    try:
+        with monkeypatch.context() as m:
+            frisch = _frisch(b)
+            m.setattr(db, "Dienstbenutzer", lambda **k: frisch)
+            m.setattr(os, "geteuid", lambda: 0)
+            return db.main([schritt, "--unit", UNIT])
+    finally:
+        os.umask(alt)
+
+
+@pytest.mark.parametrize("wann", ["vorher", "beim Anhalten", "nach Beginn"])
+def test_zweiter_name_im_zustand_beim_rueckweg(bereit, monkeypatch, wann):
+    """ReviewCodex 32603/M2: Vor dem Anhalten abgelehnt (2). Taucht er erst im Stillstand auf, laeuft der Dienst
+    unveraendert weiter (4). Nach Beginn der Ruecknahme heisst es nie mehr „nichts geaendert“ (4)."""
+    b = bereit
+    b.d.umschalten("verschieben")
+    zaehler, zweiter = b.w / "var/lib/api-ai/verbrauch/zaehler.json", b.w / "var/lib/api-ai/zweiter"
+    b.rufe, echt = [], b.lauf
+
+    def lauf(befehl, **k):
+        if befehl[:2] == ["systemctl", "stop"] and wann == "beim Anhalten":
+            os.link(zaehler, zweiter)
+        return echt(befehl, **k)
+    if wann == "vorher":
+        os.link(zaehler, zweiter)
+    b.lauf = lauf
+    with monkeypatch.context() as m:
+        if wann == "nach Beginn":
+            verschieben = db.Dienstbenutzer._anmeldung_zurueck
+            m.setattr(db.Dienstbenutzer, "_anmeldung_zurueck",
+                      lambda d, v: (verschieben(d, v), os.link(zaehler, zweiter)))
+        rc = _aufruf(b, monkeypatch, "zurueck")
+    angehalten = ["systemctl", "stop"] in [r[:2] for r in b.rufe]
+    assert vermerk(b).exists() and b.umgestellt
+    if wann == "nach Beginn":
+        assert rc == 4 and anmeldungen(b) == [HAUPT] and not b.gesund
+    else:
+        assert rc == (2 if wann == "vorher" else 4) and angehalten is (wann != "vorher")
+        assert anmeldungen(b) == [KONTO] and b.gesund
+    zweiter.unlink()
+    if wann != "nach Beginn":
+        assert _zustand(b) == "nachher"
+    b.lauf = echt
+    _frisch(b).zurueck()
+    assert _zustand(b) == "vorher"
+
+
+def test_fremde_zwischendatei_bleibt_auch_beim_zurueckrollen(bereit):
+    """ReviewCodex 32603/H1: Der belegte Zwischenname im Konto-Home gehoert nicht uns, auch nicht beim Aufraeumen."""
+    b = bereit
+    fremd = b.lege(Path("/" + KONTO).parent / b.d._zwischen("auth.json"), "fremd")
+    with pytest.raises(db.Gescheitert, match="Zurueckgerollt"):
+        b.d.umschalten("verschieben")
+    assert fremd.read_text() == "fremd" and _zustand(b) == "vorher"
 
 
 def _agent(b, heim, pid=200):
