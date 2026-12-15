@@ -633,6 +633,9 @@ def _cli_status(name: str = "codex") -> dict:
     now = _t.monotonic()
     c = _cli_status_cache.get(name)
     if c and now - c["at"] < _CLI_STATUS_TTL_S:
+        if "auth" in c["status"]:
+            # #6822: Nur der CLI-Start ist teuer. Die Anmeldung kann sich jederzeit aendern.
+            return {**c["status"], "auth": _codex_auth_status()}
         return c["status"]
     env = os.environ.copy()
     env["NO_COLOR"] = "1"
