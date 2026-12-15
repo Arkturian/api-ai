@@ -1,6 +1,9 @@
 """/ai/genvideo/flow (Google Flow ueber useapi.net, 14.11.2026)."""
 import asyncio
+import contextlib
 import json
+import subprocess
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -575,3 +578,141 @@ def test_6805_endung_und_typ_folgen_dem_inhalt(monkeypatch, bup, client, inhalt,
 def test_6805_video_und_unbekanntes_behalten_den_namen():
     assert fr._name_passend("flow_0_1.mp4", fr._bild_typ(b"\x00\x00\x00\x18ftypmp42", "video/mp4")) == "flow_0_1.mp4"
     assert fr._name_passend("flow_nano-banana-2.1_0.png", "application/octet-stream") == "flow_nano-banana-2.1_0.png"
+
+
+# --- Video bearbeiten (#6886) ---------------------------------------------------
+
+def _mp4(pfad, sekunden, masse="64x36", extra=()):
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", f"color=red:s={masse}:r=24:d={sekunden}",
+                    *extra, "-pix_fmt", "yuv420p", str(pfad)], check=True)
+    return pfad.read_bytes()
+
+
+class Film:
+    """Quelle des Aufrufers: merkt sich die Adressen und liefert `inhalt`."""
+    def __init__(self, inhalt, typ="video/mp4"):
+        self.inhalt, self.typ, self.adressen = inhalt, typ, []
+
+    @contextlib.asynccontextmanager
+    async def oeffne(self, c, url, mit_schluessel=True, **k):
+        assert mit_schluessel is False
+        self.adressen.append(url)
+
+        async def teile(_n):
+            yield self.inhalt
+        yield SimpleNamespace(headers={"content-type": self.typ}, aiter_bytes=teile)
+
+
+@pytest.fixture
+def vup(up, monkeypatch, tmp_path):
+    """Flow nimmt ein Video an; die Quelle ist ein echtes MP4 von 5 s im Querformat."""
+    from ai.clients import storage_abruf as sa
+    up.film = Film(_mp4(tmp_path / "quelle.mp4", 5))
+    monkeypatch.setattr(sa, "oeffne", lambda *a, **k: up.film.oeffne(*a, **k))
+    alt = up.handler
+
+    def h(req):
+        if req.method == "POST" and str(req.url).endswith("/assets"):
+            up.aufrufe.append((req.method, str(req.url)))
+            up.hochgeladen = (req.headers["content-type"], bytes(req.content))
+            return httpx.Response(200, json={"mediaGenerationId": {"mediaGenerationId": "user:1-video:abc"}})
+        return alt(req)
+    monkeypatch.setattr(fr, "_client", lambda timeout=60.0: httpx.AsyncClient(transport=httpx.MockTransport(h)))
+    return up
+
+
+def _bearbeite(client, **k):
+    return client.post("/ai/genvideo/flow", json={"prompt": "Studiolicht", "reference_video": "4711",
+                                                  "confirm_api_billing": True, **k})
+
+
+def test_video_bearbeiten_sendet_den_film_und_keine_dauer(vup, client):
+    r = _bearbeite(client, resolution="360p", private=True)
+    assert r.status_code == 200, r.text
+    assert vup.gesendet == {"prompt": "Studiolicht", "model": "omni-flash-1.2", "aspectRatio": "landscape",
+                            "resolution": "360p", "count": 1, "async": True, "referenceVideo_1": "user:1-video:abc"}
+    assert vup.hochgeladen == ("video/mp4", vup.film.inhalt)
+    assert vup.film.adressen[0].endswith("/storage/media/4711")            # kein variant: das Original
+    assert r.json()["estimated_credits"] == 5 and r.json()["edit_seconds"] == 5 and "warning" not in r.json()
+    assert fr._lesen(vup.job["jobid"])["private"] is True
+
+
+def test_video_ausschnitt_in_bildern_und_credits_dafuer(vup, client):
+    r = _bearbeite(client, video_start_s=1, video_end_s=3.5)
+    assert r.status_code == 200, r.text
+    assert (vup.gesendet["startFrameIndex_1"], vup.gesendet["endFrameIndex_1"]) == (24, 84)
+    assert r.json()["estimated_credits"] == 9                               # 2,5 s -> 3 s zu 3 Credits
+
+
+@pytest.mark.parametrize("masse,extra,seite", [("36x64", (), "portrait"), ("64x36", (), "landscape")])
+def test_video_seite_kommt_aus_dem_film(vup, client, tmp_path, masse, extra, seite):
+    vup.film.inhalt = _mp4(tmp_path / "x.mp4", 2, masse, extra)
+    assert _bearbeite(client).status_code == 200 and vup.gesendet["aspectRatio"] == seite
+    assert _bearbeite(client, aspect_ratio="9:16").status_code == 200 and vup.gesendet["aspectRatio"] == "portrait"
+
+
+@pytest.mark.parametrize("felder,fehler", [
+    ({"model": "veo-3.1-lite"}, "model_without_video_input"), ({"model": "omni-flash"}, "model_without_video_input"),
+    ({"duration": 5}, "not_with_reference_video"), ({"start_image": "1"}, "not_with_reference_video"),
+    ({"video_start_s": 3, "video_end_s": 3}, "video_range_invalid")])
+def test_video_unvertraegliches_vor_jedem_abruf(vup, client, felder, fehler):
+    r = _bearbeite(client, **felder)
+    assert r.status_code == 422 and r.json()["detail"]["error"] == fehler
+    assert vup.aufrufe == [] and vup.film.adressen == []
+
+
+def test_video_ausschnitt_ohne_video_422(vup, client):
+    r = client.post("/ai/genvideo/flow", json={"prompt": "x", "video_end_s": 4, "confirm_api_billing": True})
+    assert r.status_code == 422 and r.json()["detail"]["error"] == "video_range_requires_reference_video"
+    assert vup.aufrufe == []
+
+
+@pytest.mark.parametrize("felder,status,fehler", [
+    ({"video_start_s": 4.5}, 422, "video_range_invalid"), ({"video_start_s": 9}, 422, "video_range_invalid"),
+    ({"max_credits": 14}, 422, "over_max_credits")])
+def test_video_abgelehnt_bevor_der_film_hinausgeht(vup, client, felder, status, fehler):
+    """Gemessen und gerechnet wird vor dem Hochladen: Danach laege der Film schon bei Google."""
+    r = _bearbeite(client, **felder)
+    assert r.status_code == status and r.json()["detail"]["error"] == fehler
+    assert len(vup.film.adressen) == 1 and vup.aufrufe == []
+
+
+def test_video_ohne_freigabe_wird_nicht_einmal_geladen(vup, client):
+    assert _bearbeite(client, confirm_api_billing=False).status_code == 403
+    assert vup.film.adressen == [] and vup.aufrufe == []
+
+
+@pytest.mark.parametrize("inhalt,typ,fehler", [(b"kein film", "video/mp4", "video_unreadable"),
+                                               (None, "video/quicktime", "video_type_not_supported"),
+                                               (b"\x89PNG", "image/png", "video_type_not_supported")])
+def test_video_falsche_datei_geht_nie_hinaus(vup, client, inhalt, typ, fehler):
+    vup.film.typ, vup.film.inhalt = typ, inhalt or vup.film.inhalt
+    r = _bearbeite(client)
+    assert r.status_code == 422 and r.json()["detail"]["error"] == fehler and vup.aufrufe == []
+
+
+def test_video_zu_gross(vup, client, monkeypatch):
+    monkeypatch.setattr(fr, "VIDEO_MAX_MB", 0)
+    r = _bearbeite(client)
+    assert r.status_code == 422 and r.json()["detail"]["error"] == "video_too_large" and vup.aufrufe == []
+
+
+@pytest.mark.parametrize("dauer,von,bis,erwartet", [
+    (15.02, 0, None, ({}, 15.02)), (15.02, 0, 15.02, ({}, 15.02)), (60, 0, 15, ({"endFrameIndex_1": 360}, 15)),
+    (60, 5, 15, ({"startFrameIndex_1": 120, "endFrameIndex_1": 360}, 10)), (10, 2, 99, ({"startFrameIndex_1": 48}, 8)),
+    (15.1, 0, None, None), (60, 0, None, None), (60, 20, 30, None), (10, 9.5, None, None), (10, 12, None, None)])
+def test_ausschnitt_grenzen(dauer, von, bis, erwartet):
+    """Flow zaehlt nur bis Bild 360: Alles muss in den ersten 15 s liegen."""
+    if erwartet is None:
+        with pytest.raises(fr.HTTPException) as e:
+            fr._ausschnitt(dauer, von, bis)
+        assert e.value.status_code == 422
+    else:
+        felder, laenge = fr._ausschnitt(dauer, von, bis)
+        assert felder == erwartet[0] and laenge == pytest.approx(erwartet[1])
+
+
+def test_video_ueber_zehn_sekunden_mit_hinweis(vup, client, tmp_path):
+    vup.film.inhalt = _mp4(tmp_path / "lang.mp4", 12)
+    r = _bearbeite(client, resolution="360p")
+    assert r.status_code == 200 and "10 s" in r.json()["warning"] and r.json()["estimated_credits"] == 14
