@@ -134,13 +134,26 @@ $D pruefen    --unit agentos-api-ai                               # nur lesen, E
 $D zurueck    --unit agentos-api-ai                               # Rückweg
 ```
 
-- **`--anmeldung verschieben`** nur, wenn außer api-ai niemand `/root/.codex` benutzt. Die Anmeldung wird nie kopiert: Das
-  Refresh-Token rotiert, zwei Kopien entwerten sich gegenseitig.
+- **`--anmeldung verschieben`** nur, wenn außer api-ai niemand die Anmeldung benutzt, auch nicht über einen Verweis. Einen
+  laufenden fremden codex-Prozess mit derselben Datei erkennt die Vorprüfung, einen ruhenden Agenten nicht. Genommen wird
+  die neuere Datei aus `/root/.codex` und `/root/.codex-text`. Kopiert wird nie: Das Refresh-Token rotiert, zwei Kopien
+  entwerten sich gegenseitig.
 - **`--anmeldung neu`**, wenn Agenten sie mitbenutzen, sie fehlt oder tot ist. Das codex-Konto von api-ai braucht dann eine
   eigene Anmeldung durch einen Menschen, bis dahin meldet `/ai/wege` `codex: nicht_angemeldet`.
 - **`--agy`** zusätzlich bei jedem Schritt, wenn `AGY_RUN_AS_USER` gesetzt ist. `/usr/local/lib/api-ai/agy` muss da sein.
-- **Exit:** 2 = abgelehnt, nichts geändert. 3 = gescheitert und von selbst zurückgerollt. 4 = auch der Rückweg scheiterte,
-  ein Mensch muss hin. Die Sicherung liegt in `/var/lib/api-ai-sicherung` (nur root).
+- **Umgebung:** Die Werte für den Dienst stehen in `/etc/<unit>-dienstbenutzer.env`, nicht als `Environment=` im Drop-in.
+  Die `.env` der Unit ist ein `EnvironmentFile` und hätte sonst Vorrang. `pruefen` liest am laufenden Hauptprozess nach,
+  ob Kennung, Gruppen und Umgebung wirklich gelten, und an `/health`, ob codex im Dienst selbst startet.
+- **Rückweg:** Er richtet sich nach dem, was wirklich daliegt, nicht nach dem letzten Schritt, und heilt auch einen harten
+  Abbruch. Die Anmeldung geht in ihrer neuesten Fassung an den Ort zurück, von dem sie kam.
+  - Liegt dort inzwischen eine andere oder fehlt sie an beiden Orten, lehnt `zurueck` ab, und der Dienst läuft weiter.
+    Ein Mensch entscheidet dann, welche gilt, und entfernt die falsche. Überschrieben wird nie.
+  - Läuft nach dem Anhalten noch ein Prozess eines Dienstkontos, ändert er nichts und startet den Dienst wieder.
+  - Dateien, die seit dem Umschalten neu oder ersetzt sind, gehören danach root und behalten ihre Rechte ohne setuid.
+- **Exit:** 2 = abgelehnt, nichts geändert. 3 = gescheitert und von selbst zurückgerollt. 4 = der Vermerk liegt noch, ein
+  Mensch muss hin. Er liegt in `/var/lib/api-ai-sicherung` (nur root) und enthält keine Anmeldung, nur ihren Abdruck.
+- **Dienstkonten,** die es schon gibt, müssen getrennte Kennungen, die eigene Hauptgruppe und außer `apiai-cli` keine
+  weitere Gruppe haben. Sonst lehnt schon `einrichten` ab.
 - **Dateien, die der Prozess selbst liest** (Variablen mit einem Pfad, etwa ein Dienstausweis), müssen vorher für `apiai`
   lesbar sein. Sonst lehnt die Vorprüfung ab und nennt den Namen der Variable.
 - **Claude:** Die Anmeldung unter `/var/lib/api-ai/.claude-letzte-stufe` geht mit an `apiai`.

@@ -333,19 +333,40 @@ def test_health_im_kontomodus_aus_der_messung(konto):
     assert main._codex_auth_status()["ok"] is True
 
 
-def test_tote_anmeldung_in_wege_ohne_aufruf(konto):
-    """#6832: Die Kontowahl misst selbst. /ai/wege meldet dann wie ohne Kontowahl (#6822), nicht nur `fehler`."""
+def _wege():
     import main
     from ai.services import ki_wege
-    status = lambda n: {"ok": True, "auth": main._codex_auth_status()}            # noqa: E731
-    ck.runde(lauf=_lauf_mit({"tsaier": 10}, fehler={"apopovic": "refresh token was revoked, sign in again"}))
-    w = ki_wege.codex(status)
+    return ki_wege.codex(lambda n: {"ok": True, "auth": main._codex_auth_status()})
+
+
+def test_tote_anmeldung_in_wege_ohne_aufruf(konto):
+    """#6832: Die Kontowahl misst selbst. /ai/wege meldet dann wie ohne Kontowahl (#6822), nicht nur `fehler`."""
+    tot = _lauf_mit({"tsaier": 10}, fehler={"apopovic": "could not be refreshed because your refresh token was revoked."})
+    ck.runde(lauf=tot)
+    w = _wege()
     assert (w["zustand"], w["grund"]) == ("nicht_angemeldet", "refresh_abgelehnt") and w["seit"]
-    erst = w["seit"]
-    ck.runde(lauf=_lauf_mit({"tsaier": 10}, fehler={"apopovic": "refresh token was revoked, sign in again"}))
-    assert ki_wege.codex(status)["seit"] == erst
+    ck.runde(lauf=tot)
+    assert _wege()["seit"] == w["seit"]
+    # Ein gewoehnlicher Fehler danach belegt nicht, dass die Anmeldung wieder gilt.
+    ck.runde(lauf=_lauf_mit({"tsaier": 10}, fehler={"apopovic": "connection reset"}))
+    assert _wege()["grund"] == "refresh_abgelehnt"
     ck.runde(lauf=_lauf_mit({"apopovic": 10, "tsaier": 10}))
-    assert ki_wege.codex(status)["zustand"] == "angemeldet"
+    assert _wege()["zustand"] == "angemeldet"
+
+
+@pytest.mark.parametrize("text,state", [
+    ("request timed out after 401 ms", "probe_error"),
+    ("status 503, request id 401", "probe_error"),
+    ("unexpected status 401 Unauthorized", "unauthorized"),
+    ("status code: 401", "unauthorized"),
+])
+def test_gewoehnliche_ablehnung_ist_kein_toter_refresh_token(konto, text, state):
+    """ReviewCodex 32201/M4: Nur ein ausdruecklicher Beleg heisst `refresh_abgelehnt`."""
+    ck.runde(lauf=_lauf_mit({"tsaier": 10}, fehler={"apopovic": text}))
+    assert next(k for k in ck.uebersicht()["konten"] if k["name"] == "apopovic")["state"] == state
+    w = _wege()
+    # Ein Messfehler sagt nichts ueber die Anmeldung: Dann zaehlt der naechste echte Aufruf.
+    assert w["zustand"] == "fehler" and w["grund"] == (state if state == "unauthorized" else "anmeldung_nicht_lesbar")
 
 
 def _wrapper_mit_attrappe(tmp_path, antwort_verzoegerung="0"):

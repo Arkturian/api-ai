@@ -36,7 +36,18 @@ install -d -m 0755 -o root -g root "$BASIS/bin"
 B=$(python3 -I -c 'import json,sys;b=json.load(open(sys.argv[1])).get("bin");print(b["claude"] if isinstance(b,dict) else b)' "$PROG/package.json")
 ln -sfn "$PROG/$B" "$BASIS/bin/claude.neu" && mv -Tf "$BASIS/bin/claude.neu" "$BASIS/bin/claude"
 echo "Aufruf: $BASIS/bin/claude -> $(readlink -f "$BASIS/bin/claude")"
-# Probe als Benutzer der Unit (Kern: apiai; Kundenbox mit API_AI_UNIT=agentos-api-ai, ohne User= dort root, #4784, #6832)
-DU=$(systemctl show -p User --value "${API_AI_UNIT:-api-ai}" 2>/dev/null || true); DU=${DU:-root}
-DH=$(getent passwd "$DU" | cut -d: -f6 || true)
-echo "Fassung als $DU: $(sudo -n -u "$DU" env -i HOME="${DH:-/nonexistent}" PATH=$BASIS/bin:/usr/bin:/bin "$BASIS/bin/claude" --version 2>&1 | tail -1)"
+# Probe als Benutzer der Unit (Kern api-ai, Kundenbox agentos-api-ai; API_AI_UNIT uebersteuert, #4784, #6832)
+# Eine Unit ohne User= laeuft als root. Keine oder eine nicht lesbare Unit heisst dagegen: nicht geprueft, Abbruch.
+UNIT=""
+for u in ${API_AI_UNIT:-api-ai agentos-api-ai}; do
+  L=$(systemctl show -p LoadState --value "$u") || { echo "systemctl show $u gescheitert" >&2; exit 1; }
+  if [[ "$L" == loaded ]]; then UNIT=$u; break; fi
+done
+[[ -n "$UNIT" ]] || { echo "keine Unit der api-ai geladen (API_AI_UNIT setzen)" >&2; exit 1; }
+DU=$(systemctl show -p User --value "$UNIT") || { echo "Benutzer von $UNIT nicht lesbar" >&2; exit 1; }
+DU=${DU:-root}
+DH=$(getent passwd "$DU" | cut -d: -f6) && [[ -n "$DH" ]] || { echo "Konto $DU von $UNIT gibt es nicht" >&2; exit 1; }
+IST=$(sudo -n -u "$DU" env -i HOME="$DH" PATH=$BASIS/bin:/usr/bin:/bin "$BASIS/bin/claude" --version) \
+  || { echo "claude startet nicht als $DU" >&2; exit 1; }
+[[ " $IST " == *" $V "* ]] || { echo "claude meldet als $DU nicht die Fassung $V" >&2; exit 1; }
+echo "Fassung als $DU: $IST"

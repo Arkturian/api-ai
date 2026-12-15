@@ -1,59 +1,107 @@
 """#6832: api-ai auf einer Kundeninstanz vom root-Benutzer auf `apiai` umstellen, mit Rueckweg.
 
 Laeuft ohne root: Der Baum liegt unter tmp_path, systemctl, npm, runuser und visudo sind Attrappen, Besitzwechsel
-werden in `box.besitz` vermerkt. Den Lauf mit echten Benutzern und echtem sudo beschreibt docs/INSTANZ.md.
+stehen je Inode in `box.besitz`. Die Pruefpunkte laufen echt gegen diese Box. Den Lauf mit echten Benutzern und echtem
+sudo macht tools/probe_6832.
 """
 import importlib.util
 import json
 import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
+pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="Deskriptoren und /proc wie auf der Kundenbox")
+
 REPO = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location("dienstbenutzer", REPO / "deploy/apiai/dienstbenutzer.py")
 db = importlib.util.module_from_spec(spec)
-import sys  # noqa: E402
 sys.modules["dienstbenutzer"] = db
 spec.loader.exec_module(db)
 
-IDS = {"root": 0, "apiai": 901, "apiai-cli": 902, "apiai-codex": 903, "apiai-agy": 904}
 UNIT = "agentos-api-ai"
+KONTO = "var/lib/api-ai-codex/konten/haupt/auth.json"
+HAUPT, TEXT = "root/.codex/auth.json", "root/.codex-text/auth.json"
 
 
-@pytest.fixture
-def box(tmp_path, monkeypatch):
-    w = tmp_path / "box"
-    b = SimpleNamespace(w=w, rufe=[], besitz={}, benutzer={"root": "/root"}, gruppen={"root"}, gesund=True,
-                        aktiv=True, user="", verboten=set(), rot_nach_start=False, stopp_rot=False)
+class Box:
+    """Eine Kundenbox im Ordner `w`."""
+    IDS = {"root": 0, "apiai": 901, "apiai-cli": 902, "apiai-codex": 903, "apiai-agy": 904, "docker": 905,
+           "fremd": 906}
 
-    def lege(pfad, inhalt="", rechte=0o600):
-        p = w / pfad.lstrip("/")
+    def __init__(self, w):
+        self.w, self.rufe, self.besitz, self.befehle = w, [], {}, {}
+        self.benutzer = {"root": ("/root", 0, 0)}
+        self.gruppen = {"root": set(), "docker": set()}
+        self.gesund = self.aktiv = True
+        self.user, self.verboten = "", set()
+        self.rot_nach_start = self.konto_wirkt_nicht = False
+        self.env_datei = {"API_STATE_DIR": "/var/lib/api-ai", "API_ACCESS_KEY": "geheim-wert"}
+        w.mkdir()
+
+    # Dateien und Prozesse
+    def lege(self, pfad, inhalt="", rechte=0o600):
+        p = self.w / str(pfad).lstrip("/")
         p.parent.mkdir(parents=True, exist_ok=True)
+        p.unlink(missing_ok=True)
         p.write_text(inhalt)
         p.chmod(rechte)
+        self.besitz.pop(p.stat().st_ino, None)
         return p
 
-    def proc(pid, befehl, umgebung, gruppe):
-        lege(f"/proc/{pid}/cmdline", befehl.replace(" ", "\0"), 0o644)
-        lege(f"/proc/{pid}/environ", "\0".join(f"{k}={v}" for k, v in umgebung.items()), 0o644)
-        lege(f"/proc/{pid}/cgroup", f"0::/system.slice/{gruppe}", 0o644)
+    def proc(self, pid, befehl, umgebung, gruppe, uid=0, gid=0, gruppen=()):
+        self.lege(f"/proc/{pid}/cmdline", befehl.replace(" ", "\0"))
+        self.lege(f"/proc/{pid}/environ", "\0".join(f"{k}={v}" for k, v in umgebung.items()))
+        self.lege(f"/proc/{pid}/cgroup", f"0::/system.slice/{gruppe}")
+        self.lege(f"/proc/{pid}/status", f"Uid:\t{uid}\t{uid}\t{uid}\t{uid}\nGid:\t{gid}\t{gid}\t{gid}\t{gid}\n"
+                                         f"Groups:\t{' '.join(map(str, gruppen))}\n")
 
-    def lauf(befehl, **k):
-        b.rufe.append(befehl)
+    def eigner(self, pfad):
+        s = os.lstat(self.w / str(pfad).lstrip("/"))
+        return (*self.besitz.get(s.st_ino, (0, 0)), s.st_mode & 0o7777)
+
+    @property
+    def umgestellt(self):
+        return (self.w / f"etc/systemd/system/{UNIT}.service.d/zzz-apiai.conf").exists()
+
+    def starten(self):
+        """Wie systemd: erst Environment=, dann die EnvironmentFiles der Reihe nach; die letzte gewinnt."""
+        umg, uid, gid, gruppen = {"HOME": "/root", **self.env_datei}, 0, 0, ()
+        if self.umgestellt:
+            t = (self.w / f"etc/systemd/system/{UNIT}.service.d/zzz-apiai.conf").read_text()
+            umg.update(z[12:].split("=", 1) for z in t.splitlines() if z.startswith("Environment="))
+            umg.update(self.env_datei)
+            for z in t.splitlines():
+                if z.startswith("EnvironmentFile="):
+                    umg.update(x.split("=", 1) for x in (self.w / z[17:]).read_text().splitlines())
+            uid, gid, gruppen = 901, 901, (901, 902)
+        self.proc(100, "/opt/agentos/api-ai/venv/bin/python -m uvicorn main:app", umg, f"{UNIT}.service", uid, gid,
+                  gruppen)
+        self.dienst_umg = umg
+        self.gesund = not (self.rot_nach_start and self.umgestellt)
+
+    def health(self, port):
+        if not self.gesund:
+            return {}
+        konto = self.dienst_umg.get("API_AI_CODEX_KONTEN") if not self.konto_wirkt_nicht else None
+        return {"status": "healthy", "clis": {"codex": {"ok": True, "auth": {"konto_modus": bool(konto),
+                                                                            "aktiv": konto}}}}
+
+    def lauf(self, befehl, **k):
+        self.rufe.append(befehl)
         aus, rc = "", 0
         if befehl[:2] == ["systemctl", "show"]:
-            aus = {"LoadState": "loaded", "ActiveState": "active" if b.aktiv else "inactive", "MainPID": "100",
-                   "User": "apiai" if (w / f"etc/systemd/system/{UNIT}.service.d/zzz-apiai.conf").exists() else b.user,
-                   }[befehl[4]]
+            aus = {"LoadState": "loaded", "ActiveState": "active" if self.aktiv else "inactive", "MainPID": "100",
+                   "User": "apiai" if self.umgestellt else self.user}[befehl[4]]
         elif befehl[:2] == ["systemctl", "stop"]:
-            rc = 1 if b.stopp_rot else 0
-            b.gesund = False
+            shutil.rmtree(self.w / "proc/100", ignore_errors=True)
+            self.gesund = False
         elif befehl[:2] == ["systemctl", "start"]:
-            b.gesund = not (b.rot_nach_start and (w / f"etc/systemd/system/{UNIT}.service.d/zzz-apiai.conf").exists())
+            self.starten()
         elif befehl[:3] == ["npm", "root", "-g"]:
             aus = "/usr/lib/node_modules"
         elif befehl[:2] == ["npm", "install"]:
@@ -61,58 +109,79 @@ def box(tmp_path, monkeypatch):
             ziel.mkdir(parents=True)
             (ziel / "package.json").write_text(json.dumps({"version": befehl[-1].rsplit("@", 1)[1]}))
         elif befehl[0] == "groupadd":
-            b.gruppen.add(befehl[-1])
+            self.gruppen[befehl[-1]] = set()
         elif befehl[0] == "useradd":
-            b.benutzer[befehl[-1]] = befehl[befehl.index("--home-dir") + 1]
-            b.gruppen.add(befehl[-1])
-        elif befehl[0] == "runuser":
-            rc = 1 if befehl[-1] in b.verboten else 0
+            n = befehl[-1]
+            self.benutzer[n] = (befehl[befehl.index("--home-dir") + 1], self.IDS[n], self.IDS[n])
+            self.gruppen[n] = set()
+        elif befehl[0] == "usermod":
+            self.gruppen[befehl[2]].add(befehl[3])
+        elif befehl[0] == "runuser" and "test" in befehl:
+            wer, pfad = befehl[2], befehl[-1]
+            zu = {"/root", "/opt/agentos/api-ai/.env"} | self.verboten
+            if wer != "apiai":
+                zu |= {"/var/lib/api-ai", "/proc/100/environ"}
+            rc = 1 if pfad in zu else 0
         return subprocess.CompletedProcess(befehl, rc, aus, "")
 
-    def getpwnam(name):
-        if name not in b.benutzer:
-            raise KeyError(name)
-        return SimpleNamespace(pw_uid=IDS[name], pw_dir=b.benutzer[name])
 
-    def getgrnam(name):
-        if name not in b.gruppen:
-            raise KeyError(name)
-        return SimpleNamespace(gr_gid=IDS[name])
-    monkeypatch.setattr(db, "pwd", SimpleNamespace(getpwnam=getpwnam))
-    monkeypatch.setattr(db, "grp", SimpleNamespace(getgrnam=getgrnam))
+@pytest.fixture
+def box(tmp_path, monkeypatch):
+    b = Box(tmp_path / "box")
+
+    def fehlt(name):
+        raise KeyError(name)
+    konto = lambda n: SimpleNamespace(pw_name=n, pw_dir=b.benutzer[n][0], pw_uid=b.benutzer[n][1],      # noqa: E731
+                                      pw_gid=b.benutzer[n][2])
+    gruppe = lambda n: SimpleNamespace(gr_name=n, gr_gid=b.IDS[n], gr_mem=sorted(b.gruppen[n]))         # noqa: E731
+    monkeypatch.setattr(db, "pwd", SimpleNamespace(
+        getpwnam=lambda n: konto(n) if n in b.benutzer else fehlt(n), getpwall=lambda: [konto(n) for n in b.benutzer],
+        getpwuid=lambda u: next((konto(n) for n in b.benutzer if b.benutzer[n][1] == u), None) or fehlt(u)))
+    monkeypatch.setattr(db, "grp", SimpleNamespace(
+        getgrnam=lambda n: gruppe(n) if n in b.gruppen else fehlt(n), getgrall=lambda: [gruppe(n) for n in b.gruppen],
+        getgrgid=lambda g: next((gruppe(n) for n in b.gruppen if b.IDS[n] == g), None) or fehlt(g)))
     monkeypatch.setattr(db.shutil, "which", lambda n: f"/usr/bin/{n}")
-    lege("/usr/bin/node")
-    lege("/usr/lib/node_modules/@openai/codex/package.json", json.dumps({"version": "0.177.4"}))
-    lege("/opt/agentos/api-ai/.env", "API_ACCESS_KEY=geheim-wert")
-    lege("/var/lib/api-ai/verbrauch/zaehler.json", '{"anfragen": 7}', 0o640)
-    lege("/root/.codex/auth.json", "anmeldung-haupt")
-    text = w / "root/.codex-text"
-    text.mkdir(parents=True)
-    (text / "auth.json").symlink_to(w / "root/.codex/auth.json")
-    b.umgebung = {"API_STATE_DIR": "/var/lib/api-ai", "API_ACCESS_KEY": "geheim-wert", "HOME": "/root"}
-    b.dienst = lambda: proc(100, "/opt/agentos/api-ai/venv/bin/python -m uvicorn main:app", b.umgebung,
-                            f"{UNIT}.service")
-    b.dienst()
-    b.lege, b.proc = lege, proc
-    b.d = db.Dienstbenutzer(unit=UNIT, wurzel=w, lauf=lauf, health=lambda port: b.gesund,
-                            besitz=lambda p, u, g: b.besitz.__setitem__(str(Path(p).relative_to(w)), (u, g)),
-                            warten=lambda s: None)
+
+    def besitz(ziel, uid, gid, dir_fd=None):
+        s = os.fstat(ziel) if isinstance(ziel, int) else os.stat(ziel, dir_fd=dir_fd, follow_symlinks=False)
+        b.besitz[s.st_ino] = (uid, gid)
+    b.lege("/usr/bin/node")
+    b.lege("/usr/lib/node_modules/@openai/codex/package.json", json.dumps({"version": "0.177.4"}))
+    b.lege("/opt/agentos/api-ai/.env", "API_ACCESS_KEY=geheim-wert")
+    b.lege("/opt/agentos/api-ai/ai/data/codex_text_anweisung.md")
+    b.lege("/var/lib/api-ai/verbrauch/zaehler.json", '{"anfragen": 7}', 0o640)
+    b.lege(HAUPT, "anmeldung-haupt")
+    (b.w / TEXT).parent.mkdir(parents=True)
+    (b.w / TEXT).symlink_to(b.w / HAUPT)
+    b.starten()
+    b.d = db.Dienstbenutzer(unit=UNIT, wurzel=b.w, lauf=b.lauf, health=b.health, besitz=besitz, warten=lambda s: None)
+    b.d.eigner = b.eigner
     return b
 
 
 @pytest.fixture
-def bereit(box, monkeypatch):
+def bereit(box):
     box.d.einrichten()
-    monkeypatch.setattr(box.d, "pruefen", lambda: [(True, "alles", "")])
     return box
 
 
 def baum(w):
-    return {str(p.relative_to(w)): (p.read_bytes() if p.is_file() else None) for p in sorted(w.rglob("*"))}
+    return {str(p.relative_to(w)): (p.read_bytes() if p.is_file() else None) for p in sorted(w.rglob("*"))
+            if "api-ai-sicherung" not in str(p)}
 
 
-def rechte(p):
-    return oct(p.stat().st_mode & 0o7777)
+def anmeldungen(b):
+    """Jede Datei auf der Box, die eine Anmeldung enthaelt, auch Zwischendateien."""
+    return sorted(str(p.relative_to(b.w)) for p in b.w.rglob("*")
+                  if p.is_file() and not p.is_symlink() and b"anmeldung-" in p.read_bytes())
+
+
+def dropin(b):
+    return b.w / b.d.dropin.lstrip("/")
+
+
+def vermerk(b):
+    return b.w / b.d.VERMERK.lstrip("/")
 
 
 # --- einrichten ---------------------------------------------------------------
@@ -120,15 +189,15 @@ def rechte(p):
 def test_einrichten_laesst_den_dienst_in_ruhe(box):
     box.d.einrichten()
     assert not [r for r in box.rufe if r[0] == "systemctl"]
-    assert not box.d.dropin.exists() and (box.w / "root/.codex/auth.json").read_text() == "anmeldung-haupt"
-    assert "var/lib/api-ai" not in box.besitz
+    assert not box.umgestellt and anmeldungen(box) == [HAUPT]
+    assert box.eigner("var/lib/api-ai")[:2] == (0, 0)
     assert set(box.benutzer) == {"root", "apiai", "apiai-codex"}          # ohne agy kein agy-Benutzer
-    home = box.w / "var/lib/api-ai-codex/konten/haupt"
-    assert rechte(home) == "0o710" and box.besitz["var/lib/api-ai-codex/konten/haupt"] == (903, 902)
-    assert rechte(box.w / "var/lib/api-ai-cli") == "0o2770"
-    s = box.d.sudoers.read_text()
+    assert box.eigner("var/lib/api-ai-codex/konten/haupt") == (903, 902, 0o710)
+    assert box.eigner("var/lib/api-ai-cli") == (0, 902, 0o2770)
+    s = (box.w / "etc/sudoers.d/api-ai").read_text()
     assert "(apiai-codex)" in s and "apiai-agy" not in "".join(z for z in s.splitlines() if not z.startswith("#"))
-    assert rechte(box.d.sudoers) == "0o440" and not (box.d.sicherung.parent / "sudoers.probe").exists()
+    assert box.eigner("etc/sudoers.d/api-ai") == (0, 0, 0o440)
+    assert not list(box.w.rglob("*.dienstbenutzer")) and not list(box.w.rglob("sudoers.probe"))
 
 
 def test_programmordner_sind_auch_unter_umask_077_betretbar(box):
@@ -139,8 +208,8 @@ def test_programmordner_sind_auch_unter_umask_077_betretbar(box):
     finally:
         os.umask(alt)
     for p in ("usr/local/libexec", "usr/local/libexec/api-ai", "usr/local/lib/api-ai"):
-        assert rechte(box.w / p) == "0o755", p
-    assert rechte(box.d.sicherung.parent) == "0o700"
+        assert box.eigner(p)[2] == 0o755, p
+    assert box.eigner("var/lib/api-ai-sicherung")[2] == 0o700
 
 
 def test_einrichten_ist_wiederholbar(box):
@@ -148,22 +217,39 @@ def test_einrichten_ist_wiederholbar(box):
     vorher, box.rufe = baum(box.w), []
     box.d.einrichten()
     assert baum(box.w) == vorher
-    assert not [r for r in box.rufe if r[0] in ("useradd", "groupadd") or r[:2] == ["npm", "install"]]
+    assert not [r for r in box.rufe if r[0] in ("useradd", "groupadd", "usermod") or r[:2] == ["npm", "install"]]
 
 
-def test_kaputte_sudoers_kommt_nie_nach_sudoers_d(box, monkeypatch):
+def test_kaputte_sudoers_kommt_nie_nach_sudoers_d(box):
     echt = box.d.lauf
     box.d.lauf = lambda b, **k: subprocess.CompletedProcess(b, 1, "", "kaputt") if b[0] == "visudo" else echt(b, **k)
     with pytest.raises(db.Gescheitert):
         box.d.einrichten()
-    assert not box.d.sudoers.exists()
+    assert not (box.w / "etc/sudoers.d/api-ai").exists()
 
 
-def test_fremdes_home_wird_abgelehnt(box):
-    box.benutzer["apiai"] = "/home/apiai"
-    with pytest.raises(db.Abgelehnt, match="Home"):
-        box.d.einrichten()
-    assert not [r for r in box.rufe if r[0] in ("groupadd", "useradd", "usermod")]
+KONTEN = {
+    "fremdes Home": (lambda b: b.benutzer.update(apiai=("/home/apiai", 901, 901)), "Home"),
+    "root-Kennung": (lambda b: b.benutzer.update(apiai=("/var/lib/api-ai", 0, 901)), "root-Konto"),
+    "gleiche Kennung": (lambda b: b.benutzer.update({"apiai-codex": ("/var/lib/api-ai-codex", 901, 903)}),
+                        "noch ein anderes"),
+    "Kennung eines anderen": (lambda b: b.benutzer.update(fremd=("/home/fremd", 901, 906)), "noch ein anderes"),
+    "docker": (lambda b: b.gruppen["docker"].add("apiai-codex"), "weiteren Gruppen: docker"),
+    "fremder in apiai-cli": (lambda b: b.gruppen["apiai-cli"].add("fremd"), "fremde Konten: fremd"),
+}
+
+
+@pytest.mark.parametrize("name", list(KONTEN))
+@pytest.mark.parametrize("schritt", ["einrichten", "umschalten"])
+def test_vorhandene_konten_mit_mehr_rechten_werden_abgelehnt(bereit, name, schritt):
+    """M2: Vor der ersten Aenderung, nicht nur das Home."""
+    stoeren, grund = KONTEN[name]
+    stoeren(bereit)
+    vorher, bereit.rufe = baum(bereit.w), []
+    with pytest.raises(db.Abgelehnt, match=grund):
+        bereit.d.einrichten() if schritt == "einrichten" else bereit.d.umschalten("verschieben")
+    assert baum(bereit.w) == vorher
+    assert not [r for r in bereit.rufe if r[0] in ("useradd", "usermod") or r[:2] == ["systemctl", "stop"]]
 
 
 # --- umschalten und zurueck ------------------------------------------------------
@@ -171,59 +257,196 @@ def test_fremdes_home_wird_abgelehnt(box):
 def test_umschalten_verschiebt_die_anmeldung_und_kopiert_nie(bereit):
     b = bereit
     b.d.umschalten("verschieben")
-    ziel = b.w / "var/lib/api-ai-codex/konten/haupt/auth.json"
-    assert ziel.read_text() == "anmeldung-haupt" and rechte(ziel) == "0o600"
-    assert not (b.w / "root/.codex/auth.json").exists()
-    assert [p for p in b.w.rglob("auth.json") if p.is_file()] == [ziel]
-    assert b.besitz["var/lib/api-ai/verbrauch/zaehler.json"] == (901, 901)
+    assert anmeldungen(b) == [KONTO] and (b.w / KONTO).read_text() == "anmeldung-haupt"
+    assert b.eigner(KONTO) == (903, 903, 0o600)
+    assert b.eigner("var/lib/api-ai") == (901, 901, 0o750)
+    assert b.eigner("var/lib/api-ai/verbrauch/zaehler.json") == (901, 901, 0o640)
     assert (b.w / "var/lib/api-ai/verbrauch/zaehler.json").read_text() == '{"anfragen": 7}'
-    t = b.d.dropin.read_text()
-    assert "User=apiai\n" in t and "API_AI_CODEX_KONTEN=haupt\n" in t and "ProtectSystem=strict\n" in t
-    assert "geheim-wert" not in t + b.d.sicherung.read_text()
+    assert all(p[0] for p in b.d.pruefen())
+    for p in (dropin(b), vermerk(b), b.w / b.d.umgebung_datei.lstrip("/")):
+        assert "geheim-wert" not in p.read_text() and "anmeldung-" not in p.read_text()
 
 
-def test_die_neuere_anmeldung_gilt(bereit):
-    """codex hat beim Erneuern den Verweis im Text-Home durch eine Datei ersetzt: Die alte ist verbraucht."""
-    text = bereit.w / "root/.codex-text/auth.json"
-    text.unlink()
-    text.write_text("anmeldung-erneuert")
-    os.utime(bereit.w / "root/.codex/auth.json", (1, 1))
+def test_env_der_unit_ueberstimmt_die_trennung_nicht(bereit):
+    """M3: EnvironmentFile hat Vorrang vor Environment=. Alte Werte in der .env duerfen nicht gewinnen."""
+    bereit.env_datei.update(CODEX_RUN_AS_USER="", API_AI_CODEX_KONTEN="", CODEX_HOME="/root/.codex", HOME="/root")
+    bereit.starten()
     bereit.d.umschalten("verschieben")
-    assert (bereit.w / "var/lib/api-ai-codex/konten/haupt/auth.json").read_text() == "anmeldung-erneuert"
+    assert bereit.dienst_umg["CODEX_RUN_AS_USER"] == "apiai-codex" and bereit.dienst_umg["HOME"] == "/var/lib/api-ai"
+
+
+def test_wirkt_die_umgebung_nicht_geht_es_zurueck(bereit, monkeypatch):
+    """Gewinnt doch eine andere Datei, zeigt es der laufende Prozess, und der Name der Variable wird genannt."""
+    echt = bereit.starten
+
+    def starten():
+        echt()
+        if bereit.umgestellt:
+            bereit.proc(100, "python -m uvicorn", {**bereit.dienst_umg, "CODEX_RUN_AS_USER": "geheim-wert"},
+                        f"{UNIT}.service", 901, 901, (901, 902))
+    bereit.starten = starten
+    with pytest.raises(db.Gescheitert, match="wirkt nicht: CODEX_RUN_AS_USER.*Zurueckgerollt") as e:
+        bereit.d.umschalten("verschieben")
+    assert "geheim-wert" not in str(e.value) and anmeldungen(bereit) == [HAUPT]
+
+
+def test_die_neuere_anmeldung_gilt_und_kommt_an_ihren_ort_zurueck(bereit):
+    """codex hat beim Erneuern den Verweis im Text-Home durch eine Datei ersetzt: Die alte ist verbraucht."""
+    b = bereit
+    b.lege(TEXT, "anmeldung-erneuert")
+    os.utime(b.w / HAUPT, (1, 1))
+    b.d.umschalten("verschieben")
+    assert (b.w / KONTO).read_text() == "anmeldung-erneuert" and anmeldungen(b) == sorted([HAUPT, KONTO])
+    b.d.zurueck()
+    assert (b.w / TEXT).read_text() == "anmeldung-erneuert" and (b.w / HAUPT).read_text() == "anmeldung-haupt"
+    assert anmeldungen(b) == sorted([HAUPT, TEXT])
 
 
 def test_neu_laesst_die_alte_anmeldung_liegen(bereit):
     bereit.d.umschalten("neu")
-    assert (bereit.w / "root/.codex/auth.json").read_text() == "anmeldung-haupt"
-    assert not (bereit.w / "var/lib/api-ai-codex/konten/haupt/auth.json").exists()
+    assert anmeldungen(bereit) == [HAUPT]
+    bereit.lege(KONTO, "anmeldung-neu")                          # ein Mensch meldet das Konto an
     bereit.d.zurueck()
-    assert (bereit.w / "root/.codex/auth.json").read_text() == "anmeldung-haupt"
+    assert (bereit.w / HAUPT).read_text() == "anmeldung-haupt" and (bereit.w / KONTO).read_text() == "anmeldung-neu"
 
 
 def test_zurueck_stellt_alles_her_mit_der_neuesten_anmeldung(bereit):
     b = bereit
-    uid, gid = os.getuid(), os.getgid()
+    ich = (os.getuid(), os.getgid())
     b.d.umschalten("verschieben")
-    (b.w / "var/lib/api-ai-codex/konten/haupt/auth.json").write_text("inzwischen-erneuert")
-    b.lege("/var/lib/api-ai/neu.json", "x")
-    b.besitz.clear()
+    b.lege(KONTO, "anmeldung-inzwischen")
+    b.lege("/var/lib/api-ai/neu.json", "x", 0o4755)
+    b.lege("/var/lib/api-ai/verbrauch/zaehler.json", '{"anfragen": 9}', 0o600)      # vom Dienst ersetzt
     b.d.zurueck()
-    assert (b.w / "root/.codex/auth.json").read_text() == "inzwischen-erneuert"
-    assert not (b.w / "var/lib/api-ai-codex/konten/haupt/auth.json").exists()
-    assert not b.d.dropin.exists() and not b.d.sicherung.exists() and b.gesund
-    assert b.besitz["var/lib/api-ai/verbrauch/zaehler.json"] == (uid, gid)
-    assert b.besitz["var/lib/api-ai/neu.json"] == (uid, gid)
-    assert rechte(b.w / "var/lib/api-ai/verbrauch/zaehler.json") == "0o640"
+    assert anmeldungen(b) == [HAUPT] and (b.w / HAUPT).read_text() == "anmeldung-inzwischen"
+    assert not b.umgestellt and not vermerk(b).exists() and b.gesund
+    assert not (b.w / b.d.umgebung_datei.lstrip("/")).exists()
+    assert b.eigner("var/lib/api-ai/neu.json") == (*ich, 0o755)                     # nie setuid an root zurueck
+    assert b.eigner("var/lib/api-ai/verbrauch/zaehler.json") == (*ich, 0o600)       # alte Rechte nicht auf Ersatz
+    assert (b.w / "var/lib/api-ai/verbrauch/zaehler.json").read_text() == '{"anfragen": 9}'
     b.d.umschalten("verschieben")                                # und wieder vor
 
 
-@pytest.mark.parametrize("art", ["health", "pruefung", "stopp"])
+# --- M1: Anmeldung nie verloren, nie ueberschrieben, nie doppelt ----------------------
+
+def test_fehlt_die_anmeldung_am_konto_wird_nicht_zurueckgerollt(bereit):
+    b = bereit
+    b.d.umschalten("verschieben")
+    (b.w / KONTO).unlink()
+    b.rufe = []
+    with pytest.raises(db.Abgelehnt, match="fehlt an beiden Orten"):
+        b.d.zurueck()
+    assert vermerk(b).exists() and b.umgestellt and b.gesund
+    assert not [r for r in b.rufe if r[:2] == ["systemctl", "stop"]]
+
+
+@pytest.mark.parametrize("konto_da", [True, False])
+def test_fremde_anmeldung_am_alten_ort_wird_nie_ueberschrieben(bereit, konto_da):
+    b = bereit
+    b.d.umschalten("verschieben")
+    b.lege(HAUPT, "anmeldung-fremd")
+    if not konto_da:
+        (b.w / KONTO).unlink()
+    with pytest.raises(db.Abgelehnt, match="andere Anmeldung"):
+        b.d.zurueck()
+    assert (b.w / HAUPT).read_text() == "anmeldung-fremd" and vermerk(b).exists() and b.gesund
+    assert (b.w / KONTO).exists() is konto_da
+
+
+@pytest.mark.parametrize("stelle", ["link", "fsync", "unlink", "fchmod"])
+def test_abbruch_beim_verschieben_hinterlaesst_genau_eine_anmeldung(bereit, monkeypatch, stelle):
+    """Auch die Zwischendatei enthaelt eine Anmeldung. Bei `unlink` liegt sie schon an beiden Orten."""
+    b = bereit
+    echt, scharf = getattr(os, stelle), []
+
+    def kaputt(*a, **k):
+        if scharf and scharf.pop():
+            raise OSError(28, "No space left on device")
+        return echt(*a, **k)
+    echt_verschieben = b.d._anmeldung_verschieben
+
+    def verschieben(von, nach, *rest):
+        if stelle == "unlink":
+            # Erst das Entfernen der Quelle scheitert, nicht das Aufraeumen davor.
+            monkeypatch.setattr(b.d, "weg", lambda p: (_ for _ in ()).throw(OSError(5, "EIO")) if p == von
+                                else db.Dienstbenutzer.weg(b.d, p))
+        else:
+            scharf.append(True)
+        try:
+            echt_verschieben(von, nach, *rest)
+        finally:
+            scharf.clear()
+            monkeypatch.setattr(b.d, "weg", lambda p: db.Dienstbenutzer.weg(b.d, p))
+            monkeypatch.setattr(b.d, "_anmeldung_verschieben", echt_verschieben)
+    monkeypatch.setattr(os, stelle, kaputt)
+    monkeypatch.setattr(b.d, "_anmeldung_verschieben", verschieben)
+    with pytest.raises(db.Gescheitert, match="Zurueckgerollt"):
+        b.d.umschalten("verschieben")
+    assert anmeldungen(b) == [HAUPT] and not vermerk(b).exists() and b.gesund
+
+
+@pytest.mark.parametrize("phase", ["angehalten", "anmeldung", "besitz", "start", "fertig"])
+def test_harter_abbruch_in_jeder_phase_ist_mit_zurueck_heilbar(bereit, monkeypatch, phase):
+    """kill -9 oder Stromausfall: kein except laeuft. `zurueck` findet aus dem Vermerk und der wahren Lage heim."""
+    class Hart(BaseException):
+        pass
+    b = bereit
+    echt = b.d._vermerken
+
+    def vermerken(v, p):
+        echt(v, p)
+        if p == phase:
+            raise Hart
+    monkeypatch.setattr(b.d, "_vermerken", vermerken)
+    with pytest.raises(Hart):
+        b.d.umschalten("verschieben")
+    b.d.zurueck()
+    assert anmeldungen(b) == [HAUPT] and not b.umgestellt and not vermerk(b).exists() and b.gesund
+
+
+def _agent(b, heim, pid=200):
+    b.proc(pid, "node /usr/lib/node_modules/@openai/codex/bin/codex.js", {"HOME": "/root", "CODEX_HOME": heim}, "tmux")
+
+
+@pytest.mark.parametrize("heim", ["/root/.codex", "/root/.codex-text", "/root/agent1/.codex"])
+def test_mitbenutzung_zaehlt_nach_der_datei_nicht_nach_dem_pfad(bereit, heim):
+    """steiner: Drei Agenten haengen per Verweis an derselben auth.json. Auch das Text-Home tut das."""
+    if "agent1" in heim:
+        p = bereit.w / "root/agent1/.codex/auth.json"
+        p.parent.mkdir(parents=True)
+        p.symlink_to(bereit.w / HAUPT)
+    _agent(bereit, heim)
+    with pytest.raises(db.Abgelehnt, match="dieselbe Anmeldung"):
+        bereit.d.umschalten("verschieben")
+    bereit.d.umschalten("neu")
+
+
+def test_codex_mit_eigener_anmeldung_stoert_nicht(bereit):
+    bereit.lege("/root/agent/.codex/auth.json", "eigene")
+    _agent(bereit, "/root/agent/.codex")
+    bereit.d.umschalten("verschieben")
+
+
+def test_zweiter_lauf_zur_gleichen_zeit_wird_abgelehnt(bereit):
+    with bereit.d.sperre():
+        anderer = db.Dienstbenutzer(unit=UNIT, wurzel=bereit.w, lauf=bereit.lauf, health=bereit.health,
+                                    besitz=bereit.d.besitz)
+        for schritt in (anderer.zurueck, lambda: anderer.umschalten("neu"), anderer.einrichten):
+            with pytest.raises(db.Abgelehnt, match="anderer Lauf"):
+                schritt()
+
+
+# --- Rueckweg --------------------------------------------------------------------------
+
+@pytest.mark.parametrize("art", ["health", "konto", "stopp", "dropin"])
 def test_scheitert_ein_schritt_geht_es_zurueck(bereit, monkeypatch, art):
     b = bereit
     if art == "health":
         b.rot_nach_start = True
-    elif art == "pruefung":
-        monkeypatch.setattr(b.d, "pruefen", lambda: [(False, "prozesse", "root")])
+    elif art == "konto":
+        b.konto_wirkt_nicht = True
+    elif art == "dropin":
+        monkeypatch.setattr(b.d, "dropin_text", lambda: 1 / 0)
     else:
         echt, einmal = b.d.lauf, []
 
@@ -235,63 +458,118 @@ def test_scheitert_ein_schritt_geht_es_zurueck(bereit, monkeypatch, art):
         b.d.lauf = lauf
     with pytest.raises(db.Gescheitert, match="Zurueckgerollt"):
         b.d.umschalten("verschieben")
-    assert (b.w / "root/.codex/auth.json").read_text() == "anmeldung-haupt"
-    assert not b.d.dropin.exists() and not b.d.sicherung.exists() and b.gesund
+    assert anmeldungen(b) == [HAUPT] and not b.umgestellt and not vermerk(b).exists() and b.gesund
+    unberuehrt = (0, 0) if art == "stopp" else (os.getuid(), os.getgid())     # beim Stopp wurde nichts umbesessen
+    assert b.eigner("var/lib/api-ai/verbrauch/zaehler.json")[:2] == unberuehrt
 
 
-def test_auch_der_rueckweg_rot_behaelt_die_sicherung(bereit, monkeypatch):
-    monkeypatch.setattr(bereit.d, "health", lambda port: False if bereit.d.sicherung.exists() else True)
-    with pytest.raises(db.Gescheitert):
-        bereit.d.umschalten("verschieben")
-    assert bereit.d.sicherung.exists()
+def test_auch_der_rueckweg_rot_behaelt_den_vermerk(bereit):
+    b = bereit
+    b.d.health = lambda port: {} if vermerk(b).exists() else b.health(port)
+    with pytest.raises(db.Gescheitert, match="Auch der Rueckweg scheiterte"):
+        b.d.umschalten("verschieben")
+    assert vermerk(b).exists() and anmeldungen(b) == [HAUPT]
 
 
-def test_rueckweg_folgt_keinem_verweis(bereit):
-    """Das Konto-Home gehoert apiai-codex: root darf dort nicht auf fremde Dateien umgelenkt werden."""
+def test_reste_der_dienstkonten_verhindern_das_umbesitzen(bereit):
+    """Solange dort noch ein Prozess laeuft, koennte er root Dateien unterschieben."""
+    b = bereit
+    b.proc(300, "sleep 999", {}, "user.slice", uid=901)
+    with pytest.raises(db.Gescheitert, match="laufen noch Prozesse.*Zurueckgerollt"):
+        b.d.umschalten("verschieben")
+    assert b.eigner("var/lib/api-ai")[:2] == (0, 0) and anmeldungen(b) == [HAUPT]
+    assert b.gesund and not b.umgestellt and not vermerk(b).exists()
+
+
+def test_reste_beim_rueckweg_lassen_den_dienst_weiterlaufen(bereit):
     b = bereit
     b.d.umschalten("verschieben")
-    a = b.w / "var/lib/api-ai-codex/konten/haupt/auth.json"
-    a.unlink()
-    a.symlink_to(b.lege("/etc/shadow", "geheim"))
-    with pytest.raises(db.Gescheitert):
+    b.proc(300, "sleep 999", {}, "user.slice", uid=903)
+    with pytest.raises(db.Gescheitert, match="der Dienst laeuft weiter"):
         b.d.zurueck()
-    assert not (b.w / "root/.codex/auth.json").exists()
+    assert b.gesund and b.umgestellt and vermerk(b).exists() and anmeldungen(b) == [KONTO]
+    shutil.rmtree(b.w / "proc/300")
+    b.d.zurueck()
+    assert anmeldungen(b) == [HAUPT] and not b.umgestellt
+
+
+# --- M2: root folgt in fremden Ordnern keinem Verweis --------------------------------------
+
+@pytest.mark.parametrize("art", ["verweis", "harter", "ordner"])
+def test_untergeschobene_anmeldung_lehnt_der_rueckweg_ab(bereit, art):
+    b = bereit
+    b.d.umschalten("verschieben")
+    fremd = b.lege("/etc/shadow", "geheim")
+    k = b.w / KONTO
+    k.unlink()
+    if art == "verweis":
+        k.symlink_to(fremd)
+    elif art == "harter":
+        os.link(fremd, k)
+    else:
+        heim = k.parent
+        shutil.rmtree(heim)
+        heim.symlink_to(b.w / "etc")
+        b.lege("/etc/auth.json", "geheim")
+    with pytest.raises(db.Abgelehnt, match="unklar"):
+        b.d.zurueck()
+    assert not (b.w / HAUPT).exists() and vermerk(b).exists() and b.gesund
+
+
+@pytest.mark.parametrize("art", ["harter", "verweisordner"])
+def test_untergeschobenes_im_zustand(bereit, art):
+    b = bereit
+    b.d.umschalten("verschieben")
+    fremd = b.lege("/etc/shadow", "geheim")
+    if art == "harter":
+        os.link(fremd, b.w / "var/lib/api-ai/boese")
+        with pytest.raises(db.Abgelehnt, match="kein gewoehnlicher Eintrag"):
+            b.d.zurueck()
+    else:
+        (b.w / "var/lib/api-ai/boese").symlink_to(b.w / "etc")
+        b.d.zurueck()
+    assert b.eigner("etc/shadow") == (0, 0, 0o600)
+
+
+def test_verweis_im_programmpfad_wird_nicht_verfolgt(box):
+    (box.w / "usr/local").mkdir(parents=True)
+    (box.w / "anderswo").mkdir()
+    (box.w / "usr/local/libexec").symlink_to(box.w / "anderswo")
+    with pytest.raises(db.Gescheitert, match="Verweis"):
+        box.d.einrichten()
+    assert not list((box.w / "anderswo").iterdir())
 
 
 # --- Vorpruefung: nichts geaendert -------------------------------------------------
 
-def _pfad_unlesbar(b):
+def _umgebung(**werte):
+    def stoeren(b):
+        b.env_datei.update(werte)
+        b.starten()
+    return stoeren
+
+
+def _unlesbar(b):
     b.lege("/etc/api-ai/ausweis.env", "geheim")
-    b.umgebung["DIENST_AUSWEIS_DATEI"] = "/etc/api-ai/ausweis.env"
     b.verboten.add("/etc/api-ai/ausweis.env")
-    b.dienst()
-
-
-def _zustand_anderswo(b):
-    b.umgebung["VERBRAUCH_DIR"] = "/srv/verbrauch"
-    b.dienst()
-
-
-def _agy(b):
-    b.umgebung["AGY_RUN_AS_USER"] = "apiai-agy"
-    b.dienst()
+    _umgebung(DIENST_AUSWEIS_DATEI="/etc/api-ai/ausweis.env")(b)
 
 
 GRUENDE = {
-    "fremder codex mit derselben Anmeldung": (
-        lambda b: b.proc(200, "node /usr/lib/node_modules/@openai/codex/bin/codex.js", {"HOME": "/root"}, "tmux"),
-        "dieselbe Anmeldung"),
     "Aufruf laeuft": (lambda b: b.proc(201, "codex exec --json -", {"HOME": "/root"}, f"{UNIT}.service"),
                       "arbeitet gerade"),
     "Dienst nicht gesund": (lambda b: setattr(b, "gesund", False), "Health"),
     "Dienst steht": (lambda b: setattr(b, "aktiv", False), "laeuft nicht"),
     "schon ein Benutzer": (lambda b: setattr(b, "user", "agentos"), "schon als agentos"),
-    "keine Anmeldung": (lambda b: (b.w / "root/.codex/auth.json").unlink(), "keine Anmeldung"),
-    "Datei fuer apiai unlesbar": (_pfad_unlesbar, "DIENST_AUSWEIS_DATEI"),
-    "Zustand anderswo": (_zustand_anderswo, "VERBRAUCH_DIR"),
-    "agy ohne --agy": (_agy, "--agy"),
+    "keine Anmeldung": (lambda b: (b.w / HAUPT).unlink(), "keine Anmeldung"),
+    "Konto schon angemeldet": (lambda b: b.lege(KONTO, "x"), "schon eine Anmeldung"),
+    "Datei fuer apiai unlesbar": (_unlesbar, "DIENST_AUSWEIS_DATEI"),
+    "Zustand anderswo": (_umgebung(VERBRAUCH_DIR="/srv/verbrauch"), "VERBRAUCH_DIR"),
+    "agy ohne --agy": (_umgebung(AGY_RUN_AS_USER="apiai-agy"), "--agy"),
     "Claude unter root": (lambda b: b.lege("/root/.claude/.credentials.json", "x"), "Claude-Anmeldung"),
-    "nicht eingerichtet": (lambda b: shutil.rmtree(b.d.wrapper), "einrichten"),
+    "nicht eingerichtet": (lambda b: shutil.rmtree(b.w / "usr/local/libexec/api-ai"), "einrichten"),
+    "harter Verweis im Zustand": (lambda b: os.link(b.w / "opt/agentos/api-ai/.env", b.w / "var/lib/api-ai/x"),
+                                  "kein gewoehnlicher Eintrag"),
 }
 
 
@@ -300,33 +578,64 @@ def test_vorpruefung_lehnt_ab_und_aendert_nichts(bereit, name):
     b = bereit
     stoeren, grund = GRUENDE[name]
     stoeren(b)
-    vorher, b.rufe, besitz = baum(b.w), [], dict(b.besitz)
+    vorher, b.rufe, besitz = baum(b.w), [], {p: b.eigner(p) for p in baum(b.w)}
     with pytest.raises(db.Abgelehnt, match=grund) as e:
         b.d.umschalten("verschieben")
     assert "geheim" not in str(e.value) and "/etc/api-ai" not in str(e.value) and "/srv" not in str(e.value)
-    assert baum(b.w) == vorher and b.besitz == besitz
+    assert baum(b.w) == vorher and {p: b.eigner(p) for p in vorher} == besitz and not vermerk(b).exists()
     assert not [r for r in b.rufe if r[:2] in (["systemctl", "stop"], ["systemctl", "start"])]
 
 
-def test_fremder_codex_mit_eigener_anmeldung_stoert_nicht(bereit):
-    bereit.proc(200, "codex", {"HOME": "/root", "CODEX_HOME": "/root/agent/.codex"}, "tmux")
-    bereit.d.umschalten("verschieben")
-
-
-def test_fremder_codex_stoert_bei_neu_nicht(bereit):
-    bereit.proc(200, "codex", {"HOME": "/root"}, "tmux")
-    bereit.d.umschalten("neu")
-
-
-def test_zweimal_umschalten_wird_abgelehnt(bereit):
+def test_zweimal_umschalten_und_zurueck_ohne_vermerk(bereit):
+    with pytest.raises(db.Abgelehnt, match="nicht umgeschaltet"):
+        bereit.d.zurueck()
     bereit.d.umschalten("verschieben")
     with pytest.raises(db.Abgelehnt, match="schon umgeschaltet"):
         bereit.d.umschalten("verschieben")
 
 
-def test_zurueck_ohne_umschalten_wird_abgelehnt(bereit):
-    with pytest.raises(db.Abgelehnt):
-        bereit.d.zurueck()
+# --- pruefen: jeder Punkt wird auch rot ---------------------------------------------------
+
+def _prozess(**anders):
+    def stoeren(b):
+        b.proc(100, "python -m uvicorn", b.dienst_umg, f"{UNIT}.service",
+               **{"uid": 901, "gid": 901, "gruppen": (901, 902), **anders})
+    return stoeren
+
+
+ROT = {
+    "hauptprozess kennung": _prozess(uid=0),
+    "hauptprozess gruppen": _prozess(gruppen=(901, 902, 905)),
+    "hauptprozess umgebung": lambda b: b.proc(100, "python", {}, f"{UNIT}.service", 901, 901, (901, 902)),
+    "health": lambda b: setattr(b, "gesund", False),
+    "codex konto im dienst": lambda b: setattr(b, "konto_wirkt_nicht", True),
+    "inhalt /etc/sudoers.d/api-ai": lambda b: b.lege("/etc/sudoers.d/api-ai", "apiai ALL=(ALL) NOPASSWD: ALL", 0o440),
+    "inhalt /usr/local/libexec/api-ai/codex-als-dienst":
+        lambda b: b.lege("/usr/local/libexec/api-ai/codex-als-dienst", "#!/bin/sh", 0o755),
+    "rechte /var/lib/api-ai-codex/konten/haupt": lambda b: (b.w / KONTO).parent.chmod(0o755),
+    "zustand besitz": lambda b: b.lege("/var/lib/api-ai/neu", "x"),
+    "konten getrennt": lambda b: b.gruppen["docker"].add("apiai"),
+    "apiai liest /opt/agentos/api-ai/.env nicht": lambda b: (b.w / "opt/agentos/api-ai/.env").unlink(),
+    "apiai-codex liest /opt/agentos/api-ai/ai/data/codex_text_anweisung.md":
+        lambda b: b.verboten.add("/opt/agentos/api-ai/ai/data/codex_text_anweisung.md"),
+}
+
+
+@pytest.mark.parametrize("name", list(ROT))
+def test_pruefen_wird_rot(bereit, name):
+    bereit.d.umschalten("verschieben")
+    assert all(p[0] for p in bereit.d.pruefen())
+    ROT[name](bereit)
+    assert name in [p for gut, p, _ in bereit.d.pruefen() if not gut]
+
+
+def test_kaputtes_runuser_ist_keine_belegte_verweigerung(bereit):
+    """rc 1 kommt auch, wenn runuser selbst scheitert. Das darf nicht als „darf nicht lesen“ durchgehen."""
+    bereit.d.umschalten("verschieben")
+    echt = bereit.d.lauf
+    bereit.d.lauf = lambda b, **k: subprocess.CompletedProcess(b, 1, "", "") if b[0] == "runuser" else echt(b, **k)
+    rot = {p: h for gut, p, h in bereit.d.pruefen() if not gut}
+    assert rot["apiai liest /root nicht"] == "nicht messbar"
 
 
 # --- Wrapper, Argumente --------------------------------------------------------------
