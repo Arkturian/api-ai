@@ -261,8 +261,9 @@ def test_pool_deckel_vorgabe_und_konfig(monkeypatch):
             mandant_wege.pool_deckel("tts")) == (50, 10, 200)
     monkeypatch.setenv("MANDANT_POOL_TAG", '{"tts": 5, "sonst": 7}')
     assert (mandant_wege.pool_deckel("tts"), mandant_wege.pool_deckel("stt"), mandant_wege.pool_deckel("bild")) == (5, 7, 50)
-    monkeypatch.setenv("MANDANT_POOL_TAG", "kaputt")
-    assert mandant_wege.pool_deckel("bild") == 50
+    for roh in ("kaputt", "[1]", "null", "", "  \n"):                   # gesetzt, aber unlesbar: gesperrt, nie die hoehere Vorgabe
+        monkeypatch.setenv("MANDANT_POOL_TAG", roh)
+        assert (mandant_wege.pool_deckel("bild"), mandant_wege.pool_deckel("video", "alle", "eins")) == (0, 0)
 
 
 def test_pool_feld_aus_der_antwort(cloud):
@@ -387,3 +388,70 @@ def test_pool_deckel_je_pool(monkeypatch):
     monkeypatch.setenv("MANDANT_POOL_TAG", json.dumps({"bilder:bild": 12}))
     assert (mandant_wege.pool_deckel("bild", "bilder"), mandant_wege.pool_deckel("bild", "alle"),
             mandant_wege.pool_deckel("bild")) == (12, 50, 50)
+
+
+def test_pool_deckel_ausnahme_je_mandant(monkeypatch):
+    """#4462: Die Ausnahme eines Mandanten gilt nur fuer ihn, nur in diesem Pool und nur fuer diesen Dienst."""
+    monkeypatch.setenv("MANDANT_POOL_TAG", json.dumps({"alle:video": 3, "eins/alle:video": 20, "alle:bild": 12}))
+    d = mandant_wege.pool_deckel
+    assert (d("video", "alle", "eins"), d("video", "alle", "zwei"), d("video", "alle")) == (20, 3, 3)
+    assert (d("bild", "alle", "eins"), d("video", "bilder", "eins"), d("video", None, "eins")) == (12, 10, 10)
+
+
+@pytest.mark.parametrize("ausnahme,grenze", [("pooltest", 2), ("andere", 1)])
+def test_pool_deckel_ausnahme_am_aufruf(kern, monkeypatch, ausnahme, grenze):
+    """Am echten Pfad: mit der eigenen Ausnahme gilt sie, mit der eines anderen Mandanten bleibt der Pool-Wert."""
+    monkeypatch.setenv("MANDANT_WEGE", "an")
+    monkeypatch.setenv("MANDANT_POOL_TAG", json.dumps({"alle:bild": 1, f"{ausnahme}/alle:bild": 2}))
+    c = TestClient(main.app)
+    assert [_post(c, FLOW_PROBE, "Bearer pool").status_code for _ in range(grenze)] == [404] * grenze
+    r = _post(c, FLOW_PROBE, "Bearer pool")
+    assert r.status_code == 429 and r.json()["detail"]["grenze"] == grenze
+
+
+UNGUELTIG = [True, 20.9, "20", "falsch", None, -1, [20]]
+
+
+@pytest.mark.parametrize("wert", UNGUELTIG)
+def test_pool_deckel_ungueltiger_wert_sperrt_nur_sich(monkeypatch, wert):
+    """ReviewCodex 32598: int(True) war 1, 20.9 wurde 20, und null verwarf die ganze Tabelle (3 wurde 10)."""
+    d = mandant_wege.pool_deckel
+    monkeypatch.setenv("MANDANT_POOL_TAG", json.dumps({"eins/alle:video": wert, "alle:video": 3, "alle:bild": 12}))
+    assert (d("video", "alle", "eins"), d("video", "alle", "zwei"), d("bild", "alle", "eins")) == (0, 3, 12)
+    monkeypatch.setenv("MANDANT_POOL_TAG", json.dumps({"alle:video": wert, "eins/alle:video": 20, "bild": 5}))
+    assert (d("video", "alle", "eins"), d("video", "alle", "zwei"), d("bild", "alle", "zwei")) == (20, 0, 5)
+
+
+@pytest.mark.parametrize("wert", UNGUELTIG)
+@pytest.mark.parametrize("ausnahme,pool,durch", [("pooltest", 0, 0), ("pooltest", 2, 0), ("andere", 2, 2)])
+def test_pool_deckel_kaputte_ausnahme_am_aufruf(kern, monkeypatch, wert, ausnahme, pool, durch):
+    """Am echten Pfad: Die eigene kaputte Ausnahme oeffnet nichts, die eines anderen laesst den Pool-Wert stehen."""
+    monkeypatch.setenv("MANDANT_WEGE", "an")
+    monkeypatch.setenv("MANDANT_POOL_TAG", json.dumps({"alle:bild": pool, f"{ausnahme}/alle:bild": wert}))
+    c = TestClient(main.app)
+    antworten = [_post(c, FLOW_PROBE, "Bearer pool") for _ in range(durch + 1)]
+    assert [r.status_code for r in antworten] == [404] * durch + [429]
+    assert antworten[-1].json()["detail"]["grenze"] == durch
+
+
+@pytest.mark.parametrize("roh,eigen,fremd", [
+    ('{"alle:bild": 0, "pooltest/alle:bild": false, "pooltest/alle:bild": 2}', 0, 0),
+    ('{"alle:bild": 1, "pooltest/alle:bild": 2, "pooltest/alle:bild": 2}', 0, 1),
+    ('{"alle:bild": 3, "alle:bild": 1, "pooltest/alle:bild": 2}', 2, 0)])
+def test_pool_deckel_doppelter_schluessel_sperrt(kern, monkeypatch, roh, eigen, fremd):
+    """ReviewCodex 32716: json nahm still den letzten Wert. Auch gleiche Werte gelten als doppelt."""
+    monkeypatch.setenv("MANDANT_WEGE", "an")
+    monkeypatch.setenv("MANDANT_POOL_TAG", roh)
+    assert (mandant_wege.pool_deckel("bild", "alle", "pooltest"), mandant_wege.pool_deckel("bild", "alle", "zwei")
+            ) == (eigen, fremd)
+    c = TestClient(main.app)
+    assert [_post(c, FLOW_PROBE, "Bearer pool").status_code for _ in range(eigen + 1)] == [404] * eigen + [429]
+
+
+@pytest.mark.parametrize("roh", ["", "   "])
+def test_pool_deckel_leer_ist_nicht_fehlend(kern, monkeypatch, roh):
+    monkeypatch.setenv("MANDANT_WEGE", "an")
+    monkeypatch.setenv("MANDANT_POOL_TAG", roh)
+    assert _post(TestClient(main.app), FLOW_PROBE, "Bearer pool").status_code == 429
+    monkeypatch.delenv("MANDANT_POOL_TAG")
+    assert mandant_wege.pool_deckel("video", "alle", "pooltest") == 10

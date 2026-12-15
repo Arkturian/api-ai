@@ -12,7 +12,7 @@ und darf die Wege des Betreibers nutzen (edera, p3; Cloud 27.11.), aber nur in e
 Pool aus `betreiber_freigaben()` (#6584), sonst 403 `pool_ohne_betreiberweg`; traegt der
 Pool nur einen Umfang (`bilder=/ai/genimage/flow`), gilt er nur dafuer, sonst 403
 `pool_dienst_nicht_freigegeben`. Dann gilt ein Tagesdeckel je Mandant und Dienst
-(MANDANT_POOL_TAG, Vorgabe bild 50, video 10, sonst 200 Aufrufe; `<pool>:<dienst>` zuerst). Fuer alle anderen Wege gibt es auf dem Kern noch nichts mit
+(MANDANT_POOL_TAG, Vorgabe bild 50, video 10, sonst 200 Aufrufe; zuerst gilt `<mandant>/<pool>:<dienst>`, dann `<pool>:<dienst>`). Fuer alle anderen Wege gibt es auf dem Kern noch nichts mit
 dem Schluessel des Kunden: Abo- und lokale Wege laufen auf seinen Rechnern
 (Knotenweg folgt). Die Antwort nennt den Grund, es laeuft nie ein Weg des Betreibers.
 
@@ -194,21 +194,41 @@ POOL_DECKEL_VORGABE = {"bild": 50, "video": 10}
 POOL_DECKEL_SONST = 200
 
 
-def pool_deckel(dienst: str, pool: Optional[str] = None) -> int:
+def _ohne_doppelte(paare: list) -> dict:
+    """JSON-Objekt, in dem ein mehrfach genannter Schluessel ungueltig ist (None). json nimmt sonst den letzten."""
+    aus: dict = {}
+    for schluessel, wert in paare:
+        aus[schluessel] = None if schluessel in aus else wert
+    return aus
+
+
+def pool_deckel(dienst: str, pool: Optional[str] = None, mandant: Optional[str] = None) -> int:
     """Tagesdeckel je Mandant und Dienst auf dem Pool-Weg (MANDANT_POOL_TAG als JSON, z. B. {"bild": 50}).
-    Ein Schluessel `<pool>:<dienst>` (z. B. {"bilder:bild": 12}) gilt fuer diesen Pool vor dem Dienst."""
-    werte = dict(POOL_DECKEL_VORGABE)
-    roh = (os.getenv("MANDANT_POOL_TAG") or "").strip()
-    if roh:
+    Ein Schluessel `<pool>:<dienst>` (z. B. {"bilder:bild": 12}) gilt fuer diesen Pool vor dem Dienst,
+    ein Schluessel `<mandant>/<pool>:<dienst>` nur fuer diesen Mandanten und vor beiden (#4462).
+    Gueltig sind nur ganze Zahlen ab 0. Ein anderer Wert oder ein doppelter Schluessel sperrt genau diesen
+    Schluessel (0), eine leere oder unlesbare Tabelle alle: Ein Tippfehler erhoeht nie eine Grenze. Die Vorgaben
+    gelten nur, wenn die Variable fehlt oder die Tabelle den Schluessel nicht nennt."""
+    werte = {**POOL_DECKEL_VORGABE, "sonst": POOL_DECKEL_SONST}
+    roh = os.getenv("MANDANT_POOL_TAG")
+    if roh is not None:
         try:
-            d = json.loads(roh)
-            if isinstance(d, dict):
-                werte.update({str(k): int(v) for k, v in d.items() if int(v) >= 0})
-        except (ValueError, TypeError):
-            logger.warning("mandant_wege: MANDANT_POOL_TAG ungueltig, Vorgabe gilt")
+            tabelle = json.loads(roh, object_pairs_hook=_ohne_doppelte)
+        except ValueError:
+            tabelle = None
+        if not isinstance(tabelle, dict):
+            logger.warning("mandant_wege: MANDANT_POOL_TAG leer oder unlesbar, der Pool-Weg ist gesperrt")
+            return 0
+        for schluessel, wert in tabelle.items():
+            if type(wert) is not int or wert < 0:                  # bool ist ein int, deshalb type()
+                logger.warning("mandant_wege: MANDANT_POOL_TAG[%s] ungueltig, gesperrt", schluessel)
+                wert = 0
+            werte[schluessel] = wert
+    if pool and mandant and f"{mandant}/{pool}:{dienst}" in werte:
+        return werte[f"{mandant}/{pool}:{dienst}"]
     if pool and f"{pool}:{dienst}" in werte:
-        return int(werte[f"{pool}:{dienst}"])
-    return int(werte.get(dienst, werte.get("sonst", POOL_DECKEL_SONST)))
+        return werte[f"{pool}:{dienst}"]
+    return werte.get(dienst, werte["sonst"])
 
 
 def _zaehlen(mandant: str, dienst: str) -> int:
@@ -248,7 +268,7 @@ async def urteil(pfad: str, mandant: str, mensch: Optional[str]) -> Optional[HTT
         sperre = pool_sperre(w, mandant, dienst, pfad)
         if sperre is not None:
             return sperre
-        grenze = pool_deckel(dienst, w.pool)
+        grenze = pool_deckel(dienst, w.pool, mandant)
         n = _zaehlen(mandant, dienst)
         if n > grenze:
             return HTTPException(status_code=429, detail={
