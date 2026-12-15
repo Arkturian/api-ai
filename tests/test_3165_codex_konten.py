@@ -354,6 +354,25 @@ def test_tote_anmeldung_in_wege_ohne_aufruf(konto):
     assert _wege()["zustand"] == "angemeldet"
 
 
+@pytest.mark.parametrize("text", [
+    "could not be refreshed because your refresh token was revoked.",
+    "could not be refreshed because your refresh token has expired.",
+    "could not be refreshed because your refresh token was already used.",
+    "Your access token could not be refreshed because you have since logged out or signed in to another account.",
+    "Failed to refresh token status=401",
+])
+def test_jeder_beleg_zaehlt_und_kein_text_des_anbieters_geht_weiter(konto, caplog, text):
+    """ReviewCodex 32356/M4: Der Beleg kommt vor dem gewoehnlichen 401. Log, Ereignisse und Uebersicht bleiben fest."""
+    caplog.set_level("DEBUG")
+    gemeldet = []
+    ck.runde(melden=gemeldet.append, lauf=_lauf_mit({"tsaier": 10}, fehler={"apopovic": text + " LABOR_MARKIERUNG"}))
+    w = _wege()
+    assert (w["zustand"], w["grund"]) == ("nicht_angemeldet", "refresh_abgelehnt") and w["seit"]
+    alles = caplog.text + json.dumps(gemeldet) + json.dumps(ck.uebersicht()) + konto.zustand.read_text()
+    assert "LABOR" not in alles and "could not be" not in alles
+    assert "Refresh-Token abgelehnt" in gemeldet[0]["text"]
+
+
 @pytest.mark.parametrize("text,state", [
     ("request timed out after 401 ms", "probe_error"),
     ("status 503, request id 401", "probe_error"),

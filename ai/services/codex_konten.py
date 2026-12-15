@@ -197,17 +197,18 @@ def auswerten(zeilen: str) -> dict:
     fehler = [str((o.get("error") or {}).get("message") or "") for o in (acc, rl) if o.get("error")]
     konto = ((acc.get("result") or {}).get("account") or {})
     erg = {"email": konto.get("email"), "limits": limits_aus(rl.get("result") or {})}
-    for f in fehler:
-        if _UNAUTH_RE.search(f):
-            from ai.services import ki_wege
-            return {**erg, "state": "unauthorized", "detail": f[:300],
-                    "refresh_abgelehnt": ki_wege.ist_refresh_ablehnung(f)}
+    # Feste Texte statt der Meldung des Anbieters: `detail` geht in Ereignisse, Log und Uebersicht (#6832).
+    from ai.services import ki_wege
+    if any(ki_wege.ist_refresh_ablehnung(f) for f in fehler):      # zuerst, unabhaengig von einem genannten 401
+        return {**erg, "state": "unauthorized", "detail": "Refresh-Token abgelehnt", "refresh_abgelehnt": True}
+    if any(_UNAUTH_RE.search(f) for f in fehler):
+        return {**erg, "state": "unauthorized", "detail": "401"}
     if not acc and not rl:
         return {**erg, "state": "probe_error", "detail": "keine Antwort vom app-server"}
     if acc.get("result") is not None and not konto:
         return {**erg, "state": "logged_out", "detail": "account/read ohne Konto"}
     if fehler:
-        return {**erg, "state": "probe_error", "detail": fehler[0][:300]}
+        return {**erg, "state": "probe_error", "detail": "Fehler vom app-server"}
     if acc.get("result") is None or rl.get("result") is None:
         return {**erg, "state": "probe_error", "detail": "unvollstaendige Antwort"}
     return {**erg, "state": "ok", "detail": ""}
@@ -225,7 +226,7 @@ def messen(konto: str, lauf: Callable = subprocess.run) -> dict:
         r = lauf(_messbefehl(konto), capture_output=True, text=True, timeout=30)
         m = auswerten(r.stdout or "")
         if m["state"] == "probe_error" and r.returncode not in (0, None):
-            m["detail"] = f"rc={r.returncode} {(r.stderr or '')[-200:]}".strip()
+            m["detail"] = f"rc={r.returncode}"
     except Exception as e:                                    # noqa: BLE001
         m = {"state": "probe_error", "detail": type(e).__name__, "email": None, "limits": None}
     m["gemessen_um"] = time.time()

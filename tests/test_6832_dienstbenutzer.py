@@ -116,12 +116,12 @@ class Box:
             self.gruppen[n] = set()
         elif befehl[0] == "usermod":
             self.gruppen[befehl[2]].add(befehl[3])
-        elif befehl[0] == "runuser" and "test" in befehl:
+        elif befehl[0] == "runuser" and "/bin/sh" in befehl:
             wer, pfad = befehl[2], befehl[-1]
             zu = {"/root", "/opt/agentos/api-ai/.env"} | self.verboten
             if wer != "apiai":
                 zu |= {"/var/lib/api-ai", "/proc/100/environ"}
-            rc = 1 if pfad in zu else 0
+            aus = "gesperrt" if pfad in zu else "lesbar"
         return subprocess.CompletedProcess(befehl, rc, aus, "")
 
 
@@ -173,7 +173,8 @@ def baum(w):
 def anmeldungen(b):
     """Jede Datei auf der Box, die eine Anmeldung enthaelt, auch Zwischendateien."""
     return sorted(str(p.relative_to(b.w)) for p in b.w.rglob("*")
-                  if p.is_file() and not p.is_symlink() and b"anmeldung-" in p.read_bytes())
+                  if "proc" not in p.parts and p.is_file() and not p.is_symlink()
+                  and b"anmeldung-" in p.read_bytes())
 
 
 def dropin(b):
@@ -197,7 +198,7 @@ def test_einrichten_laesst_den_dienst_in_ruhe(box):
     s = (box.w / "etc/sudoers.d/api-ai").read_text()
     assert "(apiai-codex)" in s and "apiai-agy" not in "".join(z for z in s.splitlines() if not z.startswith("#"))
     assert box.eigner("etc/sudoers.d/api-ai") == (0, 0, 0o440)
-    assert not list(box.w.rglob("*.dienstbenutzer")) and not list(box.w.rglob("sudoers.probe"))
+    assert not list(box.w.rglob(f"*{box.d.kennung}*")) and not list(box.w.rglob("sudoers.probe"))
 
 
 def test_programmordner_sind_auch_unter_umask_077_betretbar(box):
@@ -236,6 +237,10 @@ KONTEN = {
     "Kennung eines anderen": (lambda b: b.benutzer.update(fremd=("/home/fremd", 901, 906)), "noch ein anderes"),
     "docker": (lambda b: b.gruppen["docker"].add("apiai-codex"), "weiteren Gruppen: docker"),
     "fremder in apiai-cli": (lambda b: b.gruppen["apiai-cli"].add("fremd"), "fremde Konten: fremd"),
+    "apiai-cli als Hauptgruppe": (lambda b: b.benutzer.update(fremd=("/home/fremd", 906, 902)),
+                                  "in apiai-cli sind fremde Konten: fremd"),
+    "apiai als Hauptgruppe": (lambda b: b.benutzer.update(fremd=("/home/fremd", 906, 901)),
+                              "in der Gruppe apiai sind fremde Konten: fremd"),
 }
 
 
@@ -385,7 +390,7 @@ def test_abbruch_beim_verschieben_hinterlaesst_genau_eine_anmeldung(bereit, monk
     assert anmeldungen(b) == [HAUPT] and not vermerk(b).exists() and b.gesund
 
 
-@pytest.mark.parametrize("phase", ["angehalten", "anmeldung", "besitz", "start", "fertig"])
+@pytest.mark.parametrize("phase", ["angehalten", "anmeldung", "besitz", "dateien", "start", "fertig"])
 def test_harter_abbruch_in_jeder_phase_ist_mit_zurueck_heilbar(bereit, monkeypatch, phase):
     """kill -9 oder Stromausfall: kein except laeuft. `zurueck` findet aus dem Vermerk und der wahren Lage heim."""
     class Hart(BaseException):
@@ -402,6 +407,163 @@ def test_harter_abbruch_in_jeder_phase_ist_mit_zurueck_heilbar(bereit, monkeypat
         b.d.umschalten("verschieben")
     b.d.zurueck()
     assert anmeldungen(b) == [HAUPT] and not b.umgestellt and not vermerk(b).exists() and b.gesund
+
+
+class Hart(BaseException):
+    """Abbruch ohne Aufraeumen, wie kill -9."""
+
+
+@pytest.mark.parametrize("richtung", ["hin", "zurueck"])
+@pytest.mark.parametrize("stelle", ["link", "unlink", "replace", "nach link"])
+def test_harter_abbruch_mitten_im_verschieben(bereit, monkeypatch, richtung, stelle):
+    """Zwischen Schreiben, Ablegen und Entfernen. Die Zwischendatei enthaelt die Anmeldung und ist nach dem Ablegen
+    ein zweiter Eintrag auf sie. Danach gibt es genau eine, und `zurueck` laesst sich wiederholen."""
+    b = bereit
+    soll = "anmeldung-haupt"
+    if richtung == "zurueck":
+        b.d.umschalten("verschieben")
+        soll = "anmeldung-erneuert"
+        b.lege(KONTO, soll)
+    echt_v, name = b.d._anmeldung_verschieben, stelle.split()[-1]
+    echt_os = getattr(os, name)
+
+    def hart(*a, **k):
+        if stelle == "nach link":
+            echt_os(*a, **k)
+        raise Hart
+
+    def verschieben(*a):
+        with monkeypatch.context() as m:
+            m.setattr(os, name, hart)
+            if name == "link":                               # kill -9 raeumt auch im finally nichts weg
+                m.setattr(os, "unlink", lambda *x, **y: None)
+            echt_v(*a)
+        raise Hart
+    monkeypatch.setattr(b.d, "_anmeldung_verschieben", verschieben)
+    with pytest.raises(Hart):
+        b.d.umschalten("verschieben") if richtung == "hin" else b.d.zurueck()
+    monkeypatch.setattr(b.d, "_anmeldung_verschieben", echt_v)
+    frisch = db.Dienstbenutzer(unit=UNIT, wurzel=b.w, lauf=b.lauf, health=b.health, besitz=b.d.besitz,
+                               warten=lambda s: None)        # ein neuer Lauf, mit eigener Kennung
+    frisch.zurueck()
+    assert anmeldungen(b) == [HAUPT] and (b.w / HAUPT).read_text() == soll
+    assert b.gesund and not b.umgestellt and not vermerk(b).exists()
+
+
+def test_rueckweg_nach_erneuerung_ist_nach_einem_fehler_wiederholbar(bereit, monkeypatch):
+    """ReviewCodex 32356/M1: EIO beim Entfernen im Konto-Home, nachdem die erneuerte Anmeldung schon am Ort liegt."""
+    b = bereit
+    b.d.umschalten("verschieben")
+    b.lege(KONTO, "anmeldung-erneuert")
+    echt, einmal = b.d.weg, [1]
+
+    def weg(pfad):
+        if pfad == "/" + KONTO and einmal:
+            einmal.pop()
+            raise OSError(5, "EIO")
+        echt(pfad)
+    monkeypatch.setattr(b.d, "weg", weg)
+    with pytest.raises(OSError):
+        b.d.zurueck()
+    assert vermerk(b).exists() and anmeldungen(b) == sorted([HAUPT, KONTO])
+    b.d.zurueck()
+    assert anmeldungen(b) == [HAUPT] and (b.w / HAUPT).read_text() == "anmeldung-erneuert" and b.gesund
+
+
+def test_fremde_zwischendatei_bleibt_liegen(bereit):
+    b = bereit
+    b.d.umschalten("verschieben")
+    fremd = b.lege("/var/lib/api-ai-codex/konten/haupt/.auth.json.fremd", "gehoert nicht uns")
+    b.d.zurueck()
+    assert fremd.read_text() == "gehoert nicht uns"
+
+
+# --- M1: fremde Dateien an unseren Orten ------------------------------------------------
+
+@pytest.mark.parametrize("welche", ["umgebung_datei", "dropin"])
+def test_belegter_ort_wird_vor_dem_anhalten_abgelehnt(bereit, welche):
+    b = bereit
+    p = b.lege(getattr(b.d, welche), "fremd", 0o644)
+    b.user = ""
+    b.rufe = []
+    with pytest.raises(db.Abgelehnt, match="gibt es schon"):
+        b.d.umschalten("verschieben")
+    assert p.read_text() == "fremd" and not vermerk(b).exists() and anmeldungen(b) == [HAUPT]
+    assert not [r for r in b.rufe if r[:2] == ["systemctl", "stop"]]
+
+
+@pytest.mark.parametrize("welche", ["umgebung_datei", "dropin"])
+def test_geaenderte_datei_wird_nie_geloescht(bereit, welche):
+    b = bereit
+    b.d.umschalten("verschieben")
+    p = b.w / getattr(b.d, welche).lstrip("/")
+    p.write_text(p.read_text() + "# von Hand ergaenzt\n")
+    b.rufe = []
+    with pytest.raises(db.Abgelehnt, match="wurde geaendert"):
+        b.d.zurueck()
+    assert "von Hand" in p.read_text() and vermerk(b).exists() and b.gesund
+    assert not [r for r in b.rufe if r[:2] == ["systemctl", "stop"]]
+
+
+# --- M2: unvollstaendige Sicht auf die Prozesse --------------------------------------------
+
+def _kaputt(monkeypatch, methode, teil, fehler=5):
+    """Lesen genau dieses Pfads scheitert mit EIO."""
+    echt = getattr(Path, methode)
+
+    def lesen(self, *a, **k):
+        if str(self).endswith(teil):
+            raise OSError(fehler, "EIO")
+        return echt(self, *a, **k)
+    monkeypatch.setattr(Path, methode, lesen)
+
+
+@pytest.mark.parametrize("teil,methode", [("200/status", "read_text"), ("200/cgroup", "read_text"),
+                                          ("200/cmdline", "read_bytes"), ("200/environ", "read_bytes")])
+def test_nicht_lesbarer_prozess_ist_nicht_belegt_frei(bereit, monkeypatch, teil, methode):
+    _agent(bereit, "/root/.codex")
+    _kaputt(monkeypatch, methode, teil)
+    bereit.rufe = []
+    with pytest.raises(db.Abgelehnt, match="nicht lesbar|dieselbe Anmeldung"):
+        bereit.d.umschalten("verschieben")
+    assert not [r for r in bereit.rufe if r[:2] == ["systemctl", "stop"]] and anmeldungen(bereit) == [HAUPT]
+
+
+def test_stat_fehler_beim_vergleich_gilt_als_mitbenutzung(bereit, monkeypatch):
+    _agent(bereit, "/root/agent/.codex")
+    echt = os.stat
+
+    def stat(p, *a, **k):
+        if "root/agent" in str(p):
+            raise PermissionError(13, "EACCES")
+        return echt(p, *a, **k)
+    monkeypatch.setattr(os, "stat", stat)
+    with pytest.raises(db.Abgelehnt, match="dieselbe Anmeldung"):
+        bereit.d.umschalten("verschieben")
+
+
+def test_stillstand_braucht_die_vollstaendige_sicht(bereit, monkeypatch):
+    """Erst beim Anhalten unlesbar: Es wird nichts umbesessen, und der Dienst laeuft weiter wie vorher."""
+    b = bereit
+    b.proc(300, "bash", {}, "user.slice")
+    echt = b.d.lauf
+
+    def lauf(befehl, **k):
+        if befehl[:2] == ["systemctl", "stop"]:
+            _kaputt(monkeypatch, "read_text", "300/status")
+        return echt(befehl, **k)
+    b.d.lauf = lauf
+    with pytest.raises(db.Gescheitert, match="nicht lesbar.*Zurueckgerollt"):
+        b.d.umschalten("verschieben")
+    assert b.eigner("var/lib/api-ai")[:2] == (0, 0) and b.gesund and anmeldungen(b) == [HAUPT]
+
+
+def test_inzwischen_beendeter_prozess_stoert_nicht(bereit):
+    (bereit.w / "proc/400").mkdir()
+    echt = Path.exists
+    with pytest.MonkeyPatch.context() as m:
+        m.setattr(Path, "exists", lambda self: False if str(self).endswith("proc/400") else echt(self))
+        bereit.d.umschalten("verschieben")
 
 
 def _agent(b, heim, pid=200):
@@ -634,6 +796,10 @@ def test_kaputtes_runuser_ist_keine_belegte_verweigerung(bereit):
     bereit.d.umschalten("verschieben")
     echt = bereit.d.lauf
     bereit.d.lauf = lambda b, **k: subprocess.CompletedProcess(b, 1, "", "") if b[0] == "runuser" else echt(b, **k)
+    rot = {p: h for gut, p, h in bereit.d.pruefen() if not gut}
+    assert rot["apiai liest /root nicht"] == "nicht messbar"
+    # Auch rc 0 ohne eine der zwei festen Antworten belegt nichts.
+    bereit.d.lauf = lambda b, **k: subprocess.CompletedProcess(b, 0, "", "") if b[0] == "runuser" else echt(b, **k)
     rot = {p: h for gut, p, h in bereit.d.pruefen() if not gut}
     assert rot["apiai liest /root nicht"] == "nicht messbar"
 

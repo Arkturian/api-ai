@@ -41,13 +41,14 @@ import json
 import os
 import pwd
 import re
+import secrets
 import shutil
 import stat
 import subprocess
 import sys
 import time
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Dict, Iterator, List, Optional, Tuple
 
@@ -111,6 +112,9 @@ class Dienstbenutzer:
     health: Callable[[int], dict] = _health
     besitz: Callable[..., None] = _besitz
     warten: Callable[[float], None] = time.sleep
+    # Kennung des Laufs: Zwischendateien tragen sie im Namen. So sind nach einem harten Abbruch genau die eigenen
+    # erkennbar, und fremde bleiben liegen.
+    kennung: str = field(default_factory=lambda: secrets.token_hex(8))
 
     # --- Orte ------------------------------------------------------------------
 
@@ -195,10 +199,8 @@ class Dienstbenutzer:
         """Neben dem Ziel schreiben und umbenennen. Scheitert etwas, bleibt keine Zwischendatei liegen. Mit `neu`
         wird ein vorhandenes Ziel nie ersetzt."""
         p = Path(pfad)
-        zwischen = f".{p.name}.dienstbenutzer"
+        zwischen = self._zwischen(p.name)
         with self.ordner_fd(str(p.parent), anlegen=True) as ofd:
-            with contextlib.suppress(FileNotFoundError):
-                os.unlink(zwischen, dir_fd=ofd)
             try:
                 fd = os.open(zwischen, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600,
                              dir_fd=ofd)
@@ -219,6 +221,9 @@ class Dienstbenutzer:
                 with contextlib.suppress(FileNotFoundError):
                     os.unlink(zwischen, dir_fd=ofd)
             os.fsync(ofd)
+
+    def _zwischen(self, name: str) -> str:
+        return f".{name}.{self.kennung}"
 
     def lesen(self, pfad: str) -> Optional[Tuple[bytes, os.stat_result]]:
         """Inhalt und Angaben einer gewoehnlichen Datei mit genau einem Eintrag, None wenn es sie nicht gibt. Alles
@@ -288,15 +293,24 @@ class Dienstbenutzer:
                 raise Abgelehnt(f"{name} ist ein root-Konto")
             if [p.pw_name for p in pwd.getpwall() if p.pw_uid == k.pw_uid] != [name]:
                 raise Abgelehnt(f"die Kennung von {name} hat noch ein anderes Konto")
-            if grp.getgrgid(k.pw_gid).gr_name != name:
+            eigene = grp.getgrgid(k.pw_gid)
+            if eigene.gr_name != name:
                 raise Abgelehnt(f"{name} hat nicht die eigene Hauptgruppe")
+            mit = self._mitglieder(eigene) - {name}
+            if mit:
+                raise Abgelehnt(f"in der Gruppe {name} sind fremde Konten: {', '.join(sorted(mit))}")
             fremd = {g.gr_name for g in grp.getgrall() if name in g.gr_mem} - {name, CLI_GRUPPE}
             if fremd:
                 raise Abgelehnt(f"{name} ist in weiteren Gruppen: {', '.join(sorted(fremd))}")
         with contextlib.suppress(KeyError):
-            fremd = set(grp.getgrnam(CLI_GRUPPE).gr_mem) - set(HEIME)
+            fremd = self._mitglieder(grp.getgrnam(CLI_GRUPPE)) - set(HEIME)
             if fremd:
                 raise Abgelehnt(f"in {CLI_GRUPPE} sind fremde Konten: {', '.join(sorted(fremd))}")
+
+    @staticmethod
+    def _mitglieder(gruppe) -> set:
+        """Alle Konten einer Gruppe, auch die mit ihr als Hauptgruppe: Die stehen nicht in gr_mem."""
+        return set(gruppe.gr_mem) | {p.pw_name for p in pwd.getpwall() if p.pw_gid == gruppe.gr_gid}
 
     def _benutzer(self) -> None:
         try:
@@ -425,6 +439,8 @@ class Dienstbenutzer:
         return dict(z.decode(errors="replace").split("=", 1) for z in roh.split(b"\0") if b"=" in z)
 
     def _prozesse(self) -> List[dict]:
+        """Alle laufenden Prozesse, vollstaendig. Ein inzwischen beendeter faellt weg; laesst sich ein laufender nicht
+        lesen, ist die Sicht unvollstaendig, und darauf darf keine Aenderung bauen."""
         aus = []
         for p in self.ort("/proc").glob("[0-9]*"):
             try:
@@ -434,9 +450,17 @@ class Dienstbenutzer:
                             "uid": {int(x) for x in angaben["Uid"].split()},
                             "gid": {int(x) for x in angaben["Gid"].split()},
                             "gruppen": {int(x) for x in angaben["Groups"].split()}})
-            except (OSError, ValueError, KeyError):
-                continue
+            except (OSError, ValueError, KeyError) as e:
+                if p.exists():
+                    raise Gescheitert(f"Prozess {p.name} nicht lesbar ({type(e).__name__}), also nicht belegt, was "
+                                      "laeuft") from None
         return aus
+
+    def _prozess(self, pid: int) -> Optional[dict]:
+        try:
+            return next((p for p in self._prozesse() if p["pid"] == pid), None)
+        except Gescheitert:
+            return None                                      # dann sind die Punkte dazu rot
 
     def _im_dienst(self, p: dict) -> bool:
         return f"/{self.unit}.service" in p["cgroup"]
@@ -463,7 +487,7 @@ class Dienstbenutzer:
         ersetzt, gilt nur die neuere; die andere hat ein verbrauchtes Refresh-Token."""
         echte = []
         for q in self._quellen(codex_home):
-            with contextlib.suppress(OSError):
+            with contextlib.suppress(FileNotFoundError):      # jeder andere Fehler heisst nicht „gibt es nicht“
                 s = os.lstat(self.ort(q))
                 if stat.S_ISREG(s.st_mode):
                     echte.append((s.st_mtime_ns, q))
@@ -471,22 +495,26 @@ class Dienstbenutzer:
 
     def _mitbenutzer(self, quelle: str) -> bool:
         """Laeuft ausserhalb des Dienstes ein codex, dessen auth.json dieselbe Datei ist? Verglichen wird die Datei
-        selbst (Geraet und Inode), nicht der Pfad: Text-Home und Agenten haengen per Verweis daran."""
-        try:
-            s = os.stat(self.ort(quelle))
-        except OSError:
-            return False
+        selbst (Geraet und Inode), nicht der Pfad: Text-Home und Agenten haengen per Verweis daran. Was sich nicht
+        vergleichen laesst, gilt als Mitbenutzung."""
+        s = os.stat(self.ort(quelle))
         for p in self._prozesse():
             if self._im_dienst(p) or not re.search(r"(?:^|[/ ])codex(?:\.js)?(?: |$)", p["befehl"]):
                 continue
             umg = self.umgebung(p["pid"])
             if not umg:
-                return True                                  # nicht lesbar ist nicht belegt frei
-            heim = umg.get("CODEX_HOME") or (f"{umg['HOME']}/.codex" if umg.get("HOME") else "")
-            with contextlib.suppress(OSError):
-                a = os.stat(self.ort(heim) / "auth.json")
-                if (a.st_dev, a.st_ino) == (s.st_dev, s.st_ino):
+                if self.gibt_es(f"/proc/{p['pid']}"):
                     return True
+                continue                                     # inzwischen beendet
+            heim = umg.get("CODEX_HOME") or (f"{umg['HOME']}/.codex" if umg.get("HOME") else "")
+            try:
+                a = os.stat(self.ort(heim) / "auth.json")
+            except FileNotFoundError:
+                continue                                     # hat keine Anmeldung
+            except OSError:
+                return True
+            if (a.st_dev, a.st_ino) == (s.st_dev, s.st_ino):
+                return True
         return False
 
     def _anmeldung_verschieben(self, von: str, nach: str, uid: int, gid: int, rechte: int) -> None:
@@ -531,14 +559,47 @@ class Dienstbenutzer:
         if lage == "halb":
             self.weg(ziel)
         elif lage == "ziel":
+            # Erst die Fassung vermerken, die jetzt wandert: Seit dem Umschalten wurde sie vielleicht erneuert. Bricht
+            # es zwischen Ablegen und Entfernen ab, erkennt der naechste Lauf sonst die eigene Kopie nicht wieder.
+            gelesen = self.lesen(ziel)
+            if gelesen is None:
+                raise Gescheitert("Anmeldung ist inzwischen weg")
+            v["abdruck"] = _abdruck(gelesen[0])
+            self._vermerken(v, "rueckgabe")
             self._anmeldung_verschieben(ziel, v["quelle"], *v["quelle_rechte"])
+
+    def _reste_weg(self, v: dict) -> None:
+        """Eigene Zwischendateien eines harten Abbruchs. Eine davon kann die Anmeldung enthalten oder als zweiter
+        Eintrag auf sie zeigen."""
+        self.kennung = v["kennung"]
+        orte = [f"{self.konto_home}/auth.json", self.VERMERK, *v["dateien"]] + ([v["quelle"]] if v["quelle"] else [])
+        for pfad in orte:
+            p = Path(pfad)
+            self.weg(str(p.parent / self._zwischen(p.name)))
+
+    def _eigene_dateien(self, v: dict) -> List[str]:
+        """Drop-in und Umgebung, die dieses Skript geschrieben hat. Liegt dort etwas anderes, wird nichts geloescht."""
+        aus = []
+        for pfad, abdruck in v["dateien"].items():
+            try:
+                gelesen = self.lesen(pfad)
+            except Gescheitert as e:
+                raise Abgelehnt(str(e)) from None
+            if gelesen is None:
+                continue
+            if _abdruck(gelesen[0]) != abdruck:
+                raise Abgelehnt(f"{pfad} ist nicht die Datei dieses Skripts oder wurde geaendert, ein Mensch muss "
+                                "entscheiden")
+            aus.append(pfad)
+        return aus
 
     # --- Vorpruefung -------------------------------------------------------------------
 
     def vorpruefung(self, anmeldung: str, codex_home: str) -> Optional[str]:
         """Nur lesen. Gibt die Quelle der Anmeldung zurueck, None bei `neu`."""
-        if self.gibt_es(self.dropin) or self.gibt_es(self.VERMERK):
-            raise Abgelehnt("schon umgeschaltet (Drop-in oder Vermerk vorhanden)")
+        for pfad in (self.VERMERK, self.dropin, self.umgebung_datei):
+            if self.gibt_es(pfad):
+                raise Abgelehnt(f"schon umgeschaltet oder fremd belegt: {pfad} gibt es schon")
         if self.zeigt("LoadState") != "loaded" or self.zeigt("ActiveState") != "active":
             raise Abgelehnt(f"{self.unit} laeuft nicht")
         if self.zeigt("User") not in ("", "root"):
@@ -655,9 +716,14 @@ class Dienstbenutzer:
     def umschalten(self, anmeldung: str, codex_home: str = "/root/.codex") -> None:
         codex_home = codex_home.rstrip("/")
         with self.sperre():
-            quelle = self.vorpruefung(anmeldung, codex_home)
+            try:
+                quelle = self.vorpruefung(anmeldung, codex_home)
+            except (Gescheitert, OSError) as e:
+                raise Abgelehnt(f"Vorpruefung nicht vollstaendig: {e if isinstance(e, Gescheitert) else e.strerror}"
+                                ) from None
             v = {"unit": self.unit, "konto": self.konto, "port": self.port, "agy": self.agy, "app": self.app,
-                 "zeit": int(time.time()), "quelle": None, "bestand": self._bestand()}
+                 "kennung": self.kennung, "zeit": int(time.time()), "quelle": None, "dateien": {},
+                 "bestand": self._bestand()}
             self._vermerken(v, "angehalten")
             try:
                 self._anhalten()
@@ -677,9 +743,12 @@ class Dienstbenutzer:
                 self._vermerken(v, "besitz")
                 uid, gid = self.uid(DIENST), self.gid(DIENST)
                 self._umbesitzen(lambda p, s: (uid, gid, 0o750 if p == "." else None))
-                self.datei(self.umgebung_datei,
-                           "".join(f"{k}={w}\n" for k, w in self.soll_umgebung().items()).encode(), 0o644)
-                self.datei(self.dropin, self.dropin_text().encode(), 0o644)
+                inhalte = {self.umgebung_datei: "".join(f"{k}={w}\n" for k, w in self.soll_umgebung().items()),
+                           self.dropin: self.dropin_text()}
+                v["dateien"] = {p: _abdruck(t.encode()) for p, t in inhalte.items()}
+                self._vermerken(v, "dateien")
+                for pfad, text in inhalte.items():
+                    self.datei(pfad, text.encode(), 0o644, neu=True)
                 self._vermerken(v, "start")
                 self._starten()
                 rot = [f"{p}: {h}" for ok, p, h in self.pruefen() if not ok]
@@ -715,12 +784,18 @@ class Dienstbenutzer:
             if v["unit"] != self.unit:
                 raise Abgelehnt(f"der Vermerk gehoert zu {v['unit']}")
             self.konto, self.port, self.agy, self.app = v["konto"], v["port"], v["agy"], v["app"]
+            try:
+                self._reste_weg(v)
+            except Gescheitert as e:
+                raise Abgelehnt(f"Lage unklar: {e}") from None
             self._lage(v)                                    # unklar: ablehnen, solange der Dienst noch laeuft
+            self._eigene_dateien(v)
             self._zurueck(v)
 
     def _zurueck(self, v: dict) -> None:
         """Entscheidet nach dem, was wirklich da ist, nicht nach der Phase. Ist die Lage der Anmeldung unklar, startet
         der Dienst nicht, und der Vermerk bleibt."""
+        self._reste_weg(v)
         if v["phase"] == "angehalten":                       # bis hierher wurde nur angehalten
             self._starten()
             self.weg(self.VERMERK)
@@ -730,6 +805,7 @@ class Dienstbenutzer:
         except Gescheitert as e:
             self._starten()
             raise Gescheitert(f"{e}. Nichts zurueckgerollt, der Dienst laeuft weiter") from e
+        self._eigene_dateien(v)                              # vor der ersten Ruecknahme
         self._anmeldung_zurueck(v)
         vorher = v["bestand"]
         w_uid, w_gid = vorher["."][2:4]
@@ -745,8 +821,8 @@ class Dienstbenutzer:
             maske = 0o777 if stat.S_ISREG(s.st_mode) else 0o3777
             return uid, gid, (None if stat.S_ISLNK(s.st_mode) else stat.S_IMODE(s.st_mode) & maske)
         self._umbesitzen(soll)
-        self.weg(self.dropin)
-        self.weg(self.umgebung_datei)
+        for pfad in self._eigene_dateien(v):
+            self.weg(pfad)
         self._starten()
         self.weg(self.VERMERK)
 
@@ -754,11 +830,13 @@ class Dienstbenutzer:
 
     def lesbar(self, benutzer: str, pfad: str) -> Optional[bool]:
         """Darf `benutzer` den Pfad lesen? None, wenn das nicht messbar war (Konto fehlt, Pfad fehlt, Werkzeug kaputt):
-        Das ist weder eine Erlaubnis noch eine belegte Verweigerung."""
-        if not self.ort(pfad).exists() or self.lauf(["runuser", "-u", benutzer, "--", "true"]).returncode != 0:
+        Das ist weder eine Erlaubnis noch eine belegte Verweigerung. Beide Antworten kommen im selben Aufruf mit rc 0,
+        denn rc 1 meldet runuser auch fuer eigene Fehler."""
+        if not self.ort(pfad).exists():
             return None
-        rc = self.lauf(["runuser", "-u", benutzer, "--", "test", "-r", str(pfad)]).returncode
-        return {0: True, 1: False}.get(rc)
+        r = self.lauf(["runuser", "-u", benutzer, "--", "/bin/sh", "-c",
+                       'if test -r "$1"; then echo lesbar; else echo gesperrt; fi', "sh", str(pfad)])
+        return {"lesbar": True, "gesperrt": False}.get((r.stdout or "").strip()) if r.returncode == 0 else None
 
     def pruefen(self) -> List[Tuple[bool, str, str]]:
         aus: List[Tuple[bool, str, str]] = []
@@ -790,7 +868,7 @@ class Dienstbenutzer:
 
         # Am laufenden Hauptprozess, nicht an der Unit: Dort zeigt sich, was wirklich gilt.
         pid = int(self.zeigt("MainPID") or 0)
-        haupt = next((p for p in self._prozesse() if p["pid"] == pid), None)
+        haupt = self._prozess(pid)
         punkt("hauptprozess kennung", bool(haupt) and haupt["uid"] == {self.uid(DIENST)}
               and haupt["gid"] == {self.gid(DIENST)}, f"laeuft nicht durchgehend als {DIENST}")
         punkt("hauptprozess gruppen", bool(haupt) and haupt["gruppen"] - {self.gid(DIENST)} == {self.gid(CLI_GRUPPE)},

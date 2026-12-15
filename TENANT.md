@@ -148,12 +148,18 @@ $D zurueck    --unit agentos-api-ai                               # Rückweg
   Abbruch. Die Anmeldung geht in ihrer neuesten Fassung an den Ort zurück, von dem sie kam.
   - Liegt dort inzwischen eine andere oder fehlt sie an beiden Orten, lehnt `zurueck` ab, und der Dienst läuft weiter.
     Ein Mensch entscheidet dann, welche gilt, und entfernt die falsche. Überschrieben wird nie.
-  - Läuft nach dem Anhalten noch ein Prozess eines Dienstkontos, ändert er nichts und startet den Dienst wieder.
+  - Läuft nach dem Anhalten noch ein Prozess eines Dienstkontos, oder lässt sich ein laufender Prozess nicht lesen, ändert
+    er nichts und startet den Dienst wieder.
+  - Bricht er mittendrin ab, ruft man `zurueck` einfach erneut auf. Er erkennt die eigene, auch die inzwischen erneuerte
+    Anmeldung wieder und räumt nur eigene Zwischendateien weg.
+  - Drop-in und Umgebungsdatei löscht er nur, wenn ihr Inhalt noch der geschriebene ist. Hat sie jemand geändert, lehnt er
+    ab, solange der Dienst läuft. Gibt es einen der beiden Orte schon vorher, lehnt `umschalten` ab.
   - Dateien, die seit dem Umschalten neu oder ersetzt sind, gehören danach root und behalten ihre Rechte ohne setuid.
 - **Exit:** 2 = abgelehnt, nichts geändert. 3 = gescheitert und von selbst zurückgerollt. 4 = der Vermerk liegt noch, ein
   Mensch muss hin. Er liegt in `/var/lib/api-ai-sicherung` (nur root) und enthält keine Anmeldung, nur ihren Abdruck.
 - **Dienstkonten,** die es schon gibt, müssen getrennte Kennungen, die eigene Hauptgruppe und außer `apiai-cli` keine
-  weitere Gruppe haben. Sonst lehnt schon `einrichten` ab.
+  weitere Gruppe haben. Kein fremdes Konto darf in einer ihrer Gruppen sein, auch nicht über seine Hauptgruppe. Sonst lehnt
+  schon `einrichten` ab.
 - **Dateien, die der Prozess selbst liest** (Variablen mit einem Pfad, etwa ein Dienstausweis), müssen vorher für `apiai`
   lesbar sein. Sonst lehnt die Vorprüfung ab und nennt den Namen der Variable.
 - **Claude:** Die Anmeldung unter `/var/lib/api-ai/.claude-letzte-stufe` geht mit an `apiai`.
