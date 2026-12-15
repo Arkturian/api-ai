@@ -387,3 +387,22 @@ def test_pool_deckel_je_pool(monkeypatch):
     monkeypatch.setenv("MANDANT_POOL_TAG", json.dumps({"bilder:bild": 12}))
     assert (mandant_wege.pool_deckel("bild", "bilder"), mandant_wege.pool_deckel("bild", "alle"),
             mandant_wege.pool_deckel("bild")) == (12, 50, 50)
+
+
+def test_pool_deckel_ausnahme_je_mandant(monkeypatch):
+    """#4462: Die Ausnahme eines Mandanten gilt nur fuer ihn, nur in diesem Pool und nur fuer diesen Dienst."""
+    monkeypatch.setenv("MANDANT_POOL_TAG", json.dumps({"alle:video": 3, "eins/alle:video": 20, "alle:bild": 12}))
+    d = mandant_wege.pool_deckel
+    assert (d("video", "alle", "eins"), d("video", "alle", "zwei"), d("video", "alle")) == (20, 3, 3)
+    assert (d("bild", "alle", "eins"), d("video", "bilder", "eins"), d("video", None, "eins")) == (12, 10, 10)
+
+
+@pytest.mark.parametrize("ausnahme,grenze", [("pooltest", 2), ("andere", 1)])
+def test_pool_deckel_ausnahme_am_aufruf(kern, monkeypatch, ausnahme, grenze):
+    """Am echten Pfad: mit der eigenen Ausnahme gilt sie, mit der eines anderen Mandanten bleibt der Pool-Wert."""
+    monkeypatch.setenv("MANDANT_WEGE", "an")
+    monkeypatch.setenv("MANDANT_POOL_TAG", json.dumps({"alle:bild": 1, f"{ausnahme}/alle:bild": 2}))
+    c = TestClient(main.app)
+    assert [_post(c, FLOW_PROBE, "Bearer pool").status_code for _ in range(grenze)] == [404] * grenze
+    r = _post(c, FLOW_PROBE, "Bearer pool")
+    assert r.status_code == 429 and r.json()["detail"]["grenze"] == grenze

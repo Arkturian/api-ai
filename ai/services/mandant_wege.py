@@ -12,7 +12,7 @@ und darf die Wege des Betreibers nutzen (edera, p3; Cloud 27.11.), aber nur in e
 Pool aus `betreiber_freigaben()` (#6584), sonst 403 `pool_ohne_betreiberweg`; traegt der
 Pool nur einen Umfang (`bilder=/ai/genimage/flow`), gilt er nur dafuer, sonst 403
 `pool_dienst_nicht_freigegeben`. Dann gilt ein Tagesdeckel je Mandant und Dienst
-(MANDANT_POOL_TAG, Vorgabe bild 50, video 10, sonst 200 Aufrufe; `<pool>:<dienst>` zuerst). Fuer alle anderen Wege gibt es auf dem Kern noch nichts mit
+(MANDANT_POOL_TAG, Vorgabe bild 50, video 10, sonst 200 Aufrufe; zuerst gilt `<mandant>/<pool>:<dienst>`, dann `<pool>:<dienst>`). Fuer alle anderen Wege gibt es auf dem Kern noch nichts mit
 dem Schluessel des Kunden: Abo- und lokale Wege laufen auf seinen Rechnern
 (Knotenweg folgt). Die Antwort nennt den Grund, es laeuft nie ein Weg des Betreibers.
 
@@ -194,9 +194,10 @@ POOL_DECKEL_VORGABE = {"bild": 50, "video": 10}
 POOL_DECKEL_SONST = 200
 
 
-def pool_deckel(dienst: str, pool: Optional[str] = None) -> int:
+def pool_deckel(dienst: str, pool: Optional[str] = None, mandant: Optional[str] = None) -> int:
     """Tagesdeckel je Mandant und Dienst auf dem Pool-Weg (MANDANT_POOL_TAG als JSON, z. B. {"bild": 50}).
-    Ein Schluessel `<pool>:<dienst>` (z. B. {"bilder:bild": 12}) gilt fuer diesen Pool vor dem Dienst."""
+    Ein Schluessel `<pool>:<dienst>` (z. B. {"bilder:bild": 12}) gilt fuer diesen Pool vor dem Dienst,
+    ein Schluessel `<mandant>/<pool>:<dienst>` nur fuer diesen Mandanten und vor beiden (#4462)."""
     werte = dict(POOL_DECKEL_VORGABE)
     roh = (os.getenv("MANDANT_POOL_TAG") or "").strip()
     if roh:
@@ -206,6 +207,8 @@ def pool_deckel(dienst: str, pool: Optional[str] = None) -> int:
                 werte.update({str(k): int(v) for k, v in d.items() if int(v) >= 0})
         except (ValueError, TypeError):
             logger.warning("mandant_wege: MANDANT_POOL_TAG ungueltig, Vorgabe gilt")
+    if pool and mandant and f"{mandant}/{pool}:{dienst}" in werte:
+        return int(werte[f"{mandant}/{pool}:{dienst}"])
     if pool and f"{pool}:{dienst}" in werte:
         return int(werte[f"{pool}:{dienst}"])
     return int(werte.get(dienst, werte.get("sonst", POOL_DECKEL_SONST)))
@@ -248,7 +251,7 @@ async def urteil(pfad: str, mandant: str, mensch: Optional[str]) -> Optional[HTT
         sperre = pool_sperre(w, mandant, dienst, pfad)
         if sperre is not None:
             return sperre
-        grenze = pool_deckel(dienst, w.pool)
+        grenze = pool_deckel(dienst, w.pool, mandant)
         n = _zaehlen(mandant, dienst)
         if n > grenze:
             return HTTPException(status_code=429, detail={
