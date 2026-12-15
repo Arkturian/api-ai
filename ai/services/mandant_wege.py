@@ -197,21 +197,29 @@ POOL_DECKEL_SONST = 200
 def pool_deckel(dienst: str, pool: Optional[str] = None, mandant: Optional[str] = None) -> int:
     """Tagesdeckel je Mandant und Dienst auf dem Pool-Weg (MANDANT_POOL_TAG als JSON, z. B. {"bild": 50}).
     Ein Schluessel `<pool>:<dienst>` (z. B. {"bilder:bild": 12}) gilt fuer diesen Pool vor dem Dienst,
-    ein Schluessel `<mandant>/<pool>:<dienst>` nur fuer diesen Mandanten und vor beiden (#4462)."""
-    werte = dict(POOL_DECKEL_VORGABE)
+    ein Schluessel `<mandant>/<pool>:<dienst>` nur fuer diesen Mandanten und vor beiden (#4462).
+    Gueltig sind nur ganze Zahlen ab 0. Ein anderer Wert sperrt genau seinen Schluessel (0), eine unlesbare
+    Tabelle alle: Ein Tippfehler erhoeht nie eine Grenze."""
+    werte = {**POOL_DECKEL_VORGABE, "sonst": POOL_DECKEL_SONST}
     roh = (os.getenv("MANDANT_POOL_TAG") or "").strip()
     if roh:
         try:
-            d = json.loads(roh)
-            if isinstance(d, dict):
-                werte.update({str(k): int(v) for k, v in d.items() if int(v) >= 0})
-        except (ValueError, TypeError):
-            logger.warning("mandant_wege: MANDANT_POOL_TAG ungueltig, Vorgabe gilt")
+            tabelle = json.loads(roh)
+        except ValueError:
+            tabelle = None
+        if not isinstance(tabelle, dict):
+            logger.warning("mandant_wege: MANDANT_POOL_TAG unlesbar, der Pool-Weg ist gesperrt")
+            return 0
+        for schluessel, wert in tabelle.items():
+            if type(wert) is not int or wert < 0:                  # bool ist ein int, deshalb type()
+                logger.warning("mandant_wege: MANDANT_POOL_TAG[%s] ungueltig, gesperrt", schluessel)
+                wert = 0
+            werte[schluessel] = wert
     if pool and mandant and f"{mandant}/{pool}:{dienst}" in werte:
-        return int(werte[f"{mandant}/{pool}:{dienst}"])
+        return werte[f"{mandant}/{pool}:{dienst}"]
     if pool and f"{pool}:{dienst}" in werte:
-        return int(werte[f"{pool}:{dienst}"])
-    return int(werte.get(dienst, werte.get("sonst", POOL_DECKEL_SONST)))
+        return werte[f"{pool}:{dienst}"]
+    return werte.get(dienst, werte["sonst"])
 
 
 def _zaehlen(mandant: str, dienst: str) -> int:
