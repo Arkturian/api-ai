@@ -333,6 +333,61 @@ def test_health_im_kontomodus_aus_der_messung(konto):
     assert main._codex_auth_status()["ok"] is True
 
 
+def _wege():
+    import main
+    from ai.services import ki_wege
+    return ki_wege.codex(lambda n: {"ok": True, "auth": main._codex_auth_status()})
+
+
+def test_tote_anmeldung_in_wege_ohne_aufruf(konto):
+    """#6832: Die Kontowahl misst selbst. /ai/wege meldet dann wie ohne Kontowahl (#6822), nicht nur `fehler`."""
+    tot = _lauf_mit({"tsaier": 10}, fehler={"apopovic": "could not be refreshed because your refresh token was revoked."})
+    ck.runde(lauf=tot)
+    w = _wege()
+    assert (w["zustand"], w["grund"]) == ("nicht_angemeldet", "refresh_abgelehnt") and w["seit"]
+    ck.runde(lauf=tot)
+    assert _wege()["seit"] == w["seit"]
+    # Ein gewoehnlicher Fehler danach belegt nicht, dass die Anmeldung wieder gilt.
+    ck.runde(lauf=_lauf_mit({"tsaier": 10}, fehler={"apopovic": "connection reset"}))
+    assert _wege()["grund"] == "refresh_abgelehnt"
+    ck.runde(lauf=_lauf_mit({"apopovic": 10, "tsaier": 10}))
+    assert _wege()["zustand"] == "angemeldet"
+
+
+@pytest.mark.parametrize("text", [
+    "could not be refreshed because your refresh token was revoked.",
+    "could not be refreshed because your refresh token has expired.",
+    "could not be refreshed because your refresh token was already used.",
+    "Your access token could not be refreshed because you have since logged out or signed in to another account.",
+    "Failed to refresh token status=401",
+])
+def test_jeder_beleg_zaehlt_und_kein_text_des_anbieters_geht_weiter(konto, caplog, text):
+    """ReviewCodex 32356/M4: Der Beleg kommt vor dem gewoehnlichen 401. Log, Ereignisse und Uebersicht bleiben fest."""
+    caplog.set_level("DEBUG")
+    gemeldet = []
+    ck.runde(melden=gemeldet.append, lauf=_lauf_mit({"tsaier": 10}, fehler={"apopovic": text + " LABOR_MARKIERUNG"}))
+    w = _wege()
+    assert (w["zustand"], w["grund"]) == ("nicht_angemeldet", "refresh_abgelehnt") and w["seit"]
+    alles = caplog.text + json.dumps(gemeldet) + json.dumps(ck.uebersicht()) + konto.zustand.read_text()
+    assert "LABOR" not in alles and "could not be" not in alles
+    assert "Refresh-Token abgelehnt" in gemeldet[0]["text"]
+
+
+@pytest.mark.parametrize("text,state", [
+    ("request timed out after 401 ms", "probe_error"),
+    ("status 503, request id 401", "probe_error"),
+    ("unexpected status 401 Unauthorized", "unauthorized"),
+    ("status code: 401", "unauthorized"),
+])
+def test_gewoehnliche_ablehnung_ist_kein_toter_refresh_token(konto, text, state):
+    """ReviewCodex 32201/M4: Nur ein ausdruecklicher Beleg heisst `refresh_abgelehnt`."""
+    ck.runde(lauf=_lauf_mit({"tsaier": 10}, fehler={"apopovic": text}))
+    assert next(k for k in ck.uebersicht()["konten"] if k["name"] == "apopovic")["state"] == state
+    w = _wege()
+    # Ein Messfehler sagt nichts ueber die Anmeldung: Dann zaehlt der naechste echte Aufruf.
+    assert w["zustand"] == "fehler" and w["grund"] == (state if state == "unauthorized" else "anmeldung_nicht_lesbar")
+
+
 def _wrapper_mit_attrappe(tmp_path, antwort_verzoegerung="0"):
     """limits gegen einen falschen app-server: antwortet auf id 2 und 3 und
     schlaeft danach 30 s, wie der echte, der auf stdin wartet."""

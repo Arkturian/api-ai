@@ -31,6 +31,7 @@ import re
 import subprocess
 import threading
 import time
+from datetime import datetime
 from typing import Callable, List, Optional
 
 logger = logging.getLogger(__name__)
@@ -44,7 +45,8 @@ MESS_ABSTAND_S = float(os.getenv("CODEX_KONTEN_MESS_ABSTAND_S", "900"))
 SOFORT_SPERRE_S = 120.0     # Messung nach Kontingentfehler hoechstens alle 2 min
 
 _NAME = re.compile(r"^[a-z][a-z0-9]{1,31}$")
-_UNAUTH_RE = re.compile(r"\b401\b|unauthori[sz]ed|revoked|invalid_grant|sign(ing)? in again", re.I)
+# 401 nur als genannter Status: „timed out after 401 ms“ ist ein Messfehler, keine Ablehnung (#6832).
+_UNAUTH_RE = re.compile(r"\bstatus(?: code)?\W{0,3}401\b|\b401 unauthori[sz]ed|unauthori[sz]ed|revoked|invalid_grant|sign(ing)? in again", re.I)
 _LIMIT_RE = re.compile(r"usage.?limit|rate.?limit.?reached|limit reached|hit your (weekly|daily|session|usage)? ?limit", re.I)
 
 # api-ai laeuft mit mehreren Prozessen (uvicorn --workers 2): Zustand und
@@ -95,7 +97,7 @@ def _zustand_datei() -> str:
 def _leer() -> dict:
     ks = konten()
     return {"aktiv": ks[0] if ks else None, "letzter_wechsel": 0.0, "stand": {},
-            "wechsel": [], "ereignisse": [], "gemeldet": "", "abgelehnt": {}}
+            "wechsel": [], "ereignisse": [], "gemeldet": "", "abgelehnt": {}, "refresh_seit": {}}
 
 
 def _laden() -> dict:
@@ -195,15 +197,18 @@ def auswerten(zeilen: str) -> dict:
     fehler = [str((o.get("error") or {}).get("message") or "") for o in (acc, rl) if o.get("error")]
     konto = ((acc.get("result") or {}).get("account") or {})
     erg = {"email": konto.get("email"), "limits": limits_aus(rl.get("result") or {})}
-    for f in fehler:
-        if _UNAUTH_RE.search(f):
-            return {**erg, "state": "unauthorized", "detail": f[:300]}
+    # Feste Texte statt der Meldung des Anbieters: `detail` geht in Ereignisse, Log und Uebersicht (#6832).
+    from ai.services import ki_wege
+    if any(ki_wege.ist_refresh_ablehnung(f) for f in fehler):      # zuerst, unabhaengig von einem genannten 401
+        return {**erg, "state": "unauthorized", "detail": "Refresh-Token abgelehnt", "refresh_abgelehnt": True}
+    if any(_UNAUTH_RE.search(f) for f in fehler):
+        return {**erg, "state": "unauthorized", "detail": "401"}
     if not acc and not rl:
         return {**erg, "state": "probe_error", "detail": "keine Antwort vom app-server"}
     if acc.get("result") is not None and not konto:
         return {**erg, "state": "logged_out", "detail": "account/read ohne Konto"}
     if fehler:
-        return {**erg, "state": "probe_error", "detail": fehler[0][:300]}
+        return {**erg, "state": "probe_error", "detail": "Fehler vom app-server"}
     if acc.get("result") is None or rl.get("result") is None:
         return {**erg, "state": "probe_error", "detail": "unvollstaendige Antwort"}
     return {**erg, "state": "ok", "detail": ""}
@@ -221,7 +226,7 @@ def messen(konto: str, lauf: Callable = subprocess.run) -> dict:
         r = lauf(_messbefehl(konto), capture_output=True, text=True, timeout=30)
         m = auswerten(r.stdout or "")
         if m["state"] == "probe_error" and r.returncode not in (0, None):
-            m["detail"] = f"rc={r.returncode} {(r.stderr or '')[-200:]}".strip()
+            m["detail"] = f"rc={r.returncode}"
     except Exception as e:                                    # noqa: BLE001
         m = {"state": "probe_error", "detail": type(e).__name__, "email": None, "limits": None}
     m["gemessen_um"] = time.time()
@@ -328,6 +333,11 @@ def _runde(melden, lauf) -> dict:
                                      f"Kontoinhaber per Geraetecode.", konto=k))
             elif s.get("state") == "ok" and war:
                 z["abgelehnt"][k] = False
+            # #6832: Nur ein ausdruecklich abgelehnter Refresh-Token heisst „tot“, und seit wann.
+            if s.get("state") == "ok":
+                z.setdefault("refresh_seit", {}).pop(k, None)
+            elif s.get("refresh_abgelehnt"):
+                z.setdefault("refresh_seit", {}).setdefault(k, s.get("gemessen_um"))
         a = z["aktiv"]
         ziel = entscheide(a, stand)
         if ziel is None:
@@ -382,6 +392,12 @@ def nach_kontingentfehler(melden: Optional[Callable[[dict], None]] = None) -> Op
 
 # --- Lesen -------------------------------------------------------------------
 
+def _refresh_seit(z: dict, konto: str) -> Optional[str]:
+    """Seit wann der Refresh-Token als abgelehnt gemessen ist (ISO), sonst None (#6832)."""
+    zeit = (z.get("refresh_seit") or {}).get(konto)
+    return datetime.fromtimestamp(zeit).astimezone().isoformat(timespec="seconds") if zeit else None
+
+
 def uebersicht() -> dict:
     """Fuer GET /ai/codex/konten (Login, #3165). Keine Pfade, keine Token."""
     with _LOCK:
@@ -393,7 +409,7 @@ def uebersicht() -> dict:
             ks.append({"name": k, "email": s.get("email"),
                        "used_pct": None if l.get("used_pct") is None else round(float(l["used_pct"]), 1),
                        "resets_at": l.get("resets_at"), "state": s.get("state") or "unbekannt",
-                       "gemessen_um": s.get("gemessen_um")})
+                       "gemessen_um": s.get("gemessen_um"), "refresh_abgelehnt_seit": _refresh_seit(z, k)})
         return {"aktiv": z.get("aktiv"), "konten": ks,
                 "wechsel": list(z.get("wechsel") or [])[-10:],
                 "ereignisse": list(z.get("ereignisse") or [])[-10:],

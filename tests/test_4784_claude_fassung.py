@@ -7,6 +7,8 @@ import shutil
 import subprocess
 from pathlib import Path
 
+import pytest
+
 REPO = Path(__file__).resolve().parents[1]
 SKRIPT = REPO / "deploy" / "apiai" / "claude-einrichten.sh"
 DATEI = REPO / "deploy" / "apiai" / "claude-fassung"
@@ -68,11 +70,16 @@ def _attrappen(bin_dir: Path):
         "printf '{\"version\":\"%s\",\"bin\":{\"claude\":\"cli.js\"}}' \"$V\" > \"$D/package.json\"\n"
         "printf '#!/bin/sh\\necho \"%s (Claude Code)\"\\n' \"$V\" > \"$D/cli.js\"; chmod 755 \"$D/cli.js\"\n")
     (bin_dir / "sudo").write_text("#!/bin/bash\n[[ $1 == -n ]] && shift; [[ $1 == -u ]] && shift 2; exec \"$@\"\n")
-    (bin_dir / "systemctl").write_text("#!/bin/bash\nprintf '%s\\n' \"${ATTRAPPE_USER:-}\"\n")
+    (bin_dir / "systemctl").write_text(
+        "#!/bin/bash\n[[ -z ${ATTRAPPE_ROT:-} || $3 != ${ATTRAPPE_ROT} ]] || exit 1\n"
+        "U=\" ${ATTRAPPE_UNITS-api-ai} \"\n"
+        "case $3 in LoadState) [[ $U == *\" $5 \"* ]] && echo loaded || echo not-found;;\n"
+        "  User) printf '%s\\n' \"${ATTRAPPE_USER:-}\";; esac\n")
+    (bin_dir / "getent").write_text("#!/bin/bash\n[[ $2 == \"${ATTRAPPE_OHNE:-}\" ]] && exit 2\necho \"$2:x:1:1::/tmp:/bin/sh\"\n")
     (bin_dir / "install").write_text(
         "#!/bin/bash\nA=(); while [[ $# -gt 0 ]]; do case $1 in -o|-g) shift 2;; *) A+=(\"$1\"); shift;; esac; done\n"
         "exec /usr/bin/install \"${A[@]}\"\n")
-    for f in ("npm", "sudo", "install", "systemctl"):
+    for f in ("npm", "sudo", "install", "systemctl", "getent"):
         (bin_dir / f).chmod(0o755)
 
 
@@ -114,3 +121,25 @@ def test_probe_als_benutzer_der_unit(tmp_path):
     r = subprocess.run(["bash", str(kopie)], capture_output=True, text=True, env=env, timeout=30)
     assert r.returncode == 0, r.stderr
     assert "Fassung als apiai: " in r.stdout, r.stdout
+
+
+@pytest.mark.parametrize("umgebung,rc,text", [
+    ({"ATTRAPPE_UNITS": "agentos-api-ai", "ATTRAPPE_USER": "apiai"}, 0, "Fassung als apiai: "),   # Kundenbox
+    ({"ATTRAPPE_UNITS": "x-api-ai", "API_AI_UNIT": "x-api-ai"}, 0, "Fassung als root: "),
+    ({"ATTRAPPE_UNITS": ""}, 1, "keine Unit"),                       # frueher still als root geprobt
+    ({"ATTRAPPE_ROT": "LoadState"}, 1, "gescheitert"),
+    ({"ATTRAPPE_ROT": "User"}, 1, "nicht lesbar"),
+    ({"ATTRAPPE_USER": "weg", "ATTRAPPE_OHNE": "weg"}, 1, "gibt es nicht"),
+    ({"CLAUDE_ROT": "1"}, 1, "startet nicht"),                       # frueher von echo verdeckt
+])
+def test_probe_verdeckt_keinen_fehler(tmp_path, umgebung, rc, text):
+    """#6832, ReviewCodex 32201/M3: Eine gescheiterte Abfrage heisst nicht root, ein gescheiterter Start nicht gut."""
+    kopie = tmp_path / "claude-einrichten.sh"
+    kopie.write_text(SKRIPT.read_text().replace("BASIS=/usr/local/lib/api-ai\n", f"BASIS={tmp_path / 'b'}\n"))
+    shutil.copy(DATEI, tmp_path / "claude-fassung")
+    _attrappen(tmp_path / "bin")
+    if umgebung.get("CLAUDE_ROT"):
+        (tmp_path / "bin" / "sudo").write_text("#!/bin/bash\nexit 1\n")
+    env = {"PATH": f"{tmp_path / 'bin'}:/usr/bin:/bin", "HOME": "/nonexistent", **umgebung}
+    r = subprocess.run(["bash", str(kopie)], capture_output=True, text=True, env=env, timeout=30)
+    assert r.returncode == rc and text in (r.stderr if rc else r.stdout), (r.stdout, r.stderr)
