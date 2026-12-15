@@ -558,11 +558,14 @@ def test_ausgelieferter_code_nennt_den_alten_baum_nicht():
 @pytest.mark.parametrize("wrapper", ["codex-als-dienst", "codex-als-alex"])
 def test_wrapper_geben_die_anweisung_nur_am_neuen_ort_frei(wrapper):
     """Die Anweisung liegt nach dem Umzug unter /opt/api-ai/app; der Code leitet den Pfad aus seinem Ort ab. Den Pfad
-    im Runner-Baum gibt kein Wrapper mehr frei (ReviewCodex 21941/1)."""
+    im Runner-Baum gibt kein Wrapper mehr frei (ReviewCodex 21941/1). codex-als-dienst kennt seit #6832 auch den
+    root-eigenen Ort der Kundeninstanzen, sonst nichts (tests/test_6832_dienstbenutzer.py)."""
     from ai.routes import text_ai_routes
     rel = Path(text_ai_routes.CODEX_TEXT_ANWEISUNG).relative_to(REPO)
     text = (REPO / "deploy" / "apiai" / wrapper).read_text()
-    assert f"model_instructions_file=/opt/api-ai/app/{rel})" in text
+    orte = re.findall(r"model_instructions_file=([^|)\s]+)", text)
+    kunde = [f"/opt/agentos/api-ai/{rel}"] if wrapper == "codex-als-dienst" else []
+    assert orte == [f"/opt/api-ai/app/{rel}", *kunde]
     assert "/var/www/api-ai.arkturian.com" not in text
 
 

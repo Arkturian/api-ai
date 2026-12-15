@@ -121,6 +121,34 @@ die Grenze erreicht, kommt 429 mit `error: kontingent` und `resets_at`.
 ohne Modellaufruf. Der Pfad verlangt den Betreiber- oder Instanzschluessel und
 kennt keine Ausnahme fuer den eigenen Host. `/health` nennt die Wege bewusst nicht.
 
+## Dienstbenutzer (#6832)
+
+api-ai gehört nicht unter root. `deploy/apiai/dienstbenutzer.py` stellt eine Instanz auf den Benutzer `apiai` um, codex
+läuft dann als `apiai-codex` mit eigener Anmeldung. Den Aufruf macht der Kundenlauf, als root auf der Box:
+
+```bash
+D="python3 -I deploy/apiai/dienstbenutzer.py"
+$D einrichten --unit agentos-api-ai                               # ändert am laufenden Dienst nichts, wiederholbar
+$D umschalten --unit agentos-api-ai --anmeldung verschieben       # oder: --anmeldung neu
+$D pruefen    --unit agentos-api-ai                               # nur lesen, Exit 1 bei einem roten Punkt
+$D zurueck    --unit agentos-api-ai                               # Rückweg
+```
+
+- **`--anmeldung verschieben`** nur, wenn außer api-ai niemand `/root/.codex` benutzt. Die Anmeldung wird nie kopiert: Das
+  Refresh-Token rotiert, zwei Kopien entwerten sich gegenseitig.
+- **`--anmeldung neu`**, wenn Agenten sie mitbenutzen, sie fehlt oder tot ist. Das codex-Konto von api-ai braucht dann eine
+  eigene Anmeldung durch einen Menschen, bis dahin meldet `/ai/wege` `codex: nicht_angemeldet`.
+- **`--agy`** zusätzlich bei jedem Schritt, wenn `AGY_RUN_AS_USER` gesetzt ist. `/usr/local/lib/api-ai/agy` muss da sein.
+- **Exit:** 2 = abgelehnt, nichts geändert. 3 = gescheitert und von selbst zurückgerollt. 4 = auch der Rückweg scheiterte,
+  ein Mensch muss hin. Die Sicherung liegt in `/var/lib/api-ai-sicherung` (nur root).
+- **Dateien, die der Prozess selbst liest** (Variablen mit einem Pfad, etwa ein Dienstausweis), müssen vorher für `apiai`
+  lesbar sein. Sonst lehnt die Vorprüfung ab und nennt den Namen der Variable.
+- **Claude:** Die Anmeldung unter `/var/lib/api-ai/.claude-letzte-stufe` geht mit an `apiai`.
+- **Zähler und Kostenbuch** bleiben, nur der Besitzer wechselt.
+
+Geprüft mit `tests/test_6832_dienstbenutzer.py` und mit echten Benutzern und sudo in `tools/probe_6832` (Container, ohne
+systemd). Auf einer Instanz noch nicht gefahren.
+
 ## Verify-Checkliste
 
 Nach jedem Ausrollen, in dieser Reihenfolge:

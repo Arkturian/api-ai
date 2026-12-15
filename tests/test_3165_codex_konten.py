@@ -333,6 +333,21 @@ def test_health_im_kontomodus_aus_der_messung(konto):
     assert main._codex_auth_status()["ok"] is True
 
 
+def test_tote_anmeldung_in_wege_ohne_aufruf(konto):
+    """#6832: Die Kontowahl misst selbst. /ai/wege meldet dann wie ohne Kontowahl (#6822), nicht nur `fehler`."""
+    import main
+    from ai.services import ki_wege
+    status = lambda n: {"ok": True, "auth": main._codex_auth_status()}            # noqa: E731
+    ck.runde(lauf=_lauf_mit({"tsaier": 10}, fehler={"apopovic": "refresh token was revoked, sign in again"}))
+    w = ki_wege.codex(status)
+    assert (w["zustand"], w["grund"]) == ("nicht_angemeldet", "refresh_abgelehnt") and w["seit"]
+    erst = w["seit"]
+    ck.runde(lauf=_lauf_mit({"tsaier": 10}, fehler={"apopovic": "refresh token was revoked, sign in again"}))
+    assert ki_wege.codex(status)["seit"] == erst
+    ck.runde(lauf=_lauf_mit({"apopovic": 10, "tsaier": 10}))
+    assert ki_wege.codex(status)["zustand"] == "angemeldet"
+
+
 def _wrapper_mit_attrappe(tmp_path, antwort_verzoegerung="0"):
     """limits gegen einen falschen app-server: antwortet auf id 2 und 3 und
     schlaeft danach 30 s, wie der echte, der auf stdin wartet."""

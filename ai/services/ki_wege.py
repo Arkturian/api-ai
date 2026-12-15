@@ -278,6 +278,11 @@ def codex(cli_status: Callable[[str], dict]) -> dict:
     if auth.get("ok") is True:
         return _weg("angemeldet")
     grund = auth.get("reason")
+    if auth.get("konto_modus") and grund in ("unauthorized", "logged_out"):
+        # Kontowahl (#3165): Sie misst die Anmeldung selbst, auch ohne Aufruf (#6832).
+        if grund == "logged_out":
+            return _weg("nicht_angemeldet", grund="absent")
+        return _weg("nicht_angemeldet", grund="refresh_abgelehnt", seit=auth.get("refresh_abgelehnt_seit"))
     if grund == "not_readable_by_service" or auth.get("ok") is None:
         return _weg("fehler", grund="anmeldung_nicht_lesbar")
     if grund in ("expired", "refresh_abgelehnt") and auth.get("has_refresh_token"):

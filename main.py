@@ -683,6 +683,7 @@ def _codex_auth_status() -> dict:
             return {"expected": True, "konto_modus": True, "aktiv": u["aktiv"],
                     "ok": True if st == "ok" else (None if st in ("unbekannt", "probe_error") else False),
                     "reason": None if st == "ok" else st,
+                    "refresh_abgelehnt_seit": aktiv.get("abgelehnt_seit"),
                     "konten": {k["name"]: k["state"] for k in u["konten"]}}
         cli_home = os.getenv("CLI_HOME") or _pwd.getpwuid(os.getuid()).pw_dir
         home = os.getenv("CODEX_HOME") or os.path.join(cli_home, ".codex")

@@ -31,6 +31,7 @@ import re
 import subprocess
 import threading
 import time
+from datetime import datetime
 from typing import Callable, List, Optional
 
 logger = logging.getLogger(__name__)
@@ -382,6 +383,15 @@ def nach_kontingentfehler(melden: Optional[Callable[[dict], None]] = None) -> Op
 
 # --- Lesen -------------------------------------------------------------------
 
+def _abgelehnt_seit(z: dict, konto: str) -> Optional[str]:
+    """Wann die Ablehnung gemeldet wurde (ISO), solange sie gilt (#6832)."""
+    if not (z.get("abgelehnt") or {}).get(konto):
+        return None
+    zeiten = [e.get("zeit") for e in z.get("ereignisse") or []
+              if e.get("art") == "anmeldung_abgelehnt" and e.get("konto") == konto and e.get("zeit")]
+    return datetime.fromtimestamp(zeiten[-1]).astimezone().isoformat(timespec="seconds") if zeiten else None
+
+
 def uebersicht() -> dict:
     """Fuer GET /ai/codex/konten (Login, #3165). Keine Pfade, keine Token."""
     with _LOCK:
@@ -393,7 +403,7 @@ def uebersicht() -> dict:
             ks.append({"name": k, "email": s.get("email"),
                        "used_pct": None if l.get("used_pct") is None else round(float(l["used_pct"]), 1),
                        "resets_at": l.get("resets_at"), "state": s.get("state") or "unbekannt",
-                       "gemessen_um": s.get("gemessen_um")})
+                       "gemessen_um": s.get("gemessen_um"), "abgelehnt_seit": _abgelehnt_seit(z, k)})
         return {"aktiv": z.get("aktiv"), "konten": ks,
                 "wechsel": list(z.get("wechsel") or [])[-10:],
                 "ereignisse": list(z.get("ereignisse") or [])[-10:],
