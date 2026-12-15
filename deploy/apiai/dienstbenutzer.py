@@ -201,9 +201,11 @@ class Dienstbenutzer:
         p = Path(pfad)
         zwischen = self._zwischen(p.name)
         with self.ordner_fd(str(p.parent), anlegen=True) as ofd:
+            # Scheitert schon das Anlegen, gehoert eine vorhandene Datei dieses Namens nicht uns.
+            fd = os.open(zwischen, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600,
+                         dir_fd=ofd)
+            abgelegt = False
             try:
-                fd = os.open(zwischen, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600,
-                             dir_fd=ofd)
                 with os.fdopen(fd, "wb") as f:
                     f.write(inhalt)
                     f.flush()
@@ -213,14 +215,20 @@ class Dienstbenutzer:
                     os.fchmod(f.fileno(), rechte)
                     os.fsync(f.fileno())
                 if neu:
-                    # link scheitert, wenn es das Ziel gibt; danach ist es wieder genau ein Eintrag.
+                    # link scheitert, wenn es das Ziel gibt; nach dem Entfernen ist es wieder genau ein Eintrag.
                     os.link(zwischen, p.name, src_dir_fd=ofd, dst_dir_fd=ofd, follow_symlinks=False)
+                    abgelegt = True
+                    os.unlink(zwischen, dir_fd=ofd)
                 else:
                     os.replace(zwischen, p.name, src_dir_fd=ofd, dst_dir_fd=ofd)
-            finally:
-                with contextlib.suppress(FileNotFoundError):
-                    os.unlink(zwischen, dir_fd=ofd)
-            os.fsync(ofd)
+                os.fsync(ofd)
+            except Exception:
+                # Ganz oder gar nicht: Ein neu abgelegtes Ziel verschwindet wieder, sonst hiesse „gescheitert“ beim
+                # Aufrufer etwas anderes als auf der Platte.
+                for name in [zwischen] + ([p.name] if abgelegt else []):
+                    with contextlib.suppress(FileNotFoundError):
+                        os.unlink(name, dir_fd=ofd)
+                raise
 
     def _zwischen(self, name: str) -> str:
         return f".{name}.{self.kennung}"
@@ -251,12 +259,20 @@ class Dienstbenutzer:
                 os.unlink(p.name, dir_fd=ofd)
                 os.fsync(ofd)
 
-    def eigner(self, pfad: str) -> Tuple[int, int, int]:
-        s = os.lstat(self.ort(pfad))
-        return s.st_uid, s.st_gid, stat.S_IMODE(s.st_mode)
+    @staticmethod
+    def eigner_von(s: os.stat_result) -> Tuple[int, int]:
+        return s.st_uid, s.st_gid
+
+    def angaben(self, pfad: str) -> Optional[os.stat_result]:
+        """lstat, None nur wenn es den Eintrag nicht gibt. Jeder andere Fehler wird weitergegeben: exists(), lexists(),
+        glob() und fwalk() machen daraus still ein „gibt es nicht“, und darauf darf hier nichts bauen."""
+        try:
+            return os.lstat(self.ort(pfad))
+        except FileNotFoundError:
+            return None
 
     def gibt_es(self, pfad: str) -> bool:
-        return os.path.lexists(self.ort(pfad))
+        return self.angaben(pfad) is not None
 
     @contextlib.contextmanager
     def sperre(self) -> Iterator[None]:
@@ -442,7 +458,14 @@ class Dienstbenutzer:
         """Alle laufenden Prozesse, vollstaendig. Ein inzwischen beendeter faellt weg; laesst sich ein laufender nicht
         lesen, ist die Sicht unvollstaendig, und darauf darf keine Aenderung bauen."""
         aus = []
-        for p in self.ort("/proc").glob("[0-9]*"):
+        try:
+            nummern = os.listdir(self.ort("/proc"))
+        except OSError as e:
+            raise Gescheitert(f"Prozessliste nicht lesbar ({type(e).__name__}), also nicht belegt, was laeuft") from None
+        for nummer in nummern:
+            if not nummer.isdigit():
+                continue
+            p = self.ort("/proc") / nummer
             try:
                 befehl = (p / "cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace").strip()
                 angaben = dict(z.split(":", 1) for z in (p / "status").read_text().splitlines() if ":" in z)
@@ -451,15 +474,15 @@ class Dienstbenutzer:
                             "gid": {int(x) for x in angaben["Gid"].split()},
                             "gruppen": {int(x) for x in angaben["Groups"].split()}})
             except (OSError, ValueError, KeyError) as e:
-                if p.exists():
-                    raise Gescheitert(f"Prozess {p.name} nicht lesbar ({type(e).__name__}), also nicht belegt, was "
+                if self.gibt_es(f"/proc/{nummer}"):
+                    raise Gescheitert(f"Prozess {nummer} nicht lesbar ({type(e).__name__}), also nicht belegt, was "
                                       "laeuft") from None
         return aus
 
     def _prozess(self, pid: int) -> Optional[dict]:
         try:
             return next((p for p in self._prozesse() if p["pid"] == pid), None)
-        except Gescheitert:
+        except (Gescheitert, OSError):
             return None                                      # dann sind die Punkte dazu rot
 
     def _im_dienst(self, p: dict) -> bool:
@@ -629,7 +652,7 @@ class Dienstbenutzer:
             programm = re.search(r"(?:^|[/ ])(codex|agy|claude)(?:\.js)?(?: |$)", p["befehl"])
             if programm and self._im_dienst(p):
                 raise Abgelehnt(f"{self.unit} arbeitet gerade ({programm.group(1)}), spaeter erneut")
-        self._bestand()
+        self._bestand(laeuft=True)
         if anmeldung == "neu":
             return None
         if self.gibt_es(f"{self.konto_home}/auth.json"):
@@ -651,67 +674,105 @@ class Dienstbenutzer:
             for teil in (t.strip() for t in re.split(r"[:,]", wert)):
                 if not teil.startswith("/") or (teil.rstrip("/") + "/").startswith(self.ZUSTAND + "/"):
                     continue
-                if self.ort(teil).exists() and self.lesbar(DIENST, teil) is not True:
+                try:
+                    os.stat(self.ort(teil))
+                except FileNotFoundError:
+                    continue
+                except OSError:
+                    pass                                     # da, aber unklar: dann muss die Messung entscheiden
+                if self.lesbar(DIENST, teil) is not True:
                     aus.append(name)
                     break
         return aus
 
     # --- Zustandsordner ------------------------------------------------------------------
 
-    def _bestand(self) -> Dict[str, list]:
+    def _gang(self, dfd: int, vor: str = "", laeuft: bool = False) -> Iterator[tuple]:
+        """Jeder Eintrag unter `dfd`: (Pfad, Angaben, Deskriptor bei Ordnern, Name, Deskriptor des Elternordners).
+        Jeder Fehler bricht ab, ein ausgelassener Teilbaum gaelte sonst als erledigt. Nur solange der Dienst laeuft,
+        darf ein Eintrag zwischendurch verschwinden."""
+        for name in sorted(os.listdir(dfd)):
+            hier = vor + name
+            try:
+                s = os.stat(name, dir_fd=dfd, follow_symlinks=False)
+                fd = os.open(name, ORDNER, dir_fd=dfd) if stat.S_ISDIR(s.st_mode) else None
+            except FileNotFoundError:
+                if laeuft:
+                    continue
+                raise
+            if fd is None:
+                yield hier, s, None, name, dfd
+                continue
+            try:
+                offen = os.fstat(fd)
+                if (offen.st_dev, offen.st_ino) != (s.st_dev, s.st_ino):
+                    raise Gescheitert(f"{self.ZUSTAND}/{hier} wurde waehrenddessen ausgetauscht")
+                yield hier, s, fd, name, dfd
+                yield from self._gang(fd, hier + "/", laeuft)
+            finally:
+                os.close(fd)
+
+    def _bestand(self, laeuft: bool = False) -> Dict[str, list]:
         """Angaben zu jedem Eintrag: [Geraet, Inode, uid, gid, Rechte]. Lehnt ab, was root nicht gefahrlos umbesitzen
         kann (mehrere Eintraege auf dieselbe Datei, anderes Dateisystem, Geraetedateien)."""
-        aus: Dict[str, list] = {}
+        def angaben(s: os.stat_result) -> list:
+            return [s.st_dev, s.st_ino, s.st_uid, s.st_gid, stat.S_IMODE(s.st_mode)]
         try:
             with self.ordner_fd(self.ZUSTAND) as fd:
                 wurzel = os.fstat(fd)
-                aus["."] = [wurzel.st_dev, wurzel.st_ino, wurzel.st_uid, wurzel.st_gid, stat.S_IMODE(wurzel.st_mode)]
-                for pfad, ordner, dateien, dfd in os.fwalk(".", dir_fd=fd, follow_symlinks=False):
-                    for name in ordner + dateien:
-                        s = os.stat(name, dir_fd=dfd, follow_symlinks=False)
-                        hier = os.path.normpath(os.path.join(pfad, name))
-                        if s.st_dev != wurzel.st_dev or stat.S_ISBLK(s.st_mode) or stat.S_ISCHR(s.st_mode) \
-                                or (stat.S_ISREG(s.st_mode) and s.st_nlink != 1):
-                            raise Abgelehnt(f"{self.ZUSTAND}/{hier} ist kein gewoehnlicher Eintrag")
-                        aus[hier] = [s.st_dev, s.st_ino, s.st_uid, s.st_gid, stat.S_IMODE(s.st_mode)]
-        except FileNotFoundError:
-            raise Abgelehnt(f"{self.ZUSTAND} fehlt") from None
+                aus = {".": angaben(wurzel)}
+                for hier, s, _, _, _ in self._gang(fd, laeuft=laeuft):
+                    if s.st_dev != wurzel.st_dev or stat.S_ISBLK(s.st_mode) or stat.S_ISCHR(s.st_mode) \
+                            or (stat.S_ISREG(s.st_mode) and s.st_nlink != 1):
+                        raise Abgelehnt(f"{self.ZUSTAND}/{hier} ist kein gewoehnlicher Eintrag")
+                    aus[hier] = angaben(s)
         except Gescheitert as e:
             raise Abgelehnt(str(e)) from None
         return aus
 
     def _umbesitzen(self, soll: Callable[[str, os.stat_result], Tuple[int, int, Optional[int]]]) -> None:
-        """Setzt je Eintrag (uid, gid, Rechte oder None). Der Dienst steht, alles laeuft ueber Deskriptoren."""
+        """Setzt je Eintrag (uid, gid, Rechte oder None). Der Dienst steht, alles laeuft ueber Deskriptoren. Am Ende
+        wird nachgezaehlt: Ein Rest mit anderem Besitzer ist ein Fehler, kein Hinweis."""
         self._bestand()                                      # nochmals pruefen, jetzt im Stillstand
+
+        def setzen(d: int, pfad: str, s: os.stat_result) -> None:
+            uid, gid, rechte = soll(pfad, s)
+            self.besitz(d, uid, gid)
+            if rechte is not None:
+                os.fchmod(d, rechte)
+        erwartet = {}
         with self.ordner_fd(self.ZUSTAND) as fd:
-            for pfad, _, dateien, dfd in os.fwalk(".", dir_fd=fd, follow_symlinks=False):
-                s = os.fstat(dfd)
-                uid, gid, rechte = soll(os.path.normpath(pfad), s)
-                self.besitz(dfd, uid, gid)
-                if rechte is not None:
-                    os.fchmod(dfd, rechte)
-                for name in dateien:
-                    s = os.stat(name, dir_fd=dfd, follow_symlinks=False)
-                    uid, gid, rechte = soll(os.path.normpath(os.path.join(pfad, name)), s)
-                    if not stat.S_ISREG(s.st_mode):
-                        self.besitz(name, uid, gid, dir_fd=dfd)      # Verweis selbst, Socket, FIFO
-                        continue
+            s = os.fstat(fd)
+            erwartet["."] = soll(".", s)[:2]
+            for pfad, s, ofd, name, dfd in self._gang(fd):
+                erwartet[pfad] = soll(pfad, s)[:2]
+                if ofd is not None:
+                    setzen(ofd, pfad, s)
+                elif not stat.S_ISREG(s.st_mode):
+                    self.besitz(name, *erwartet[pfad], dir_fd=dfd)      # Verweis selbst, Socket, FIFO
+                else:
                     d = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=dfd)
                     try:
                         offen = os.fstat(d)
                         if (offen.st_dev, offen.st_ino, offen.st_nlink) != (s.st_dev, s.st_ino, 1):
-                            raise Gescheitert(f"{pfad}/{name} wurde waehrenddessen ausgetauscht")
-                        self.besitz(d, uid, gid)
-                        if rechte is not None:
-                            os.fchmod(d, rechte)
+                            raise Gescheitert(f"{self.ZUSTAND}/{pfad} wurde waehrenddessen ausgetauscht")
+                        setzen(d, pfad, s)
                     finally:
                         os.close(d)
+            setzen(fd, ".", os.fstat(fd))
+            ist = {".": self.eigner_von(os.fstat(fd)), **{p: self.eigner_von(s) for p, s, *_ in self._gang(fd)}}
+        if ist != erwartet:
+            raise Gescheitert(f"{self.ZUSTAND}: Besitz nicht vollstaendig gesetzt")
 
     # --- umschalten ------------------------------------------------------------------------
 
-    def _vermerken(self, v: dict, phase: str) -> None:
+    def _vermerken(self, v: dict, phase: str, erster: bool = False) -> None:
+        """Der erste Stand wird nur angelegt, nie ueber einen vorhandenen geschrieben."""
         v["phase"] = phase
-        self.datei(self.VERMERK, json.dumps(v).encode(), 0o600)
+        try:
+            self.datei(self.VERMERK, json.dumps(v).encode(), 0o600, neu=erster)
+        except FileExistsError:
+            raise Abgelehnt(f"es gibt schon einen Vermerk: {self.VERMERK}") from None
 
     def umschalten(self, anmeldung: str, codex_home: str = "/root/.codex") -> None:
         codex_home = codex_home.rstrip("/")
@@ -722,9 +783,11 @@ class Dienstbenutzer:
                 raise Abgelehnt(f"Vorpruefung nicht vollstaendig: {e if isinstance(e, Gescheitert) else e.strerror}"
                                 ) from None
             v = {"unit": self.unit, "konto": self.konto, "port": self.port, "agy": self.agy, "app": self.app,
-                 "kennung": self.kennung, "zeit": int(time.time()), "quelle": None, "dateien": {},
-                 "bestand": self._bestand()}
-            self._vermerken(v, "angehalten")
+                 "kennung": self.kennung, "zeit": int(time.time()), "quelle": None, "dateien": {}, "bestand": {}}
+            try:
+                self._vermerken(v, "angehalten", erster=True)
+            except OSError as e:
+                raise Abgelehnt(f"Vermerk nicht schreibbar: {e.strerror}") from None
             try:
                 self._anhalten()
                 v["bestand"] = self._bestand()
@@ -832,7 +895,9 @@ class Dienstbenutzer:
         """Darf `benutzer` den Pfad lesen? None, wenn das nicht messbar war (Konto fehlt, Pfad fehlt, Werkzeug kaputt):
         Das ist weder eine Erlaubnis noch eine belegte Verweigerung. Beide Antworten kommen im selben Aufruf mit rc 0,
         denn rc 1 meldet runuser auch fuer eigene Fehler."""
-        if not self.ort(pfad).exists():
+        try:
+            os.stat(self.ort(pfad))
+        except OSError:
             return None
         r = self.lauf(["runuser", "-u", benutzer, "--", "/bin/sh", "-c",
                        'if test -r "$1"; then echo lesbar; else echo gesperrt; fi', "sh", str(pfad)])
@@ -846,8 +911,9 @@ class Dienstbenutzer:
 
         def rechte(pfad: str, soll: int, benutzer: str, gruppe: str) -> None:
             try:
-                uid, gid, modus = self.eigner(pfad)
-                ist = (oct(modus), pwd.getpwuid(uid).pw_name, grp.getgrgid(gid).gr_name)
+                s = os.lstat(self.ort(pfad))
+                uid, gid = self.eigner_von(s)
+                ist = (oct(stat.S_IMODE(s.st_mode)), pwd.getpwuid(uid).pw_name, grp.getgrgid(gid).gr_name)
             except (OSError, KeyError) as e:
                 punkt(f"rechte {pfad}", False, type(e).__name__)
                 return
@@ -889,11 +955,12 @@ class Dienstbenutzer:
         rechte(self.ZUSTAND, 0o750, DIENST, DIENST)
         for pfad, soll, benutzer, gruppe in self._ordner_soll():
             rechte(pfad, soll, benutzer, gruppe)
-        fremd = 0
-        for p in self.ort(self.ZUSTAND).rglob("*"):
-            with contextlib.suppress(FileNotFoundError):      # der Dienst laeuft und raeumt auf
-                fremd += self.eigner(str(p.relative_to(self.wurzel)))[0] != self.uid(DIENST)
-        punkt("zustand besitz", not fremd, f"{fremd} Eintraege gehoeren nicht {DIENST}")
+        try:
+            with self.ordner_fd(self.ZUSTAND) as fd:
+                fremd = sum(self.eigner_von(s)[0] != self.uid(DIENST) for _, s, *_ in self._gang(fd, laeuft=True))
+            punkt("zustand besitz", not fremd, f"{fremd} Eintraege gehoeren nicht {DIENST}")
+        except (OSError, Gescheitert) as e:
+            punkt("zustand besitz", False, f"nicht vollstaendig lesbar ({type(e).__name__})")
         for pfad, soll, vorlage in [(self.SUDOERS, 0o440, self._sudoers_text().encode())] + [
                 (f"{self.WRAPPER}/{n}", 0o755, (VORLAGEN / n).read_bytes()) for n in self._wrapper_namen()]:
             rechte(pfad, soll, "root", "root")
@@ -961,8 +1028,13 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 2
     except Exception as e:                                   # noqa: BLE001
         print(f"gescheitert: {type(e).__name__}: {e}", file=sys.stderr)
-        # Liegt der Vermerk noch, ist auch der Rueckweg nicht durchgelaufen.
-        return 4 if a.schritt != "einrichten" and d.gibt_es(d.VERMERK) else 3
+        if a.schritt == "einrichten":
+            return 3
+        # Liegt der Vermerk noch, ist auch der Rueckweg nicht durchgelaufen. Unlesbar heisst nicht weg.
+        try:
+            return 4 if d.gibt_es(d.VERMERK) else 3
+        except OSError:
+            return 4
     print(f"{a.schritt}: fertig")
     return 0
 

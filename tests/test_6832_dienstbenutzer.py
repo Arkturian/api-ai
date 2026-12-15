@@ -4,7 +4,9 @@ Laeuft ohne root: Der Baum liegt unter tmp_path, systemctl, npm, runuser und vis
 stehen je Inode in `box.besitz`. Die Pruefpunkte laufen echt gegen diese Box. Den Lauf mit echten Benutzern und echtem
 sudo macht tools/probe_6832.
 """
+import contextlib
 import importlib.util
+import io
 import json
 import os
 import shutil
@@ -127,7 +129,11 @@ class Box:
 
 @pytest.fixture
 def box(tmp_path, monkeypatch):
-    b = Box(tmp_path / "box")
+    return _box(tmp_path / "box", monkeypatch)
+
+
+def _box(w, monkeypatch):
+    b = Box(w)
 
     def fehlt(name):
         raise KeyError(name)
@@ -155,7 +161,7 @@ def box(tmp_path, monkeypatch):
     (b.w / TEXT).symlink_to(b.w / HAUPT)
     b.starten()
     b.d = db.Dienstbenutzer(unit=UNIT, wurzel=b.w, lauf=b.lauf, health=b.health, besitz=besitz, warten=lambda s: None)
-    b.d.eigner = b.eigner
+    b.d.eigner_von = lambda s: b.besitz.get(s.st_ino, (0, 0))
     return b
 
 
@@ -390,16 +396,18 @@ def test_abbruch_beim_verschieben_hinterlaesst_genau_eine_anmeldung(bereit, monk
     assert anmeldungen(b) == [HAUPT] and not vermerk(b).exists() and b.gesund
 
 
+class Hart(BaseException):
+    """Abbruch ohne Aufraeumen, wie kill -9."""
+
+
 @pytest.mark.parametrize("phase", ["angehalten", "anmeldung", "besitz", "dateien", "start", "fertig"])
 def test_harter_abbruch_in_jeder_phase_ist_mit_zurueck_heilbar(bereit, monkeypatch, phase):
     """kill -9 oder Stromausfall: kein except laeuft. `zurueck` findet aus dem Vermerk und der wahren Lage heim."""
-    class Hart(BaseException):
-        pass
     b = bereit
     echt = b.d._vermerken
 
-    def vermerken(v, p):
-        echt(v, p)
+    def vermerken(v, p, **k):
+        echt(v, p, **k)
         if p == phase:
             raise Hart
     monkeypatch.setattr(b.d, "_vermerken", vermerken)
@@ -407,10 +415,6 @@ def test_harter_abbruch_in_jeder_phase_ist_mit_zurueck_heilbar(bereit, monkeypat
         b.d.umschalten("verschieben")
     b.d.zurueck()
     assert anmeldungen(b) == [HAUPT] and not b.umgestellt and not vermerk(b).exists() and b.gesund
-
-
-class Hart(BaseException):
-    """Abbruch ohne Aufraeumen, wie kill -9."""
 
 
 @pytest.mark.parametrize("richtung", ["hin", "zurueck"])
@@ -558,12 +562,202 @@ def test_stillstand_braucht_die_vollstaendige_sicht(bereit, monkeypatch):
     assert b.eigner("var/lib/api-ai")[:2] == (0, 0) and b.gesund and anmeldungen(b) == [HAUPT]
 
 
-def test_inzwischen_beendeter_prozess_stoert_nicht(bereit):
-    (bereit.w / "proc/400").mkdir()
-    echt = Path.exists
-    with pytest.MonkeyPatch.context() as m:
-        m.setattr(Path, "exists", lambda self: False if str(self).endswith("proc/400") else echt(self))
-        bereit.d.umschalten("verschieben")
+def test_inzwischen_beendeter_prozess_stoert_nicht(bereit, monkeypatch):
+    echt = os.listdir
+    monkeypatch.setattr(os, "listdir", lambda p=".": echt(p) + ["400"] if str(p).endswith("/proc") else echt(p))
+    bereit.d.umschalten("verschieben")
+
+
+@pytest.mark.parametrize("bis", ["vorher", "nachher"])
+def test_unlesbare_prozessliste_haelt_an(bereit, monkeypatch, bis):
+    """ReviewCodex 32452/M2a: Path.glob machte aus EACCES eine leere Liste, der Mitbenutzer fiel nicht auf."""
+    b = bereit
+    _agent(b, "/root/.codex")
+    echt, zu = os.listdir, [bis == "vorher"]
+
+    def listdir(p="."):
+        if zu[0] and str(p).endswith("/proc"):
+            raise PermissionError(13, "EACCES")
+        return echt(p)
+    monkeypatch.setattr(os, "listdir", listdir)
+    if bis == "nachher":
+        shutil.rmtree(b.w / "proc/200")
+        lauf = b.d.lauf
+        b.d.lauf = lambda c, **k: (zu.__setitem__(0, c[:2] == ["systemctl", "stop"] or zu[0]), lauf(c, **k))[1]
+    with pytest.raises(db.Abgelehnt if bis == "vorher" else db.Gescheitert, match="Prozessliste nicht lesbar"):
+        b.d.umschalten("verschieben")
+    assert b.eigner("var/lib/api-ai")[:2] == (0, 0) and b.gesund and anmeldungen(b) == [HAUPT]
+    assert not vermerk(b).exists()
+
+
+def test_unlesbarer_vermerk_gilt_nicht_als_fehlend(bereit, monkeypatch):
+    """ReviewCodex 32452/M1: lexists schluckte EIO, und der vorhandene Vermerk wurde ersetzt."""
+    b = bereit
+    p = b.lege(b.d.VERMERK, "vorhanden")
+    echt = os.lstat
+
+    def lstat(q, *a, **k):
+        if str(q) == str(p):
+            raise OSError(5, "EIO")
+        return echt(q, *a, **k)
+    monkeypatch.setattr(os, "lstat", lstat)
+    b.rufe = []
+    with pytest.raises(db.Abgelehnt):
+        b.d.umschalten("verschieben")
+    monkeypatch.undo()
+    assert p.read_text() == "vorhanden" and not [r for r in b.rufe if r[:2] == ["systemctl", "stop"]]
+
+
+def test_erster_vermerk_ersetzt_nie(bereit):
+    bereit.lege(bereit.d.VERMERK, "vorhanden")
+    with pytest.raises(db.Abgelehnt, match="schon einen Vermerk"):
+        bereit.d._vermerken({}, "angehalten", erster=True)
+    assert vermerk(bereit).read_text() == "vorhanden"
+
+
+def test_unlesbarer_teilbaum_ist_kein_fertiger_rueckweg(bereit, monkeypatch):
+    """ReviewCodex 32452/M2b: fwalk uebersprang den Ordner, der Zaehler gehoerte danach noch apiai."""
+    b = bereit
+    b.d.umschalten("verschieben")
+    echt, zu = os.open, [True]
+
+    def auf(p, *a, **k):
+        if zu[0] and p == "verbrauch":
+            raise OSError(5, "EIO")
+        return echt(p, *a, **k)
+    monkeypatch.setattr(os, "open", auf)
+    assert ("zustand besitz", False) in [(n, g) for g, n, _ in b.d.pruefen()]
+    with pytest.raises((db.Gescheitert, OSError)):
+        b.d.zurueck()
+    assert vermerk(b).exists() and not (b.gesund and not b.umgestellt)       # nie als root auf halbem Stand
+    zu[0] = False
+    b.d.zurueck()
+    assert b.eigner("var/lib/api-ai/verbrauch/zaehler.json")[:2] == (os.getuid(), os.getgid())
+    assert anmeldungen(b) == [HAUPT] and b.gesund and not vermerk(b).exists()
+
+
+def test_fremde_datei_mit_unserem_zwischennamen_bleibt(bereit):
+    """ReviewCodex 32452/H1: Scheitert schon das Anlegen, wird nichts aufgeraeumt."""
+    b = bereit
+    fremd = b.lege(f"/etc/{b.d._zwischen('ziel')}", "fremd")
+    with pytest.raises(FileExistsError):
+        b.d.datei("/etc/ziel", b"x", 0o600)
+    assert fremd.read_text() == "fremd"
+
+
+# --- Jeder einzelne Dateizugriff scheitert einmal -------------------------------------------
+
+class Stoerung:
+    """Der n-te Zugriff auf die Platte, der n-te Systembefehl oder Besitzwechsel scheitert, alle anderen gehen durch.
+    Ersetzt die Funktionen im Modul `os` selbst: So scheitern auch die Zugriffe in glob(), exists() oder fwalk(), die
+    Fehler gern verschlucken. Was die Box als Attrappe tut, zaehlt nicht."""
+    ZUGRIFFE = ("open", "stat", "lstat", "fstat", "listdir", "scandir", "mkdir", "link", "unlink", "replace", "fchmod",
+                "fsync", "utime")
+
+    def __init__(self, monkeypatch):
+        self.n, self.ziel, self.was, self.an = 0, None, None, False
+        for name in self.ZUGRIFFE:
+            monkeypatch.setattr(os, name, self._huelle(name, getattr(os, name)))
+        monkeypatch.setattr(io, "open", self._huelle("io.open", io.open))
+
+    def _huelle(self, name, echt):
+        def ruf(*a, **k):
+            if self.trifft(f"{name}{a[:1]}"):
+                raise OSError(5, "EIO")
+            return echt(*a, **k)
+        return ruf
+
+    def trifft(self, was):
+        if not self.an:
+            return False
+        self.n += 1
+        if self.n == self.ziel:
+            self.was = was
+            return True
+        return False
+
+    def _ohne(self, f):
+        def ruf(*a, **k):
+            vorher, self.an = self.an, False
+            try:
+                return f(*a, **k)
+            finally:
+                self.an = vorher
+        return ruf
+
+    def einbauen(self, d):
+        lauf, besitz = self._ohne(d.lauf), self._ohne(d.besitz)
+        d.health = self._ohne(d.health)
+
+        def befehl(c, **k):
+            return subprocess.CompletedProcess(c, 1, "", "gestoert") if self.trifft(" ".join(c[:4])) else lauf(c, **k)
+
+        def wechsel(*a, **k):
+            if self.trifft(f"besitz{a[:1]}"):
+                raise PermissionError(1, "EPERM")
+            besitz(*a, **k)
+        d.lauf, d.besitz = befehl, wechsel
+
+    @contextlib.contextmanager
+    def scharf(self, n):
+        self.n, self.ziel, self.an = 0, n, True
+        try:
+            yield
+        finally:
+            self.an = False
+
+
+def _zustand(b):
+    """`vorher`, `nachher` oder was nicht stimmt. Unabhaengig vom Werkzeug gemessen."""
+    ich = (os.getuid(), os.getgid())
+    besitz = {b.eigner(str(p.relative_to(b.w)))[:2] for p in [b.w / "var/lib/api-ai", *(b.w / "var/lib/api-ai").rglob("*")]}
+    lage = (b.umgestellt, anmeldungen(b), vermerk(b).exists(), (b.w / b.d.umgebung_datei.lstrip("/")).exists(), b.gesund)
+    if lage == (False, [HAUPT], False, False, True) and besitz <= {(0, 0), ich} and len(besitz) == 1:
+        return "vorher"
+    if lage == (True, [KONTO], True, True, True) and besitz == {(901, 901)}:
+        return "nachher"
+    return f"{lage} {besitz}"
+
+
+@pytest.mark.parametrize("weg", ["hin", "zurueck"])
+def test_jeder_zugriff_scheitert_einmal(tmp_path, monkeypatch, weg):
+    """Kein verschluckter Fehler: Wer Erfolg meldet, hat alles getan. Wer ablehnt oder zurueckrollt, hat den Stand von
+    vorher. Und aus jedem Rest fuehrt ein ungestoertes `zurueck` heim, ohne dass die Anmeldung je fehlt."""
+    stoerung = Stoerung(monkeypatch)
+
+    def lauf(n):
+        b = _box(tmp_path / f"{weg}{n}", monkeypatch)
+        stoerung.einbauen(b.d)
+        b.d.einrichten()
+        if weg == "zurueck":
+            b.d.umschalten("verschieben")
+        try:
+            with stoerung.scharf(n):
+                b.d.umschalten("verschieben") if weg == "hin" else b.d.zurueck()
+            ausgang = "erfolg"
+        except db.Abgelehnt:
+            ausgang = "abgelehnt"
+        except (db.Gescheitert, OSError) as e:
+            ausgang = "zurueckgerollt" if "Zurueckgerollt" in str(e) else "gescheitert"
+        anzahl = stoerung.n
+        assert anmeldungen(b), f"{n} {stoerung.was}: Anmeldung verloren"
+        ist = _zustand(b)
+        vorher, fertig = ("vorher", "nachher") if weg == "hin" else ("nachher", "vorher")
+        soll = {"erfolg": fertig, "abgelehnt": vorher, "zurueckgerollt": "vorher"}.get(ausgang)
+        if soll:
+            assert ist == soll, f"{n} {stoerung.was}: {ausgang}, aber {ist}"
+        elif ist != "vorher":
+            assert vermerk(b).exists(), f"{n} {stoerung.was}: gescheitert ohne Vermerk, {ist}"
+            b.d.zurueck()
+            assert _zustand(b) == "vorher", f"{n} {stoerung.was}: nach zurueck {_zustand(b)}"
+        shutil.rmtree(b.w)
+        return anzahl, ausgang
+
+    gesamt, ausgang = lauf(None)
+    assert ausgang == "erfolg" and gesamt > 100
+    print(f"{weg}: {gesamt} Zugriffe")
+    ausgaenge = {lauf(n)[1] for n in range(1, gesamt + 1)}
+    assert "gescheitert" in ausgaenge or "zurueckgerollt" in ausgaenge
 
 
 def _agent(b, heim, pid=200):
