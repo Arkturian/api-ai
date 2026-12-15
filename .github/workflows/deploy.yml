@@ -341,30 +341,3 @@ jobs:
             done
             echo "=== Deployment complete ==="
             DEPLOY_SCRIPT
-
-  # ============================================================================
-  # SDK Regeneration (after all deployments)
-  # ============================================================================
-  trigger-sdk-regeneration:
-    name: Trigger SDK Regeneration
-    needs: [deploy-arkturian, deploy-aiserver]
-    if: |
-      always() &&
-      github.ref == 'refs/heads/main' &&
-      (needs.deploy-arkturian.result == 'success' || needs.deploy-aiserver.result == 'success')
-    runs-on: [self-hosted, Linux, arkserver]
-
-    steps:
-      - name: Trigger TypeScript SDK regeneration
-        uses: peter-evans/repository-dispatch@v2
-        with:
-          token: ${{ secrets.PAT_TOKEN }}
-          repository: apopovic77/api-ai-typescript-sdk
-          event-type: openapi-updated
-
-      - name: Trigger C# SDK regeneration
-        uses: peter-evans/repository-dispatch@v2
-        with:
-          token: ${{ secrets.PAT_TOKEN }}
-          repository: apopovic77/api-ai-csharp-sdk
-          event-type: openapi-updated
