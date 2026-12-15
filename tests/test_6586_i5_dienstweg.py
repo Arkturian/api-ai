@@ -261,7 +261,7 @@ def test_pool_deckel_vorgabe_und_konfig(monkeypatch):
             mandant_wege.pool_deckel("tts")) == (50, 10, 200)
     monkeypatch.setenv("MANDANT_POOL_TAG", '{"tts": 5, "sonst": 7}')
     assert (mandant_wege.pool_deckel("tts"), mandant_wege.pool_deckel("stt"), mandant_wege.pool_deckel("bild")) == (5, 7, 50)
-    for roh in ("kaputt", "[1]", "null"):                   # gesetzt, aber unlesbar: gesperrt, nie die hoehere Vorgabe
+    for roh in ("kaputt", "[1]", "null", "", "  \n"):                   # gesetzt, aber unlesbar: gesperrt, nie die hoehere Vorgabe
         monkeypatch.setenv("MANDANT_POOL_TAG", roh)
         assert (mandant_wege.pool_deckel("bild"), mandant_wege.pool_deckel("video", "alle", "eins")) == (0, 0)
 
@@ -432,3 +432,26 @@ def test_pool_deckel_kaputte_ausnahme_am_aufruf(kern, monkeypatch, wert, ausnahm
     antworten = [_post(c, FLOW_PROBE, "Bearer pool") for _ in range(durch + 1)]
     assert [r.status_code for r in antworten] == [404] * durch + [429]
     assert antworten[-1].json()["detail"]["grenze"] == durch
+
+
+@pytest.mark.parametrize("roh,eigen,fremd", [
+    ('{"alle:bild": 0, "pooltest/alle:bild": false, "pooltest/alle:bild": 2}', 0, 0),
+    ('{"alle:bild": 1, "pooltest/alle:bild": 2, "pooltest/alle:bild": 2}', 0, 1),
+    ('{"alle:bild": 3, "alle:bild": 1, "pooltest/alle:bild": 2}', 2, 0)])
+def test_pool_deckel_doppelter_schluessel_sperrt(kern, monkeypatch, roh, eigen, fremd):
+    """ReviewCodex 32716: json nahm still den letzten Wert. Auch gleiche Werte gelten als doppelt."""
+    monkeypatch.setenv("MANDANT_WEGE", "an")
+    monkeypatch.setenv("MANDANT_POOL_TAG", roh)
+    assert (mandant_wege.pool_deckel("bild", "alle", "pooltest"), mandant_wege.pool_deckel("bild", "alle", "zwei")
+            ) == (eigen, fremd)
+    c = TestClient(main.app)
+    assert [_post(c, FLOW_PROBE, "Bearer pool").status_code for _ in range(eigen + 1)] == [404] * eigen + [429]
+
+
+@pytest.mark.parametrize("roh", ["", "   "])
+def test_pool_deckel_leer_ist_nicht_fehlend(kern, monkeypatch, roh):
+    monkeypatch.setenv("MANDANT_WEGE", "an")
+    monkeypatch.setenv("MANDANT_POOL_TAG", roh)
+    assert _post(TestClient(main.app), FLOW_PROBE, "Bearer pool").status_code == 429
+    monkeypatch.delenv("MANDANT_POOL_TAG")
+    assert mandant_wege.pool_deckel("video", "alle", "pooltest") == 10

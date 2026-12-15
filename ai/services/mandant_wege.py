@@ -194,21 +194,30 @@ POOL_DECKEL_VORGABE = {"bild": 50, "video": 10}
 POOL_DECKEL_SONST = 200
 
 
+def _ohne_doppelte(paare: list) -> dict:
+    """JSON-Objekt, in dem ein mehrfach genannter Schluessel ungueltig ist (None). json nimmt sonst den letzten."""
+    aus: dict = {}
+    for schluessel, wert in paare:
+        aus[schluessel] = None if schluessel in aus else wert
+    return aus
+
+
 def pool_deckel(dienst: str, pool: Optional[str] = None, mandant: Optional[str] = None) -> int:
     """Tagesdeckel je Mandant und Dienst auf dem Pool-Weg (MANDANT_POOL_TAG als JSON, z. B. {"bild": 50}).
     Ein Schluessel `<pool>:<dienst>` (z. B. {"bilder:bild": 12}) gilt fuer diesen Pool vor dem Dienst,
     ein Schluessel `<mandant>/<pool>:<dienst>` nur fuer diesen Mandanten und vor beiden (#4462).
-    Gueltig sind nur ganze Zahlen ab 0. Ein anderer Wert sperrt genau seinen Schluessel (0), eine unlesbare
-    Tabelle alle: Ein Tippfehler erhoeht nie eine Grenze."""
+    Gueltig sind nur ganze Zahlen ab 0. Ein anderer Wert oder ein doppelter Schluessel sperrt genau diesen
+    Schluessel (0), eine leere oder unlesbare Tabelle alle: Ein Tippfehler erhoeht nie eine Grenze. Die Vorgaben
+    gelten nur, wenn die Variable fehlt oder die Tabelle den Schluessel nicht nennt."""
     werte = {**POOL_DECKEL_VORGABE, "sonst": POOL_DECKEL_SONST}
-    roh = (os.getenv("MANDANT_POOL_TAG") or "").strip()
-    if roh:
+    roh = os.getenv("MANDANT_POOL_TAG")
+    if roh is not None:
         try:
-            tabelle = json.loads(roh)
+            tabelle = json.loads(roh, object_pairs_hook=_ohne_doppelte)
         except ValueError:
             tabelle = None
         if not isinstance(tabelle, dict):
-            logger.warning("mandant_wege: MANDANT_POOL_TAG unlesbar, der Pool-Weg ist gesperrt")
+            logger.warning("mandant_wege: MANDANT_POOL_TAG leer oder unlesbar, der Pool-Weg ist gesperrt")
             return 0
         for schluessel, wert in tabelle.items():
             if type(wert) is not int or wert < 0:                  # bool ist ein int, deshalb type()
