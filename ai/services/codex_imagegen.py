@@ -377,6 +377,8 @@ async def generate_with_codex_imagegen(
         w, h = png_masse(data)
     except (OSError, ValueError) as e:
         raise HTTPException(status_code=502, detail={"error": "codex_imagegen_unreadable", "exc": str(e)[:200]})
+    from ai.services import ki_wege
+    ki_wege.anmeldung_belegt("codex")      # #6822: das Bild ist da, unabhaengig von der Ablage
 
     # Genaue Groesse durch Einpassen (seit 15.09.): das Modell waehlt die
     # Pixelzahl, wir bringen das Bild auf die verlangte — nie durch

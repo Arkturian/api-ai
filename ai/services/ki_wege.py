@@ -58,10 +58,14 @@ _QUOTA = re.compile(r"individual quota|resource_exhausted|usage.?limit|rate.?lim
 _ANMELDUNG = re.compile(r"not logged in|please (?:run|use) .{0,20}login|could not be refreshed|"
                         r"invalid[_ ]grant|unauthorized|token_expired", re.I)
 # #6822: Ausdrueckliche Ablehnung des Refresh-Tokens (Wortlaute aus codex 0.177). Enger als
-# `_ANMELDUNG`: ein `unauthorized` kann voruebergehen, diese Ablehnung nicht.
-_REFRESH_ABGELEHNT = re.compile(r"refresh token (?:was already used|has expired|was revoked)|"
-                                r"could not be refreshed[^\n]{0,120}sign in again|"
-                                r"failed to refresh token[^\n]{0,80}\b401\b", re.I)
+# `_ANMELDUNG`: ein `unauthorized` oder ein Netzfehler kann voruebergehen, diese Ablehnung nicht.
+# 401 zaehlt nur als genannter Status, nie als Zahl irgendwo in der Zeile.
+_REFRESH_ABGELEHNT = re.compile(r"your refresh token (?:was already used|has expired|was revoked)|"
+                                r"could not be refreshed because you have since logged out or signed in to another|"
+                                r"failed to refresh token:? status(?:=|: ?| )401\b", re.I)
+_SCHON_BENUTZT = re.compile(r"your refresh token was already used", re.I)
+# So lange vor der Ablehnung darf ein anderer Lauf die Anmeldung erneuert haben (codex-Frist 300 s, reichlich).
+_RENNEN_S = 900
 # agy meldet Anmeldung und Zeitueberschreitung mit demselben Satz.
 _UNKLAR = re.compile(r"authentication failed", re.I)
 # Formen wie in cloud-api `wieder_ab` (#3128): "Resets in 42h15m28s", "reset after 9h15m42s",
@@ -175,9 +179,35 @@ def refresh_vermerken(weg: str, *texte: Optional[str]) -> bool:
     r = _ausgang_lesen(weg).get("refresh")
     jetzt = time.time()
     seit = r.get("seit") if isinstance(r, dict) else None
-    _ausgang_schreiben(weg, {"refresh": {"seit": seit or jetzt, "zuletzt": jetzt}})
+    _ausgang_schreiben(weg, {"refresh": {"seit": seit or jetzt, "zuletzt": jetzt, "schon_benutzt": any(
+        _SCHON_BENUTZT.search(t or "") for t in texte)}})
     logger.error("ki_wege: %s lehnt den Refresh-Token ab, neue Anmeldung noetig", weg)
     return True
+
+
+def anmeldung_belegt(weg: str) -> None:
+    """Ein Aufruf gelang, der selbst keinen Ausgang bucht (Abo-Bild): Die Anmeldung gilt. Ein leeres
+    Kontingent bleibt gebucht, denn ein Bild sagt darueber nichts."""
+    a = _ausgang_lesen(weg)
+    if a.get("art") == "nicht_angemeldet":
+        ausgang(weg, "ok")
+    elif a.get("refresh"):
+        _ausgang_schreiben(weg, {"refresh": None})
+
+
+def _verlorenes_rennen(weg: str, a: dict) -> bool:
+    """Meldete der letzte Aufruf „already used“, weil ein anderer Lauf kurz vorher erneuert hat? Nur
+    fragen, wenn der Zugriffstoken auf der Platte gilt. Andere Ablehnungen sind nie ein Rennen."""
+    r = a.get("refresh")
+    if not isinstance(r, dict) or not r.get("schon_benutzt"):
+        return False
+    stand = _anmeldung_mtime(weg)
+    try:
+        zuletzt = float(r.get("zuletzt") or 0)
+        return (stand is not None and abs(float(a.get("zeit") or 0) - zuletzt) < 5
+                and zuletzt - _RENNEN_S < stand)
+    except (TypeError, ValueError):
+        return False
 
 
 def refresh_abgelehnt(weg: str, ablauf: Optional[str]) -> Optional[str]:
@@ -281,7 +311,6 @@ def codex(cli_status: Callable[[str], dict]) -> dict:
     if grund == "not_readable_by_service" or auth.get("ok") is None:
         return _weg("fehler", grund="anmeldung_nicht_lesbar")
     if grund in ("expired", "refresh_abgelehnt") and auth.get("has_refresh_token"):
-        # Frisch gelesen: `auth` ist bis zu 5 min alt, ein gelungener Aufruf zaehlt sofort (#6822).
         seit = refresh_abgelehnt("codex", auth.get("access_token_expires_at"))
         if seit:
             return _weg("nicht_angemeldet", grund="refresh_abgelehnt", seit=seit)
@@ -544,6 +573,9 @@ def _mit_ausgang(weg: str, basis: dict) -> dict:
         # Eine Token-Erneuerung schreibt die Datei auch, das Kontingent bleibt leer.
         stand = _anmeldung_mtime(weg)
         if stand is not None and stand > time.time() - alter:
+            return aus
+        # Ohne `grund` gilt der Zugriffstoken auf der Platte noch (#6822).
+        if z == "angemeldet" and not basis.get("grund") and _verlorenes_rennen(weg, a):
             return aus
         return setzen(art, grund="letzter_aufruf")
     return aus

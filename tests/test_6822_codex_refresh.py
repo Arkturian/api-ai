@@ -2,8 +2,10 @@
 import asyncio
 import base64
 import json
+import os
 import subprocess
 import time
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -162,3 +164,105 @@ def test_auch_der_bildweg_vermerkt(codex, monkeypatch, aus):
     assert e.value.status_code == 502
     altern(7200)
     assert codex.weg()["grund"] == "refresh_abgelehnt"
+
+
+# --- Zweitpruefung ReviewCodex 31945 ---
+
+@pytest.mark.parametrize("text", [
+    "Failed to refresh token: connection timed out after 401 ms",
+    "Failed to refresh token status=503 request id 401",
+    "Session could not be refreshed due to a network error, please sign in again",
+    "Your access token could not be refreshed: network error. Please sign in again.",
+])
+def test_netzfehler_gilt_nicht_dauerhaft(codex, text):
+    """M1: 401 als Zeit oder Kennung und eine allgemeine Aufforderung sind keine Ablehnung."""
+    codex.err = text
+    codex.rufen()
+    if kw._ausgang_pfad("codex").exists():
+        altern(7200)
+    assert codex.weg()["grund"] == "access_token_abgelaufen"
+
+
+def test_verlorenes_rennen_ist_auch_sofort_gruen(codex):
+    """M2: Der Gewinner hat eben eine gueltige Datei geschrieben, der Verlierer meldet „already used“."""
+    codex.anmelden(86400)
+    assert codex.rufen().json()["detail"]["error"] == "cli_fehlt"      # der Aufruf selbst scheiterte
+    assert main._codex_auth_status()["ok"] is True
+    assert codex.weg()["zustand"] == "angemeldet"
+
+
+@pytest.mark.parametrize("text,alter", [
+    ("unexpected status 401 Unauthorized", 0),                          # gewoehnliches 401
+    (STDERR.replace("was already used", "was revoked"), 0),             # widerrufen: kein Rennen
+    (STDERR, 86400 * 3),                                                # Datei seit Tagen unveraendert: kein Rennen
+])
+def test_andere_ablehnung_bei_gueltigem_token_bleibt_eine_stunde_rot(codex, text, alter):
+    codex.anmelden(86400)
+    p = kw._anmeldung_mtime("codex")
+    os.utime(os.path.join(os.environ["CODEX_HOME"], "auth.json"), (p - alter, p - alter))
+    codex.err = text
+    codex.rufen()
+    assert codex.weg()["zustand"] == "nicht_angemeldet"
+
+
+def test_nur_thread_started_auf_stdout(codex):
+    """M3: rc 1, stdout nur thread.started, der Grund steht allein in stderr."""
+    codex.aus = json.dumps({"type": "thread.started", "thread_id": "x"})
+    r = codex.rufen()
+    assert r.status_code == 500 and r.json()["detail"]["error"] == "cli_fehlt"
+    altern(7200)
+    assert codex.weg()["grund"] == "refresh_abgelehnt"
+
+
+def test_nur_thread_started_ohne_ablehnung_bleibt_wie_bisher(codex):
+    codex.aus, codex.err = json.dumps({"type": "thread.started", "thread_id": "x"}), "segfault"
+    assert codex.rufen().json()["detail"] == "No response from Codex CLI"
+
+
+@pytest.mark.parametrize("vorher", ["bild", "text"])
+def test_gelungenes_bild_hebt_auf(codex, monkeypatch, vorher):
+    """M4: Auch ein Bild ueber dasselbe Abo belegt die Anmeldung."""
+    import io
+    from fastapi import HTTPException
+    from PIL import Image
+    from ai.clients import storage_client as sc
+
+    async def ablage(**kw_):
+        return SimpleNamespace(id=1, file_url="https://storage/1")
+    monkeypatch.setattr(sc, "save_file_and_record", ablage)
+    if vorher == "text":
+        codex.rufen()
+    else:
+        with pytest.raises(HTTPException):
+            asyncio.run(ci.generate_with_codex_imagegen("Apfel", "probe", None))
+    assert codex.weg()["grund"] in ("refresh_abgelehnt", "letzter_aufruf")
+    buf = io.BytesIO()
+    Image.new("RGB", (64, 64)).save(buf, format="PNG")
+
+    def malt(cmd, env, *a, **k):
+        ziel = Path(env["CODEX_HOME"]) / "generated_images" / "s" / "bild.png"
+        ziel.parent.mkdir(parents=True, exist_ok=True)
+        ziel.write_bytes(buf.getvalue())
+        return subprocess.CompletedProcess(cmd, 0, json.dumps({"type": "item.completed", "item": {
+            "type": "agent_message", "text": json.dumps({"path": str(ziel)})}}), "")
+    monkeypatch.setattr(t, "_run_cli_with_pgid", malt)
+    asyncio.run(ci.generate_with_codex_imagegen("Apfel", "probe", None))
+    assert codex.weg()["zustand"] in ("angemeldet", "ok")
+    assert "refresh" not in json.loads(kw._ausgang_pfad("codex").read_text())
+
+
+def test_bild_hebt_ein_leeres_kontingent_nicht_auf(codex):
+    kw.ausgang("codex", "kontingent", None)
+    kw.anmeldung_belegt("codex")
+    assert kw.gesperrt("codex")[0] is True
+
+
+def test_anmeldung_ist_trotz_cli_cache_frisch(monkeypatch):
+    """Der CLI-Start ist 5 min gemerkt, der Stand der Anmeldung nicht: Sonst waere eine neue so lange rot."""
+    main._cli_status_cache.clear()
+    staende = [{"ok": False, "reason": "expired"}, {"ok": True}]
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 0, "codex-cli 0.177.4", ""))
+    monkeypatch.setattr(main, "_codex_auth_status", lambda: staende.pop(0))
+    assert main._cli_status("codex")["auth"]["ok"] is False
+    assert main._cli_status("codex")["auth"]["ok"] is True
+    main._cli_status_cache.clear()

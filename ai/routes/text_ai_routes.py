@@ -118,9 +118,9 @@ def _weg_ok(weg: str) -> None:
     ki_wege.ausgang(weg, "ok")
 
 
-def _codex_refresh_vermerken(*texte: Optional[str]) -> None:
+def _codex_refresh_vermerken(*texte: Optional[str]) -> bool:
     from ai.services import ki_wege
-    ki_wege.refresh_vermerken("codex", *texte)
+    return ki_wege.refresh_vermerken("codex", *texte)
 
 
 def _cli_nicht_installiert(weg: str, text: str) -> HTTPException:
@@ -2403,6 +2403,9 @@ async def _chatgpt_einmal(
                 _codex_refresh_vermerken(result.stderr, upstream_error)
                 raise _cli_fehler("codex", 502, f"Codex CLI upstream error: {upstream_error}")
             logger.error(f"No agent_message found in Codex output: {raw_output[:500]}")
+            if result.returncode != 0 and _codex_refresh_vermerken(result.stderr):
+                # #6822: stdout traegt nur thread.started, der Grund steht allein in stderr.
+                raise _cli_fehler("codex", 500, f"Codex CLI error: {result.stderr}")
             raise HTTPException(status_code=500, detail="No response from Codex CLI")
 
         # Track usage
