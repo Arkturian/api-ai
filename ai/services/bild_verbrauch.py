@@ -90,9 +90,13 @@ def aufrufer(authorization: Optional[str], x_agent_name: Optional[str]) -> Tuple
 def buchen(*, agent: str, quelle: str, art: str = "bild", anzahl: int = 1,
            model: Optional[str], routed_via: Optional[str], kosten_usd: Optional[float],
            storage_id=None, request_id: Optional[str] = None,
-           jetzt: Optional[float] = None) -> None:
+           jetzt: Optional[float] = None, mandant: Optional[str] = None,
+           credits: Optional[float] = None) -> None:
     """Eine Erzeugung festhalten. Ein Fehler hier darf nie den Aufruf
-    treffen: das Bild ist schon erzeugt und bezahlt."""
+    treffen: das Bild ist schon erzeugt und bezahlt.
+
+    #6925: `mandant` und `credits` aus der Auftragsakte, wenn erst eine spaetere
+    Statusabfrage bucht (Flow-Video): Die traegt keinen geprueften Mandanten."""
     try:
         t = jetzt if jetzt is not None else time.time()
         abo = routed_via == "subscription"
@@ -115,16 +119,14 @@ def buchen(*, agent: str, quelle: str, art: str = "bild", anzahl: int = 1,
     except Exception as e:
         logger.warning("Bildverbrauch nicht gebucht: %s", type(e).__name__)
     _kostenbuch(agent=agent, art=art, anzahl=anzahl, model=model, routed_via=routed_via,
-                kosten_usd=kosten_usd)
+                kosten_usd=kosten_usd, mandant=mandant, credits=credits)
 
 
-#: Flow-Credits je Erzeugung (Stand 14.11.2026, Baustein Bild/Video); Bilder kosten keine.
-_FLOW_CREDITS = {"veo-3.1-fast": 10, "veo-3.1-quality": 100, "veo-3.1-lite": 5}
 #: CapSolver je Flow-Erzeugung, ungefaehr (Baustein Bild/Video: rund 0,3 Cent).
 CAPSOLVER_USD_JE_ERZEUGUNG = 0.003
 
 
-def _kostenbuch(*, agent, art, anzahl, model, routed_via, kosten_usd) -> None:
+def _kostenbuch(*, agent, art, anzahl, model, routed_via, kosten_usd, mandant=None, credits=None) -> None:
     """#4127: dieselbe Erzeugung ins Kostenbuch, nach Topf getrennt."""
     from ai.services import kostenbuch as _kb
     wer = agent if agent and agent != UNBEKANNT else None
@@ -133,9 +135,9 @@ def _kostenbuch(*, agent, art, anzahl, model, routed_via, kosten_usd) -> None:
         _kb.buchen(anbieter="codex", art="abo", modell=model, anzahl=n, aufrufer=wer)
     elif routed_via == "google-flow":
         _kb.buchen(anbieter="google_flow", art="abo", modell=model, anzahl=n, aufrufer=wer,
-                   credits=_FLOW_CREDITS.get(str(model), 0) * n)
+                   credits=credits or 0, mandant=mandant)            # Bilder kosten keine Credits
         _kb.buchen(anbieter="capsolver", art="geld", modell="captcha", anzahl=n, aufrufer=wer,
-                   usd=CAPSOLVER_USD_JE_ERZEUGUNG * n, genauigkeit="geschaetzt")
+                   usd=CAPSOLVER_USD_JE_ERZEUGUNG * n, genauigkeit="geschaetzt", mandant=mandant)
     elif str(model or "").startswith("gpt-image"):
         # Nur OpenAI hier: MiniMax bucht sein Zaehler selbst (sonst doppelt).
         _kb.buchen(anbieter="openai_bild", art="geld", modell=model, anzahl=n, aufrufer=wer,

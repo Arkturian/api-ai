@@ -558,7 +558,8 @@ async def _abschliessen(job_id: str, job: Dict[str, Any], *, sichern: bool,
                       art="video", anzahl=len(_clips(job)),
                       model=((job.get("request") or {}).get("model")) or akte.get("model"),
                       routed_via="google-flow", kosten_usd=None,
-                      storage_id=ids[0] if len(ids) == 1 else (ids or None), request_id=job_id)
+                      storage_id=ids[0] if len(ids) == 1 else (ids or None), request_id=job_id,
+                      mandant=akte.get("mandant"), credits=akte.get("estimated_credits"))
             akte["gebucht"] = True
         _schreiben(job_id, akte)
     return {"gesichert": gesichert, "links_ausstehend": offen}

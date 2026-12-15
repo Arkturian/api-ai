@@ -133,12 +133,14 @@ def test_stt_ohne_eigene_dauer_nimmt_die_des_anbieters(client, whisper, monkeypa
 
 def test_bild_toepfe_getrennt(ablage):
     bv.buchen(agent="DaVinci", quelle="jwt", art="video", model="veo-3.1-fast", routed_via="google-flow",
-              kosten_usd=0.0)
+              kosten_usd=0.0, credits=5, mandant="edera")
     bv.buchen(agent="3DTischler", quelle="jwt", model="codex-imagegen", routed_via="subscription", kosten_usd=None)
     bv.buchen(agent="Design", quelle="jwt", model="gpt-image-2.6-sunburst", routed_via="api", kosten_usd=0.08)
     bv.buchen(agent="Design", quelle="jwt", model="minimax-image-01", routed_via="api", kosten_usd=0.01)
     z = {(x["anbieter"], x["art"]): x for x in _buch(ablage)}
-    assert z[("google_flow", "abo")]["credits"] == 10 and z[("google_flow", "abo")]["aufrufer"] == "DaVinci"
+    assert z[("google_flow", "abo")]["tenant"] == z[("capsolver", "geld")]["tenant"] == "edera"      # #6925: aus der Akte
+    assert z[("codex", "abo")]["tenant"] is None
+    assert z[("google_flow", "abo")]["credits"] == 5 and z[("google_flow", "abo")]["aufrufer"] == "DaVinci"
     assert z[("capsolver", "geld")]["usd"] == 0.003 and z[("capsolver", "geld")]["genauigkeit"] == "geschaetzt"
     assert z[("codex", "abo")]["usd"] == 0
     assert z[("openai_bild", "geld")]["usd"] == 0.08
@@ -291,8 +293,10 @@ def test_kosten_jwt_ohne_recht_und_kein_admin_403(client, daten, monkeypatch):
     async def profil(a):
         return {"agentos_role": "user"}
     monkeypatch.setattr(vr, "_profil", profil)
-    r = client.get("/ai/kosten", headers={"Authorization": "Bearer x"})
-    assert r.status_code == 403 and r.json()["detail"]["required"] == "ai:kosten:lesen"
+    for q in ("", "?gruppe=mandant", "?mandant=user-a"):
+        r = client.get("/ai/kosten" + q, headers={"Authorization": "Bearer x"})
+        assert r.status_code == 403
+    assert r.json()["detail"]["required"] == "ai:kosten:lesen"
 
 
 def test_kosten_admin_mensch(client, daten, monkeypatch):
@@ -317,3 +321,61 @@ def test_kosten_mit_tagesreihe_ueber_http(client, daten):
 def test_kosten_ungueltige_gruppe_422(client, daten):
     r = client.get("/ai/kosten?gruppe=modell", headers={"X-API-KEY": SCHLUESSEL})
     assert r.status_code == 422
+
+
+# --- #6925: je Mandant -----------------------------------------------------------------
+
+@pytest.fixture
+def mandanten(daten, ablage):
+    """Zwei Privatkunden, eine Buchung ohne Mandant, dazu Aufrufe im Protokoll und ein Monatszaehler aus `daten`."""
+    def z(tenant, usd, art="geld", anbieter="openai_tts", **k):
+        return {"pfad": "/ai/tts/sprechen", "aufrufer": "Agent", "quelle": "jwt", "anbieter": anbieter, "art": art,
+                "usd": usd, "tenant": tenant, **k}
+    _schreiben(ablage / "kostenbuch" / "2026-11-25.jsonl", [
+        z("user-a", 0.10), z("user-a", 0.20), z("user-b", 0.40), z(None, 0.30), z("", 0.0),
+        z("user-a", 0.0, "abo", "codex", tokens_ein=10, gegenwert_usd=0.7), z("user-b", 9.0, "kunde_geld", "openai_kunde")])
+
+
+T25 = date(2026, 11, 25)
+
+
+def test_je_mandant_getrennt_und_ohne_mandant_als_null(mandanten):
+    b = kb.bericht(T25, T25, "mandant")
+    z = _z(b, "mandant")
+    assert z[("user-a", "openai_tts", "geld")]["betrag"] == 0.3 and z[("user-a", "openai_tts", "geld")]["buchungen"] == 2
+    assert z[("user-b", "openai_tts", "geld")]["betrag"] == 0.4
+    assert z[(None, "openai_tts", "geld")]["betrag"] == 0.3 and z[(None, "openai_tts", "geld")]["buchungen"] == 2
+    assert z[("user-a", "codex", "abo")]["gegenwert_usd"] == 0.7 and "betrag" not in z[("user-a", "codex", "abo")]
+    assert z[("user-b", "openai_kunde", "kunde_geld")]["zahlt"] == "kunde"
+    assert b["summe"]["betrag"] == 1.0 and b["aufrufe"] == []
+    l = {x["art"]: x for x in b["luecken"]}["ohne_mandant"]
+    assert l["betrag"] == 0.3 and l["anteil_betrag"] == 0.3
+
+
+def test_filter_auf_einen_mandanten(mandanten):
+    """Zeilen, Toepfe und Summe nur von ihm. Was die ganze Instanz betrifft, faellt weg."""
+    for gruppe in kb.GRUPPEN:
+        b = kb.bericht(T25, T25, gruppe, mandant=" user-a ")
+        assert b["mandant"] == "user-a" and b["summe"]["betrag"] == 0.3
+        assert b["toepfe"][0]["betrag"] == 0.3 and b["aufrufe"] == [] and b["monatszaehler"] == []
+        assert sum(x.get("betrag", 0) for x in b["zeilen"]) == pytest.approx(0.3)
+    assert kb.bericht(T25, T25, "mandant", mandant="user-")["zeilen"] == []          # kein Teiltreffer
+    ohne = kb.bericht(T25, T25, "weg")
+    assert ohne["mandant"] is None and ohne["summe"]["betrag"] == 1.0 and ohne["monatszaehler"] and ohne["aufrufe"]
+    assert "ohne_mandant" not in {x["art"] for x in ohne["luecken"]}
+
+
+def test_je_mandant_mit_stundenreihe(mandanten, ablage):
+    _schreiben(ablage / "kostenbuch" / "2026-11-25.jsonl", [
+        {"ts": "2026-11-25T10:05:00+01:00", "anbieter": "openai_tts", "art": "geld", "usd": 0.1, "tenant": "user-a"}])
+    z = kb.bericht(T25, T25, "mandant", "stunde")["zeilen"][0]
+    assert z["reihe"][0]["stunde"] == "2026-11-25T09:00:00Z" and z["reihe"][0]["betrag"] == 0.1
+
+
+def test_je_mandant_ueber_http(client, mandanten, monkeypatch):
+    q = "/ai/kosten?von=2026-11-25&bis=2026-11-25&gruppe=mandant"
+    assert client.get(q).status_code == 401
+    r = client.get(q, headers={"X-API-KEY": SCHLUESSEL})
+    assert r.status_code == 200 and {x["mandant"] for x in r.json()["zeilen"]} == {"user-a", "user-b", None}
+    r = client.get(q + "&mandant=user-b", headers={"X-API-KEY": SCHLUESSEL})
+    assert {x["mandant"] for x in r.json()["zeilen"]} == {"user-b"} and r.json()["summe"]["betrag"] == 0.4

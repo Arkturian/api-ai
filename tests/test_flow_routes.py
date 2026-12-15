@@ -132,6 +132,22 @@ def test_status_sichert_und_bucht_genau_einmal(up, client):
     assert len(z) == 1 and z[0]["art"] == "video" and z[0]["routed_via"] == "google-flow"
 
 
+def test_6925_spaete_buchung_traegt_den_mandanten_des_auftrags(up, client, monkeypatch, tmp_path):
+    """Gebucht wird erst bei der Statusabfrage, und die kennt keinen Mandanten."""
+    from ai.services import aufruf
+    monkeypatch.setenv("KOSTENBUCH_DIR", str(tmp_path / "kb"))
+    marke = aufruf.KONTEXT.set({"tenant": "edera"})
+    try:
+        r = asyncio.run(fr.flow_video(fr.FlowVideoRequest(prompt="x", model="omni-flash-1.2", duration=6,
+                                                          confirm_api_billing=True), None, "EDERA"))
+    finally:
+        aufruf.KONTEXT.reset(marke)
+    _fertig(up)
+    client.get(f"/ai/genvideo/flow/status/{r['job_id']}")
+    z = [json.loads(x) for p in (tmp_path / "kb").glob("*.jsonl") for x in p.read_text().splitlines()]
+    assert {(x["anbieter"], x["tenant"], x["credits"]) for x in z} == {("google_flow", "edera", 18), ("capsolver", "edera", 0)}
+
+
 def test_fehlender_link_wird_spaeter_gesichert(up, client):
     client.post("/ai/genvideo/flow", json={"prompt": "x", "confirm_api_billing": True})
     jid = up.job["jobid"]
