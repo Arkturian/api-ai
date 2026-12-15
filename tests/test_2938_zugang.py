@@ -71,7 +71,7 @@ def test_konten_nur_angemeldet(c, pfad):
 def test_flow_startbild_ohne_dienstschluessel():
     import inspect
     from ai.routes import flow_routes as fr
-    quelle = inspect.getsource(fr._bild_hochladen)
+    quelle = inspect.getsource(fr._quelle_laden)
     assert "mit_schluessel=False" in quelle and "mit_schluessel=True" not in quelle
 
 
