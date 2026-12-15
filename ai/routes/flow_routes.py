@@ -319,6 +319,26 @@ async def _asset_adresse(media_id: str) -> Optional[str]:
     return antwort.get("url") or None
 
 
+_BILD_ENDUNG = {"image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp"}
+
+
+def _bild_typ(buf: bytes, mime: str) -> str:
+    """Bildtyp aus den ersten Bytes; ohne bekannte Kennung gilt der gemeldete Typ (#6805)."""
+    if buf[:3] == b"\xff\xd8\xff":
+        return "image/jpeg"
+    if buf[:8] == b"\x89PNG\r\n\x1a\n":
+        return "image/png"
+    if buf[:4] == b"RIFF" and buf[8:12] == b"WEBP":
+        return "image/webp"
+    return mime
+
+
+def _name_passend(name: str, mime: str) -> str:
+    """Endung passend zum Bildtyp; andere Typen (Video) behalten den Namen."""
+    endung = _BILD_ENDUNG.get(mime)
+    return os.path.splitext(name)[0] + endung if endung else name
+
+
 async def _datei_sichern(url: Optional[str], inhalt: Optional[bytes], mime: str,
                          collection_id: Optional[str], link_id: Optional[str], name: str,
                          privat: bool = False, grant_scope: Optional[str] = None,
@@ -356,6 +376,8 @@ async def _datei_sichern(url: Optional[str], inhalt: Optional[bytes], mime: str,
                     if not frisch:
                         raise
                     buf, mime = await _laden(c, frisch, mime, grenze)
+            mime = _bild_typ(bytes(buf[:12]), mime)
+            name = _name_passend(name, mime)
             daten = {"is_public": "false" if privat else "true", "analyze": "false", "ai_mode": "none",
                      "reuse_existing": "false"}
             if privat:

@@ -530,3 +530,48 @@ def test_6724_ohne_bytes_502_statt_200_ohne_adresse(f403, client, caplog):
     assert d["save_status"] == 403 and d["save_host"] == "lh3.example"
     assert f403.uploads == 0
     assert "geheim" not in caplog.text and "geheim" not in r.text
+
+
+# --- #6805: Dateiendung und Typ folgen dem Inhalt ---
+
+JPEG, PNG = b"\xff\xd8\xff\xe0rest", b"\x89PNG\r\n\x1a\nrest"
+WEBP = b"RIFF\x10\x00\x00\x00WEBPrest"
+
+
+def _bild_upload(monkeypatch, up, client, inhalt, kopf=None):
+    """Ein Bild ueber die Route erzeugen; gibt den Kopf des Datei-Teils beim Storage zurueck."""
+    import base64
+    teile = []
+
+    def h(req):
+        u = str(req.url)
+        if u.endswith("/images"):
+            bild = {"mediaGenerationId": "g1", "seed": 5}
+            bild.update({"fifeUrl": "https://img.example/a"} if kopf
+                        else {"encodedImage": base64.b64encode(inhalt).decode()})
+            return httpx.Response(200, json={"jobId": "j", "media": [{"image": {"generatedImage": bild}}]})
+        if u.startswith("https://img.example/"):
+            return httpx.Response(200, content=inhalt, headers={"content-type": kopf})
+        teile.append(req.content.split(b'name="file"')[1].split(b"\r\n\r\n")[0].decode())
+        return httpx.Response(200, json={"id": 9})
+    monkeypatch.setattr(fr, "_client", lambda timeout=60.0: httpx.AsyncClient(transport=httpx.MockTransport(h)))
+    r = client.post("/ai/genimage/flow", json={"prompt": "Haus", "confirm_api_billing": True})
+    assert r.status_code == 200, r.text
+    return teile[0]
+
+
+@pytest.mark.parametrize("inhalt,kopf,endung,typ", [
+    (JPEG, "image/jpeg", ".jpg", "image/jpeg"),
+    (JPEG, "application/octet-stream", ".jpg", "image/jpeg"),
+    (JPEG, None, ".jpg", "image/jpeg"),
+    (WEBP, "image/webp", ".webp", "image/webp"),
+    (PNG, "image/png", ".png", "image/png"),
+])
+def test_6805_endung_und_typ_folgen_dem_inhalt(monkeypatch, bup, client, inhalt, kopf, endung, typ):
+    teil = _bild_upload(monkeypatch, bup, client, inhalt, kopf)
+    assert f'{endung}"' in teil and f"Content-Type: {typ}" in teil, teil
+
+
+def test_6805_video_und_unbekanntes_behalten_den_namen():
+    assert fr._name_passend("flow_0_1.mp4", fr._bild_typ(b"\x00\x00\x00\x18ftypmp42", "video/mp4")) == "flow_0_1.mp4"
+    assert fr._name_passend("flow_nano-banana-2.1_0.png", "application/octet-stream") == "flow_nano-banana-2.1_0.png"
