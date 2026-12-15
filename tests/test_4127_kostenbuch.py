@@ -355,9 +355,9 @@ def test_je_mandant_getrennt_und_ohne_mandant_als_null(mandanten):
 def test_filter_auf_einen_mandanten(mandanten):
     """Zeilen, Toepfe und Summe nur von ihm. Was die ganze Instanz betrifft, faellt weg."""
     for gruppe in kb.GRUPPEN:
-        b = kb.bericht(T25, T25, gruppe, mandant=" user-a ")
+        b = kb.bericht(T25, T25, gruppe, mandant="user-a")
         assert b["mandant"] == "user-a" and b["summe"]["betrag"] == 0.3
-        assert b["toepfe"][0]["betrag"] == 0.3 and b["aufrufe"] == [] and b["monatszaehler"] == []
+        assert b["toepfe"] == [{"anbieter": "openai_tts", "betrag": 0.3, "waehrung": "USD"}] and b["aufrufe"] == [] and b["monatszaehler"] == []
         assert sum(x.get("betrag", 0) for x in b["zeilen"]) == pytest.approx(0.3)
     assert kb.bericht(T25, T25, "mandant", mandant="user-")["zeilen"] == []          # kein Teiltreffer
     ohne = kb.bericht(T25, T25, "weg")
@@ -377,5 +377,43 @@ def test_je_mandant_ueber_http(client, mandanten, monkeypatch):
     assert client.get(q).status_code == 401
     r = client.get(q, headers={"X-API-KEY": SCHLUESSEL})
     assert r.status_code == 200 and {x["mandant"] for x in r.json()["zeilen"]} == {"user-a", "user-b", None}
+    for leer in ("&mandant=", "&mandant=%20%20", "&mandant=user-a&mandant=", "&mandant=user-a&mandant=user-b",
+                 "&mandant=%20user-a", "&mandant=User-A", "&mandant=user-a%0A"):
+        r = client.get(q + leer, headers={"X-API-KEY": SCHLUESSEL})
+        assert r.status_code == 422 and "user-b" not in r.text, leer          # ReviewCodex 33035: gab alles heraus
     r = client.get(q + "&mandant=user-b", headers={"X-API-KEY": SCHLUESSEL})
     assert {x["mandant"] for x in r.json()["zeilen"]} == {"user-b"} and r.json()["summe"]["betrag"] == 0.4
+
+
+@pytest.mark.parametrize("gruppe", kb.GRUPPEN)
+def test_filter_haengt_nicht_von_fremden_daten_ab(mandanten, ablage, monkeypatch, gruppe):
+    """ReviewCodex 33035/M2: Deckel der Instanz und der erste Tag fremder Dateien standen in der Antwort an A."""
+    monkeypatch.setenv("JEV_DAILY_MAX_USD", "1234.5")
+    _schreiben(ablage / "kostenbuch" / "2026-11-24.jsonl", [
+        {"anbieter": "typesafe_jev", "art": "geld", "usd": 0.5, "tenant": "user-a", "pfad": "/ai/jev"}])
+
+    def antwort():
+        b = kb.bericht(date(2026, 11, 10), T25, gruppe, "tag", mandant="user-a")
+        return {k: v for k, v in b.items() if k not in ("stand", "erfasst_bis_utc")}
+    vorher = antwort()
+    assert "1234.5" not in json.dumps(vorher) and vorher["kostenbuch_seit"] is None
+    assert vorher["summe"]["betrag"] == 0.8
+    fremd = {"anbieter": "openai_tts", "art": "geld", "usd": 7, "tenant": "user-b", "ts": "2026-11-14T10:00:00+01:00"}
+    _schreiben(ablage / "kostenbuch" / "2026-11-14.jsonl", [fremd, {**fremd, "tenant": None}])
+    _schreiben(ablage / "aufrufer" / "2026-11-12.jsonl", [{"pfad": "/ai/jev", "caller": "B", "status": 200}])
+    (ablage / "openai_usage_2026-11.json").write_text(json.dumps({"total_cost_usd": 99}))
+    assert antwort() == vorher
+    assert kb.bericht(T25, T25, gruppe)["kostenbuch_seit"] == "2026-11-14"     # ohne Filter wie bisher
+
+
+def test_spaete_buchung_ohne_mandant_bleibt_ohne(ablage):
+    """ReviewCodex 33035/M3: Wer den Stand abfragt, bekam die Kosten eines Auftrags ohne Mandanten."""
+    from ai.services import aufruf
+    marke = aufruf.KONTEXT.set({"tenant": "user-b", "quelle": "jwt", "aufrufer": "B"})
+    try:
+        for m in ({"mandant": None}, {"mandant": "user-a"}, {}):
+            bv.buchen(agent="X", quelle="jwt", art="video", model="omni-flash-1.2", routed_via="google-flow",
+                      kosten_usd=None, credits=3, **m)
+    finally:
+        aufruf.KONTEXT.reset(marke)
+    assert [x["tenant"] for x in _buch(ablage)] == [None, None, "user-a", "user-a", "user-b", "user-b"]

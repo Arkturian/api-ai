@@ -132,20 +132,30 @@ def test_status_sichert_und_bucht_genau_einmal(up, client):
     assert len(z) == 1 and z[0]["art"] == "video" and z[0]["routed_via"] == "google-flow"
 
 
-def test_6925_spaete_buchung_traegt_den_mandanten_des_auftrags(up, client, monkeypatch, tmp_path):
+@pytest.mark.parametrize("auftrag,altakte,erwartet", [("edera", False, "edera"), (None, False, None), ("edera", True, None)])
+def test_6925_spaete_buchung_traegt_den_mandanten_des_auftrags(up, client, monkeypatch, tmp_path, auftrag, altakte,
+                                                               erwartet):
     """Gebucht wird erst bei der Statusabfrage, und die kennt keinen Mandanten."""
     from ai.services import aufruf
     monkeypatch.setenv("KOSTENBUCH_DIR", str(tmp_path / "kb"))
-    marke = aufruf.KONTEXT.set({"tenant": "edera"})
+    marke = aufruf.KONTEXT.set({"tenant": auftrag})
     try:
         r = asyncio.run(fr.flow_video(fr.FlowVideoRequest(prompt="x", model="omni-flash-1.2", duration=6,
                                                           confirm_api_billing=True), None, "EDERA"))
     finally:
         aufruf.KONTEXT.reset(marke)
     _fertig(up)
-    client.get(f"/ai/genvideo/flow/status/{r['job_id']}")
+    if altakte:                                              # vor #4132 ohne das Feld
+        akte = fr._lesen(r["job_id"])
+        del akte["mandant"]
+        fr._schreiben(r["job_id"], akte)
+    marke = aufruf.KONTEXT.set({"tenant": "user-b"})         # ein anderer fragt den Stand ab
+    try:
+        asyncio.run(fr.flow_status(r["job_id"]))
+    finally:
+        aufruf.KONTEXT.reset(marke)
     z = [json.loads(x) for p in (tmp_path / "kb").glob("*.jsonl") for x in p.read_text().splitlines()]
-    assert {(x["anbieter"], x["tenant"], x["credits"]) for x in z} == {("google_flow", "edera", 18), ("capsolver", "edera", 0)}
+    assert {(x["anbieter"], x["tenant"], x["credits"]) for x in z} == {("google_flow", erwartet, 18), ("capsolver", erwartet, 0)}
 
 
 def test_fehlender_link_wird_spaeter_gesichert(up, client):

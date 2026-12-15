@@ -11,7 +11,7 @@ import logging
 import os
 import time
 from datetime import datetime, timezone
-from typing import Optional
+from typing import List, Optional
 
 import httpx
 from fastapi import APIRouter, Header, HTTPException, Query
@@ -147,8 +147,8 @@ async def kosten(von: Optional[str] = Query(default=None, description="JJJJ-MM-T
                  takt: Optional[str] = Query(default=None, description="tag: Tagesreihe je Zeile; stunde: Stundenreihe (UTC)"),
                  anbieter: Optional[str] = Query(default=None, max_length=40,
                                                  description="nur Buchungen dieses Anbieters, z. B. agy (#5143)"),
-                 mandant: Optional[str] = Query(default=None, max_length=80,
-                                                description="nur Buchungen dieses Mandanten (#6925)"),
+                 mandant: Optional[List[str]] = Query(default=None,
+                                                      description="nur Buchungen dieses einen Mandanten (#6925)"),
                  authorization: Optional[str] = Header(default=None),
                  x_api_key: Optional[str] = Header(default=None, alias="X-API-KEY")):
     """#4127: Kosten und Kontingent der KI-Dienste dieser Instanz.
@@ -167,10 +167,14 @@ async def kosten(von: Optional[str] = Query(default=None, description="JJJJ-MM-T
     from ai.services import kostenbuch as kb
     wer = await _darf_kosten_lesen(authorization, x_api_key)
     heute = datetime.now(kb.WIEN).date()
+    # Nur weggelassen heisst ungefiltert. Leer oder mehrfach gab sonst die Kosten aller Mandanten heraus.
+    if mandant is not None and len(mandant) != 1:
+        raise HTTPException(status_code=422, detail={"error": "ungueltig", "grund": "mandant genau einmal angeben"})
     t_bis = _tag(bis, "bis") if bis else heute
     t_von = _tag(von, "von") if von else t_bis - timedelta(days=6)
     try:
-        res = await asyncio.to_thread(kb.bericht, t_von, t_bis, gruppe, takt, anbieter, mandant)
+        res = await asyncio.to_thread(kb.bericht, t_von, t_bis, gruppe, takt, anbieter,
+                                      mandant[0] if mandant else None)
     except ValueError as e:
         raise HTTPException(status_code=422, detail={"error": "ungueltig", "grund": str(e)})
     logger.info("kosten: gelesen von=%s bis=%s gruppe=%s durch=%s", t_von, t_bis, gruppe, wer[:64])

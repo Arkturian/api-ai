@@ -27,6 +27,8 @@ from pathlib import Path
 from typing import Iterable, Optional, Tuple
 from zoneinfo import ZoneInfo
 
+from ai.services import kostenbuch as _kb
+
 logger = logging.getLogger(__name__)
 
 WIEN = ZoneInfo("Europe/Vienna")
@@ -90,13 +92,14 @@ def aufrufer(authorization: Optional[str], x_agent_name: Optional[str]) -> Tuple
 def buchen(*, agent: str, quelle: str, art: str = "bild", anzahl: int = 1,
            model: Optional[str], routed_via: Optional[str], kosten_usd: Optional[float],
            storage_id=None, request_id: Optional[str] = None,
-           jetzt: Optional[float] = None, mandant: Optional[str] = None,
+           jetzt: Optional[float] = None, mandant=_kb.AUS_KONTEXT,
            credits: Optional[float] = None) -> None:
     """Eine Erzeugung festhalten. Ein Fehler hier darf nie den Aufruf
     treffen: das Bild ist schon erzeugt und bezahlt.
 
     #6925: `mandant` und `credits` aus der Auftragsakte, wenn erst eine spaetere
-    Statusabfrage bucht (Flow-Video): Die traegt keinen geprueften Mandanten."""
+    Statusabfrage bucht (Flow-Video). `mandant=None` heisst dort unbekannt und
+    bleibt es: Wer den Stand abfragt, muss nicht der Auftraggeber sein."""
     try:
         t = jetzt if jetzt is not None else time.time()
         abo = routed_via == "subscription"
@@ -126,9 +129,8 @@ def buchen(*, agent: str, quelle: str, art: str = "bild", anzahl: int = 1,
 CAPSOLVER_USD_JE_ERZEUGUNG = 0.003
 
 
-def _kostenbuch(*, agent, art, anzahl, model, routed_via, kosten_usd, mandant=None, credits=None) -> None:
+def _kostenbuch(*, agent, art, anzahl, model, routed_via, kosten_usd, mandant=_kb.AUS_KONTEXT, credits=None) -> None:
     """#4127: dieselbe Erzeugung ins Kostenbuch, nach Topf getrennt."""
-    from ai.services import kostenbuch as _kb
     wer = agent if agent and agent != UNBEKANNT else None
     n = int(anzahl or 1)
     if routed_via == "subscription":
