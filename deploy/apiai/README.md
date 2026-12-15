@@ -1,5 +1,7 @@
 # api-ai als Dienstbenutzer `apiai` (#2937, Beitrag 6150)
 
+Kundeninstanzen stellt `dienstbenutzer.py` um (#6832, siehe `TENANT.md`). Der Rest hier beschreibt den Kern.
+
 Diese Dateien werden erst beim Cutover installiert, root-eigen:
 
 | Datei | Ziel | Rechte |

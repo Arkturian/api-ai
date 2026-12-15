@@ -82,6 +82,10 @@ _MONATE = {m: i for i, m in enumerate(("jan", "feb", "mar", "apr", "may", "jun",
                                        "sep", "oct", "nov", "dec"), start=1)}
 
 
+def ist_refresh_ablehnung(text: Optional[str]) -> bool:
+    return bool(_REFRESH_ABGELEHNT.search(text or ""))
+
+
 def einordnen(text: str) -> Optional[tuple]:
     """(Fehlercode, Zustand fuer /ai/wege) oder None, wenn es keins von beiden ist."""
     t = text or ""
@@ -316,6 +320,13 @@ def codex(cli_status: Callable[[str], dict]) -> dict:
     if auth.get("ok") is True:
         return _weg("angemeldet")
     grund = auth.get("reason")
+    if auth.get("konto_modus"):
+        # Kontowahl (#3165): Sie misst die Anmeldung selbst, auch ohne Aufruf (#6832). Ein `unauthorized`
+        # ohne ausdrueckliche Ablehnung des Refresh-Tokens bleibt unten ein `fehler`, es kann voruebergehen.
+        if auth.get("refresh_abgelehnt_seit"):
+            return _weg("nicht_angemeldet", grund="refresh_abgelehnt", seit=auth["refresh_abgelehnt_seit"])
+        if grund == "logged_out":
+            return _weg("nicht_angemeldet", grund="absent")
     if grund == "not_readable_by_service" or auth.get("ok") is None:
         return _weg("fehler", grund="anmeldung_nicht_lesbar")
     if grund in ("expired", "refresh_abgelehnt") and auth.get("has_refresh_token"):
