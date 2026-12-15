@@ -38,13 +38,16 @@ WIEN = ZoneInfo("Europe/Vienna")
 EUR_USD = 1.05          # wie die Zaehler (EUR_USD_RATE)
 ARTEN = ("geld", "abo", "guthaben", "kunde_geld")   # kunde_geld: Schluessel des Kunden (#4135), nie in der Summe
 GENAUIGKEITEN = ("gezaehlt", "geschaetzt")
-GRUPPEN = ("weg", "aufrufer", "anbieter", "tag", "aufrufer_modell")
+GRUPPEN = ("weg", "aufrufer", "anbieter", "tag", "aufrufer_modell", "mandant")
 TAKTE = ("tag", "stunde")
 _SCHREIB_PUFFER_S = 2
 MAX_TAGE = 400
 
 # Pfad und Aufrufer des laufenden Aufrufs; gesetzt von main._aufrufer_protokoll.
-from ai.services.aufruf import KONTEXT  # noqa: E402  (gemeinsam mit #4132)
+from ai.services.aufruf import KONTEXT, _MANDANT_RE  # noqa: E402  (gemeinsam mit #4132)
+
+#: Vorgabe fuer `mandant` beim Buchen: der gepruefte Mandant des laufenden Aufrufs. None heisst dagegen unbekannt.
+AUS_KONTEXT = object()
 
 
 def verzeichnis() -> Path:
@@ -70,13 +73,16 @@ def buchen(*, anbieter: str, art: str, modell: Optional[str] = None, anzahl: int
            credits: float = 0.0, usd: float = 0.0, gegenwert_usd: float = 0.0,
            genauigkeit: str = "gezaehlt", aufrufer: Optional[str] = None,
            pfad: Optional[str] = None, jetzt: Optional[datetime] = None,
-           ergebnis: Optional[str] = None, vorab: bool = False, konto: Optional[str] = None) -> None:
+           ergebnis: Optional[str] = None, vorab: bool = False, konto: Optional[str] = None,
+           mandant=AUS_KONTEXT) -> None:
     """Eine Zeile ins Kostenbuch. Aufrufer und Pfad kommen aus dem Kontext des
     laufenden Aufrufs, sofern nicht ausdruecklich genannt.
 
     #5143: `ergebnis` (ok | kontingent | fehler | ... ; fehlt = ok), `vorab` (abgewiesen ohne
     Anbieteraufruf) und `konto` nur, wenn genannt. Ohne Kennung (quelle=ip) steht
-    `aufrufer=unbekannt` mit `adresse` und `ua`; `dienst` aus X-Dienst nur mit Dienst-JWT."""
+    `aufrufer=unbekannt` mit `adresse` und `ua`; `dienst` aus X-Dienst nur mit Dienst-JWT.
+    #6925: `mandant` nennt nur, wer spaeter bucht als er leistet, mit dem Wert aus der Auftragsakte. Fehlt er dort,
+    bleibt die Zeile ohne Mandant: Der laufende Aufruf gehoert vielleicht einem anderen."""
     try:
         k = KONTEXT.get() or {}
         t = (jetzt or datetime.now(WIEN)).astimezone(WIEN)
@@ -86,7 +92,7 @@ def buchen(*, anbieter: str, art: str, modell: Optional[str] = None, anzahl: int
             "pfad": pfad or k.get("pfad"),
             "aufrufer": "unbekannt" if ohne_kennung else normalisieren(aufrufer or k.get("aufrufer")),
             "quelle": k.get("quelle") if not aufrufer else (k.get("quelle") or "angabe"),
-            "tenant": k.get("tenant"),           # #4135: nur aus geprueftem JWT
+            "tenant": k.get("tenant") if mandant is AUS_KONTEXT else mandant,   # #4135: nur aus geprueftem JWT
             "anbieter": str(anbieter)[:40],
             "art": art if art in ARTEN else "geld",
             "modell": (str(modell)[:80] if modell else None),
@@ -286,7 +292,7 @@ def deckel(anbieter: str) -> Optional[dict]:
 
 
 def bericht(von: date, bis: date, gruppe: str = "weg", takt: Optional[str] = None,
-            anbieter: Optional[str] = None) -> dict:
+            anbieter: Optional[str] = None, mandant: Optional[str] = None) -> dict:
     """Bericht ueber [von, bis] (Wiener Kalendertage, beide einschliesslich).
 
     `zeilen`: je Gruppe (weg | aufrufer | anbieter | tag), Anbieter und Art eine
@@ -299,12 +305,20 @@ def bericht(von: date, bis: date, gruppe: str = "weg", takt: Optional[str] = Non
     #5143: `gruppe=aufrufer_modell` trennt je Aufrufer nach Modell; `anbieter` filtert die
     Zeilen (nicht `aufrufe`: das Aufruferprotokoll kennt keinen Anbieter). Jede Zeile traegt
     `ergebnisse` (fehlt `ergebnis` in der Buchung: ok) und `vorab` (abgewiesen ohne
-    Anbieteraufruf). Ohne Kennung: 'unbekannt@<adresse>'."""
+    Anbieteraufruf). Ohne Kennung: 'unbekannt@<adresse>'.
+    #6925: `gruppe=mandant` trennt nach dem Mandanten aus dem geprueften JWT. Buchungen ohne Mandant stehen als
+    eigene Zeile `mandant: None` und werden nie verteilt. `aufrufe` ist dabei leer (das Aufruferprotokoll fuehrt
+    keinen Mandanten, die Zahl steht in `buchungen`). `mandant` filtert auf genau einen. Dann steht in der Antwort
+    nichts, was die ganze Instanz betrifft oder von anderen Mandanten abhaengt: keine `aufrufe`, `monatszaehler`,
+    `deckel` und kein Anfang des Kostenbuchs. Leer ist kein Filter, sondern ein Fehler; nur None heisst ungefiltert."""
     if gruppe not in GRUPPEN:
         raise ValueError(f"gruppe muss eine von {', '.join(GRUPPEN)} sein")
     if takt not in (None, "") and takt not in TAKTE:
         raise ValueError(f"takt muss eine von {', '.join(TAKTE)} sein")
     anbieter = (anbieter or "").strip() or None
+    if mandant is not None and not _MANDANT_RE.fullmatch(mandant):
+        raise ValueError("mandant ist leer oder ungueltig")
+    ohne_aufrufe = gruppe in ("anbieter", "mandant") or mandant is not None
     if bis < von:
         raise ValueError("bis liegt vor von")
     if (bis - von).days + 1 > MAX_TAGE:
@@ -317,13 +331,15 @@ def bericht(von: date, bis: date, gruppe: str = "weg", takt: Optional[str] = Non
     je_stunde = takt == "stunde"
     reihe_feld = "stunde" if je_stunde else "tag"
 
-    def schluessel(tag: str, pfad, aufrufer, anbieter) -> str:
+    def schluessel(tag: str, pfad, aufrufer, anbieter, wessen=None) -> Optional[str]:
         if gruppe == "tag":
             return tag
         if gruppe in ("aufrufer", "aufrufer_modell"):
             return aufrufer
         if gruppe == "anbieter":
             return anbieter or "(ohne Buchung)"
+        if gruppe == "mandant":
+            return wessen
         return weg(pfad, aufrufer)
 
     zeilen: Dict[tuple, dict] = {}
@@ -335,7 +351,7 @@ def bericht(von: date, bis: date, gruppe: str = "weg", takt: Optional[str] = Non
         tag = t.isoformat()
         for d in _jsonl(aufruferverzeichnis() / f"{tag}.jsonl"):
             pfad = str(d.get("pfad") or "")
-            if pfad.startswith(_OHNE_LAST) or gruppe == "anbieter":
+            if pfad.startswith(_OHNE_LAST) or ohne_aufrufe:
                 continue
             rk = (_stunde(d.get("ts")) if je_stunde else tag) or tag
             k = schluessel(tag, pfad, _aufrufer_aus_protokoll(d), None)
@@ -355,9 +371,10 @@ def bericht(von: date, bis: date, gruppe: str = "weg", takt: Optional[str] = Non
             art = d.get("art") if d.get("art") in ARTEN else "geld"
             mit_betrag = art in ("geld", "kunde_geld")
             anb = str(d.get("anbieter") or "?")
-            if anbieter and anb != anbieter:
+            wessen = str(d.get("tenant") or "").strip() or None
+            if (anbieter and anb != anbieter) or (mandant and wessen != mandant):
                 continue
-            k = schluessel(tag, d.get("pfad"), a, anb)
+            k = schluessel(tag, d.get("pfad"), a, anb, wessen)
             mod = str(d.get("modell") or "?") if gruppe == "aufrufer_modell" else None
             z = zeilen.setdefault((k, mod, anb, art), {**_null(), "_geschaetzt": False, "_reihe": {},
                                                         "_ergebnisse": {}, "_vorab": 0})
@@ -389,7 +406,7 @@ def bericht(von: date, bis: date, gruppe: str = "weg", takt: Optional[str] = Non
                 erfasst_bis = ts
 
     feld = {"weg": "weg", "aufrufer": "aufrufer", "anbieter": "anbieter_gruppe", "tag": "tag",
-            "aufrufer_modell": "aufrufer"}[gruppe]
+            "aufrufer_modell": "aufrufer", "mandant": "mandant"}[gruppe]
     aus = []
     for (k, mod, anb, art), z in sorted(zeilen.items(),
                                          key=lambda kv: (-kv[1]["betrag"], tuple(str(x) for x in kv[0]))):
@@ -426,7 +443,7 @@ def bericht(von: date, bis: date, gruppe: str = "weg", takt: Optional[str] = Non
     topf_aus = []
     for anb, tp in sorted(toepfe.items(), key=lambda kv: -kv[1]["betrag"]):
         e = {**tp, "betrag": round(tp["betrag"], 6)}
-        dk = deckel(anb)
+        dk = deckel(anb) if mandant is None else None
         if dk:
             e["deckel"] = dk
         topf_aus.append(e)
@@ -436,13 +453,18 @@ def bericht(von: date, bis: date, gruppe: str = "weg", takt: Optional[str] = Non
     anonym = (sum(z["aufrufe"] for k, z in aufrufe.items() if str(k).startswith(UNBEKANNT))
               if gruppe in ("aufrufer", "aufrufer_modell") else None)
     luecken = []
-    start = _erster_tag(verzeichnis())
-    if start is None or start > von:
+    start = _erster_tag(verzeichnis()) if mandant is None else None
+    if mandant is not None:
+        luecken.append({"art": "nur_ein_mandant",
+                        "text": "Nur Buchungen mit geprueftem Mandanten. Aufrufe ohne JWT fehlen hier, die Kosten koennen "
+                                "hoeher sein. Grenzen und Zaehler der Instanz und der Beginn des Kostenbuchs stehen nur "
+                                "im Bericht ohne Filter."})
+    elif start is None or start > von:
         luecken.append({"art": "vor_kostenbuch",
                         "bis": (start - timedelta(days=1)).isoformat() if start else bis.isoformat(),
                         "text": "Vor dem Start des Kostenbuchs (#4127) gibt es nur Aufrufe, keine Mengen und "
                                 "kein Geld je Aufruf. Siehe monatszaehler und den Bericht an #4127."})
-    a_start = _erster_tag(aufruferverzeichnis())
+    a_start = _erster_tag(aufruferverzeichnis()) if mandant is None else von
     if a_start is None or a_start > von:
         luecken.append({"art": "vor_aufruferprotokoll",
                         "bis": (a_start - timedelta(days=1)).isoformat() if a_start else bis.isoformat(),
@@ -450,6 +472,13 @@ def bericht(von: date, bis: date, gruppe: str = "weg", takt: Optional[str] = Non
     if anonym:
         luecken.append({"art": "ohne_kennung", "text": "Aufrufe ohne Kennung (unbekannt@<adresse>), keinem Agenten zugerechnet.",
                         "anteil_aufrufe": round(anonym / gesamt_aufrufe, 4) if gesamt_aufrufe else None})
+    if gruppe == "mandant" and mandant is None:
+        ohne = sum(z["betrag"] for (k, _, _, art), z in zeilen.items() if k is None and art == "geld")
+        if any(k is None for k, *_ in zeilen):
+            luecken.append({"art": "ohne_mandant", "betrag": round(ohne, 6), "waehrung": WAEHRUNG,
+                            "anteil_betrag": round(ohne / summe, 4) if summe else None,
+                            "text": "Buchungen ohne geprueften Mandanten (Aufrufe ohne JWT), keinem Kunden zugerechnet. "
+                                    "Die Kosten eines Mandanten koennen deshalb hoeher sein."})
     luecken.append({"art": "an_aiapi_vorbei", "anteil": None,
                     "text": "Dienste mit eigenem Schluessel und die Abos der Agenten (Claude, Codex) stehen hier "
                             "nicht. Kling und die gesperrte Google-API werden nicht gebucht."})
@@ -458,7 +487,7 @@ def bericht(von: date, bis: date, gruppe: str = "weg", takt: Optional[str] = Non
                             "genauigkeit=geschaetzt."})
     return {
         "von": von.isoformat(), "bis": bis.isoformat(), "gruppe": gruppe, "takt": takt if mit_reihe else None,
-        "anbieter": anbieter,
+        "anbieter": anbieter, "mandant": mandant,
         "stand": stand.isoformat(timespec="seconds"),
         "erfasst_bis": erfasst_bis,
         # #5143 (Login): Grenze zum Nachholen ohne Doppelzaehlung. Jede Buchung mit ts vor diesem
@@ -471,7 +500,7 @@ def bericht(von: date, bis: date, gruppe: str = "weg", takt: Optional[str] = Non
         "toepfe": topf_aus,
         "summe": {"betrag": summe, "waehrung": WAEHRUNG, "eur": round(summe / EUR_USD, 6),
                   "kurs_usd_je_eur": EUR_USD},
-        "monatszaehler": monatszaehler(von, bis),
+        "monatszaehler": [] if mandant else monatszaehler(von, bis),
         "luecken": luecken,
     }
 
