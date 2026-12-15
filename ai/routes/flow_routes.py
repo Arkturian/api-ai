@@ -336,7 +336,8 @@ def _video_messen(inhalt: bytes) -> Dict[str, Any]:
             raise HTTPException(status_code=503, detail={"error": "ffprobe_missing"})
         except subprocess.TimeoutExpired:
             raise unlesbar
-    if r.returncode != 0:
+    # Auch bei rc 0 meldet ffprobe Schaeden nur als Text, etwa ein angeschnittenes letztes Bild, das mitgezaehlt wird.
+    if r.returncode != 0 or r.stderr.strip():
         raise unlesbar
     try:
         d = json.loads(r.stdout)

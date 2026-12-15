@@ -799,6 +799,21 @@ def test_video_bilddaten_muessen_da_sein(vup, client, tmp_path, schaden):
         assert r.status_code == 422 and r.json()["detail"]["error"] == "video_unreadable" and vup.aufrufe == []
 
 
+@pytest.mark.parametrize("fehlt", [1, 5, 40])
+@pytest.mark.parametrize("laenge", ["bis Dateiende", "passend"])
+def test_video_angeschnittenes_letztes_bild(vup, client, tmp_path, laenge, fehlt):
+    """ReviewCodex 32816: Der Kasten passt, alle 120 Pakete zaehlen mit, rc ist 0. Nur stderr nennt den Schaden."""
+    ganz = _mp4(tmp_path / "fs.mp4", 5, extra=("-movflags", "+faststart"))
+    i, n = _mdat(ganz)
+    bilder = ganz[i + 8:i + n - fehlt]
+    kopf = b"\0\0\0\0mdat" if laenge == "bis Dateiende" else _kasten(bilder)[:8]
+    vup.film.inhalt = ganz[:i] + kopf + bilder
+    r = _bearbeite(client)
+    assert r.status_code == 422 and r.json()["detail"]["error"] == "video_unreadable" and vup.aufrufe == []
+    vup.film.inhalt = ganz[:i] + (b"\0\0\0\0mdat" if laenge == "bis Dateiende" else ganz[i:i + 8]) + ganz[i + 8:]
+    assert _bearbeite(client).status_code == 200                            # dieselbe Form, unbeschaedigt
+
+
 @pytest.mark.parametrize("art", ["Schnitt ohne Neukodierung", "andere Bildrate", "fragmentiert"])
 def test_video_gewoehnliche_dateien(vup, client, tmp_path, art):
     """Schnittlisten und andere Bildraten sind in Ordnung. Fragmentierte MP4 nennen keine Bildzahl, also kein Beleg."""
