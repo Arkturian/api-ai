@@ -338,3 +338,21 @@ def test_unbekannter_agy_status_nur_als_fragezeichen(client, cli, monkeypatch, c
     j = _journal(caplog)
     assert cli.befehle and "Huberprotokoll" not in j and "status=?" in j
     assert loi.status_wort("ERROR") == "ERROR" and loi.status_wort("failed") == "failed"
+
+
+def test_gruppe_mit_einem_fehler_wird_ausgepackt():
+    """ReviewCodex 35212: Unter Starlette 0.27 kommt die Ausnahme der Route als ExceptionGroup an."""
+    def innen():
+        raise ValueError(f"Antwort {MERK}")
+    try:
+        try:
+            innen()
+        except ValueError as e:
+            raise ExceptionGroup("unhandled errors in a TaskGroup", [e])
+    except ExceptionGroup as g:
+        a, s = loi.ausnahme(g), loi.stapel(g)
+    assert "typ=ValueError in=ExceptionGroup" in a and MERK not in a
+    assert "innen()" in s and MERK not in s
+    zwei = ExceptionGroup("zwei", [ValueError(MERK), KeyError(MERK)])
+    assert "typ=ExceptionGroup" in loi.ausnahme(zwei) and "fehler=2" in loi.ausnahme(zwei)
+    assert MERK not in loi.ausnahme(zwei)

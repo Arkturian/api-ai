@@ -44,16 +44,31 @@ def beschreiben(text: Optional[str]) -> str:
     return f"laenge={len(roh)} abdruck={abdruck} art={fehlerart(roh)}"
 
 
+def _kette(e: BaseException) -> list:
+    """Von aussen nach innen: Gruppen mit genau einem Fehler werden ausgepackt (ReviewCodex 35212: Starlette 0.27
+    reicht eine Ausnahme aus der Route als ExceptionGroup weiter, sonst staende nur die Gruppe im Journal)."""
+    glieder = [e]
+    while isinstance(glieder[-1], BaseExceptionGroup) and len(glieder[-1].exceptions) == 1:
+        glieder.append(glieder[-1].exceptions[0])
+    return glieder
+
+
 def ausnahme(e: BaseException) -> str:
     """Eine Ausnahme fuers Journal: Typ und `beschreiben` ihres Texts. Der Text einer Ausnahme kann Antwort
-    oder Prompt tragen (ReviewCodex 35125: pydantic nennt den Wert in `input_value`)."""
-    return f"typ={type(e).__name__} {beschreiben(str(e))}"
+    oder Prompt tragen (ReviewCodex 35125: pydantic nennt den Wert in `input_value`). Eine Gruppe mit genau
+    einem Fehler zeigt den inneren; bei mehreren steht ihre Zahl dabei."""
+    innen = _kette(e)[-1]
+    gruppe = f" in={type(e).__name__}" if innen is not e else ""
+    if isinstance(innen, BaseExceptionGroup):
+        gruppe += f" fehler={len(innen.exceptions)}"
+    return f"typ={type(innen).__name__}{gruppe} {beschreiben(str(innen))}"
 
 
 def stapel(e: BaseException) -> str:
-    """Nur die Aufrufstellen (Datei, Zeile, Quelltext), ohne die Schlusszeile mit dem Text der Ausnahme."""
+    """Nur die Aufrufstellen (Datei, Zeile, Quelltext), ohne die Schlusszeile mit dem Text der Ausnahme;
+    bei ausgepackten Gruppen aussen zuerst, dann jeder innere Fehler."""
     import traceback
-    return "".join(traceback.format_tb(e.__traceback__)).rstrip()
+    return "\n".join("".join(traceback.format_tb(g.__traceback__)).rstrip() for g in _kette(e)).strip()
 
 
 #: Statuswoerter, die agy und grok in ihrem JSON liefern (ReviewCodex 35205: nur bekannte Werte, sonst `?`).
