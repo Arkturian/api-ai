@@ -329,3 +329,35 @@ def test_kosten_kopf_zaehlt_nur_mit_recht_der_route(client, whisper, monkeypatch
 def test_vorlesen_hat_ein_eigenes_recht():
     assert dj.recht_fuer("POST", "/ai/tts/sprechen") == "ai:tts:sprechen" and "ai:tts:sprechen" in dj.DIENST_RECHTE
     assert dj.recht_fuer("GET", "/ai/tts/sprechen") is None
+
+
+
+def test_kosten_kopf_nur_an_den_zwei_portalpfaden():
+    """ReviewCodex 33445: /ai/jev mit ai:jev buchte auf den genannten Mandanten. Recht allein genuegt nicht."""
+    from ai.services import kostenbuch as kb
+    gut = [("POST", "/ai/tts/sprechen", "ai:tts:sprechen"), ("POST", "/ai/transcribe", "ai:transcribe")]
+    for m, p, r in gut:
+        assert kb.kosten_mandant(m, p, {"recht": r}, "user-a") == "user-a"
+        assert kb.kosten_mandant(m, p, {"recht": r}, "User A") is None
+        assert kb.kosten_mandant(m, p, {"recht": r}, None) is kb._FEHLT
+        assert kb.kosten_mandant(m, p, None, "user-a") is kb._FEHLT
+    for m, p, r in [("POST", "/ai/jev", "ai:jev"), ("POST", "/ai/audio/abschrift", "ai:transcribe"),
+                    ("POST", "/ai/audio/schnitt", "ai:transcribe"), ("POST", "/ai/chatgpt", "ai:chatgpt"),
+                    ("POST", "/ai/transcribe", "ai:tts:sprechen"), ("GET", "/ai/transcribe", "ai:transcribe"),
+                    ("POST", "/ai/transcribe/", "ai:transcribe")]:
+        assert kb.kosten_mandant(m, p, {"recht": r}, "user-a") is kb._FEHLT, p
+
+
+def test_kosten_kopf_an_chatgpt_bleibt_wirkungslos(client, chatgpt, monkeypatch):
+    """Am echten Pfad: dasselbe Token mit ai:chatgpt und Kopf setzt keinen Kostenmandanten."""
+    from ai.services import kostenbuch as kb
+    gesehen = []
+    echt = tr._chatgpt_mit_rechten
+
+    async def merken(*a, **k):
+        gesehen.append(dict(kb.KONTEXT.get() or {}))
+        return await echt(*a, **k)
+    monkeypatch.setattr(tr, "_chatgpt_mit_rechten", merken)
+    h = {**_kopf(_token(sub="service:cloud-api")), "X-Kosten-Mandant": "user-fremd"}
+    assert client.post("/ai/chatgpt", headers=h, json={"prompt": "x"}).status_code == 200
+    assert gesehen and "kosten_mandant" not in gesehen[0] and gesehen[0]["tenant"] == "arkturian"

@@ -131,6 +131,21 @@ def buchen(*, anbieter: str, art: str, modell: Optional[str] = None, anzahl: int
         logger.warning("Kostenbuch: nicht gebucht (%s)", type(e).__name__)
 
 
+#: #6929: Nur hier darf ein Dienst den Mandanten der Leistung nennen, je mit genau diesem Recht (Vorlesen und Diktat
+#: im Portal). Das Recht allein genuegt nicht: ai:transcribe gilt auch fuer Abschrift und Radio-Schnitt.
+KOSTEN_KOPF_ROUTEN = {("POST", "/ai/tts/sprechen"): "ai:tts:sprechen", ("POST", "/ai/transcribe"): "ai:transcribe"}
+_FEHLT = object()
+
+
+def kosten_mandant(methode: str, pfad: str, dienst: Optional[dict], kopf: Optional[str]):
+    """Wert fuer KONTEXT["kosten_mandant"]: der genannte Mandant, None bei ungueltiger Form, `_FEHLT`, wenn der Kopf
+    hier nicht zaehlt (fehlt, kein gepruefter Dienst, andere Route oder anderes Recht)."""
+    recht = KOSTEN_KOPF_ROUTEN.get(((methode or "").upper(), pfad))
+    if kopf is None or not recht or not isinstance(dienst, dict) or dienst.get("recht") != recht:
+        return _FEHLT
+    return kopf if _MANDANT_RE.fullmatch(kopf) else None
+
+
 def _mandant_aus(k: dict) -> Optional[str]:
     """#6929: Nennt ein Dienst mit Recht der Route den Mandanten, fuer den er arbeitet, gilt der (None, wenn der Kopf
     ungueltig war). Sonst der Mandant aus dem geprueften JWT."""

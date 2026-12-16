@@ -259,10 +259,10 @@ async def _aufrufer_protokoll(request, call_next):
         # #6929: Fuer wen ein Dienst die Leistung erbringt (cloud-api: der Mensch beim Vorlesen). Gilt nur, wenn
         # ein Dienst-JWT das Recht genau dieser Route traegt (request.state.dienst), und nur fuer das Kostenbuch:
         # kein Recht, kein Weg, keine Grenze. Ungueltig heisst unbekannt, nie abweisen.
-        roh_kosten = k.get("x-kosten-mandant")
-        if roh_kosten is not None and getattr(request.state, "dienst", None):
-            from ai.services.aufruf import _MANDANT_RE as _mre
-            kontext["kosten_mandant"] = roh_kosten if _mre.fullmatch(roh_kosten) else None
+        km = _kb.kosten_mandant(request.method, pfad, getattr(request.state, "dienst", None),
+                                k.get("x-kosten-mandant"))
+        if km is not _kb._FEHLT:
+            kontext["kosten_mandant"] = km
         marke = _kb.KONTEXT.set(kontext)
     except Exception as e:
         logging.getLogger("api-ai.aufrufer").warning("Aufrufer vorab: %s", type(e).__name__)
