@@ -249,3 +249,92 @@ def test_claude_ohne_sitzungsablage(client, cli, monkeypatch):
     monkeypatch.setenv(k.KETTE_ENV, weg)
     assert client.post("/ai/kette", json={"prompt": "x"}).status_code == 200
     assert "--no-session-persistence" in cli.befehle[0]
+
+
+# --- ReviewCodex 35205: Zeile von uvicorn nach einer unbehandelten Ausnahme ------------------------------------
+
+class _Leitung:
+    """Transport fuer uvicorn im Speicher."""
+
+    def __init__(self):
+        self.daten = b""
+        self.zu = False
+
+    def get_extra_info(self, name, default=None):
+        return {"sockname": ("127.0.0.1", 8000), "peername": ("127.0.0.1", 50000)}.get(name, default)
+
+    def write(self, b):
+        self.daten += b
+
+    def is_closing(self):
+        return self.zu
+
+    def close(self):
+        self.zu = True
+
+    def pause_reading(self):
+        pass
+
+    def resume_reading(self):
+        pass
+
+    def set_write_buffer_limits(self, *a, **kw):
+        pass
+
+
+def test_uvicorn_zeile_nach_500_ohne_text(monkeypatch):
+    """Am Serverweg: uvicorn (h11) faehrt main.app, kette.laufen wirft, der formatierte uvicorn-Handler
+    darf den Text der Ausnahme nicht tragen, wohl aber Typ und Aufrufstellen."""
+    import io
+    import logging.config
+    from uvicorn.config import LOGGING_CONFIG, Config
+    from uvicorn.protocols.http.h11_impl import H11Protocol
+    from uvicorn.server import ServerState
+
+    monkeypatch.setenv(k.KETTE_ENV, "codex")
+
+    async def wirft(*a, **kw):
+        raise ValueError(f"Antwort {MERK}")
+    monkeypatch.setattr(k, "laufen", wirft)
+
+    strom = io.StringIO()
+    logging.config.dictConfig(LOGGING_CONFIG)
+    for h in logging.getLogger("uvicorn").handlers:
+        h.setStream(strom)
+    # Was der Start des Dienstes tut, nachdem uvicorn seine Handler angelegt hat. Vor #7223 hiess der Schritt
+    # nur privat_journal.installieren (Gegenprobe auf dem alten Stand).
+    einhaengen = getattr(main, "_journal_filter_installieren", None)
+    (einhaengen or (lambda: main._privat_journal.installieren("uvicorn", "uvicorn.error")))()
+
+    rumpf = json.dumps({"prompt": "x"}).encode()
+    anfrage = (b"POST /ai/kette HTTP/1.1\r\nHost: t\r\nContent-Type: application/json\r\n"
+               b"Content-Length: " + str(len(rumpf)).encode() + b"\r\n\r\n" + rumpf)
+
+    async def lauf():
+        cfg = Config(app=main.app, log_config=None, lifespan="off")
+        p = H11Protocol(config=cfg, server_state=ServerState(), app_state={})
+        leitung = _Leitung()
+        p.connection_made(leitung)
+        p.data_received(anfrage)
+        for _ in range(200):
+            if b"HTTP/1.1 500" in leitung.daten and not p.server_state.tasks:
+                break
+            await asyncio.sleep(0.01)
+        return leitung.daten
+    antwort = asyncio.run(lauf())
+    journal = strom.getvalue()
+    assert b"HTTP/1.1 500" in antwort
+    assert "Exception in ASGI application" in journal       # die Zeile gibt es, uvicorn hat geloggt
+    assert MERK not in journal
+    assert "typ=ValueError" in journal and "wirft" in journal
+
+
+def test_unbekannter_agy_status_nur_als_fragezeichen(client, cli, monkeypatch, caplog):
+    """ReviewCodex 35205: ein Status aus reinen Buchstaben ging durch; jetzt nur bekannte Werte."""
+    monkeypatch.setenv(k.KETTE_ENV, "agy")
+    cli.aus = json.dumps({"status": "Huberprotokoll", "error": "neutral", "response": ""})
+    caplog.set_level(logging.DEBUG)
+    client.post("/ai/kette", json={"prompt": "x"})
+    j = _journal(caplog)
+    assert cli.befehle and "Huberprotokoll" not in j and "status=?" in j
+    assert loi.status_wort("ERROR") == "ERROR" and loi.status_wort("failed") == "failed"

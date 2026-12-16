@@ -8,6 +8,7 @@ Aufrufer zurueck, der ihn geschickt hat.
 from __future__ import annotations
 
 import hashlib
+import logging
 import re
 from typing import Optional
 
@@ -55,7 +56,52 @@ def stapel(e: BaseException) -> str:
     return "".join(traceback.format_tb(e.__traceback__)).rstrip()
 
 
+#: Statuswoerter, die agy und grok in ihrem JSON liefern (ReviewCodex 35205: nur bekannte Werte, sonst `?`).
+BEKANNTE_STATUS = frozenset({"success", "error", "failed", "failure", "cancelled", "canceled", "timeout",
+                             "timed_out", "aborted"})
+
+
 def status_wort(wert) -> str:
-    """Ein Statuswort einer CLI (`ERROR`, `failed`) unveraendert, alles andere nur als `?`."""
+    """Ein bekanntes Statuswort einer CLI (`ERROR`, `failed`) unveraendert, alles andere nur als `?`."""
     s = str(wert or "")
-    return s if re.fullmatch(r"[A-Za-z_]{1,20}", s) else "?"
+    return s if s.lower() in BEKANNTE_STATUS else "?"
+
+
+_MARKE = "_ohne_inhalt_filter"
+
+
+class AusnahmeOhneText(logging.Filter):
+    """Haengt eine Zeile eine Ausnahme an (`exc_info`), steht danach nur `ausnahme` und `stapel` im Journal.
+
+    Anlass ReviewCodex 35205: Starlette reicht eine unbehandelte Ausnahme nach der 500-Antwort weiter, uvicorn
+    schreibt sie mit `exc_info` an `uvicorn.error`, also samt ihrem Text. Der Filter sitzt an den Handlern
+    (wie privat_journal.PrivatFilter), wirkt also auch fuer Logger, die erst spaeter entstehen."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        info = record.exc_info
+        if info and info is not True and len(info) > 1 and isinstance(info[1], BaseException):
+            try:
+                kopf = record.getMessage()
+            except Exception:  # Format passt nicht zu den Argumenten: dann nur die Vorlage
+                kopf = str(record.msg)
+            e = info[1]
+            record.msg = f"{kopf} | {ausnahme(e)}\n{stapel(e)}"
+            record.args = None
+            record.exc_info = None
+            record.exc_text = None
+        elif record.exc_text:
+            # Schon von einem anderen Handler formatiert: der Text darin bleibt draussen.
+            record.exc_text = None
+        return True
+
+
+def installieren(*logger_namen: str) -> int:
+    """Haengt den Filter an alle Handler der Wurzel und der genannten Logger, je Handler einmal."""
+    n = 0
+    for name in ("",) + tuple(logger_namen):
+        for h in logging.getLogger(name).handlers:
+            if not getattr(h, _MARKE, False):
+                h.addFilter(AusnahmeOhneText())
+                setattr(h, _MARKE, True)
+                n += 1
+    return n
