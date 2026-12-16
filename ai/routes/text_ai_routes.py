@@ -28,6 +28,7 @@ from ai.clients.storage_client import storage_api_key
 from ai.provider_config import provider_missing
 
 from ai.services import aufruf as _aufruf  # noqa: E402  #4132
+from ai.services import log_ohne_inhalt as _ohne_inhalt  # noqa: E402  #7223
 logger = logging.getLogger(__name__)
 router = APIRouter()
 
@@ -1596,9 +1597,9 @@ async def _claude_mit_rechten(
         logger.info(f"Claude CLI returncode: {result.returncode}")
         logger.info(f"Claude CLI stdout length: {len(result.stdout) if result.stdout else 0}")
         if result.stdout:
-            logger.info(f"Claude CLI stdout preview: {result.stdout[:500]}")
+            logger.info("Claude CLI stdout: %s", _ohne_inhalt.beschreiben(result.stdout))   # #7223
         if result.stderr:
-            logger.info(f"Claude CLI stderr: {result.stderr[:200]}")
+            logger.info("Claude CLI stderr: %s", _ohne_inhalt.beschreiben(result.stderr))
 
         raw_output = result.stdout.strip() if result.stdout else ""
 
@@ -1611,7 +1612,7 @@ async def _claude_mit_rechten(
                 # Check for error in JSON response (Claude returns is_error: true)
                 if cli_response.get("is_error"):
                     error_msg = cli_response.get("result", "Unknown error")
-                    logger.error(f"Claude CLI error (from JSON): {error_msg}")
+                    logger.error("Claude CLI error (from JSON): %s", _ohne_inhalt.beschreiben(error_msg))
                     _claude_konto_pruefen(error_msg)
                     raise HTTPException(status_code=500, detail=f"Claude error: {error_msg}")
 
@@ -1619,12 +1620,12 @@ async def _claude_mit_rechten(
                 # Not valid JSON - check if it's a plain error
                 if result.returncode != 0:
                     error_msg = result.stderr or raw_output or "Unknown error from claude CLI"
-                    logger.error(f"Claude CLI error (non-JSON): {error_msg}")
+                    logger.error("Claude CLI error (non-JSON): %s", _ohne_inhalt.beschreiben(error_msg))
                     _claude_konto_pruefen(error_msg)
                     raise HTTPException(status_code=500, detail=f"Claude CLI error: {error_msg}")
 
                 # Otherwise treat as plain text response (unusual but possible)
-                logger.warning(f"Claude CLI returned non-JSON output: {raw_output[:200]}")
+                logger.warning("Claude CLI returned non-JSON output: %s", _ohne_inhalt.beschreiben(raw_output))
                 return AIResponse(
                     response=raw_output,
                     model="claude-cli",
@@ -1635,7 +1636,7 @@ async def _claude_mit_rechten(
             # No stdout - check stderr for errors
             if result.returncode != 0:
                 error_msg = result.stderr or "Unknown error from claude CLI (empty response)"
-                logger.error(f"Claude CLI error (empty stdout): {error_msg}")
+                logger.error("Claude CLI error (empty stdout): %s", _ohne_inhalt.beschreiben(error_msg))
                 # #3658: dauerhafte Zustaende mit festem Code, damit die Kette sie
                 # nicht als kurzen Aussetzer liest.
                 if re.search(r"Permission denied|cannot execute|command not found|No such file", error_msg):
@@ -2334,7 +2335,7 @@ async def _chatgpt_einmal(
             if result.returncode != 0:
                 error_msg = result.stderr or "Unknown error from codex CLI (empty response)"
                 _codex_abgelehnt_pruefen(500, result)      # vor dem Log: stderr steht sonst ganz im Journal
-                logger.error(f"Codex CLI error (empty stdout): {error_msg}")
+                logger.error("Codex CLI error (empty stdout): %s", _ohne_inhalt.beschreiben(error_msg))
                 raise _cli_fehler("codex", 500, f"Codex CLI error: {error_msg}")
             raise HTTPException(status_code=500, detail="Codex CLI returned empty response")
 
@@ -2403,12 +2404,12 @@ async def _chatgpt_einmal(
                 )
             if upstream_error:
                 _codex_abgelehnt_pruefen(502, result, upstream_error)
-                logger.error(f"Codex upstream error: {upstream_error}")
+                logger.error("Codex upstream error: %s", _ohne_inhalt.beschreiben(upstream_error))
                 raise _cli_fehler("codex", 502, f"Codex CLI upstream error: {upstream_error}")
             if result.returncode != 0:
                 # #6822: stdout traegt nur thread.started, der Grund steht allein in stderr.
                 _codex_abgelehnt_pruefen(500, result)
-            logger.error(f"No agent_message found in Codex output: {raw_output[:500]}")
+            logger.error("No agent_message found in Codex output: %s", _ohne_inhalt.beschreiben(raw_output))
             raise HTTPException(status_code=500, detail="No response from Codex CLI")
 
         # Track usage
@@ -2592,12 +2593,12 @@ async def grok_endpoint(
         logger.info(f"Grok CLI returncode: {result.returncode}")
         logger.info(f"Grok CLI stdout length: {len(result.stdout) if result.stdout else 0}")
         if result.stderr:
-            logger.info(f"Grok CLI stderr: {result.stderr[:200]}")
+            logger.info("Grok CLI stderr: %s", _ohne_inhalt.beschreiben(result.stderr))
 
         raw_output = result.stdout.strip() if result.stdout else ""
         if not raw_output:
             error_msg = result.stderr or "Unknown error from grok CLI (empty response)"
-            logger.error(f"Grok CLI error (empty stdout): {error_msg}")
+            logger.error("Grok CLI error (empty stdout): %s", _ohne_inhalt.beschreiben(error_msg))
             raise HTTPException(status_code=502, detail=f"Grok CLI error: {error_msg}")
 
         # Output parsing — TOLERANT by design: the success schema could not be
@@ -3375,14 +3376,14 @@ async def _gemini_einmal(
         logger.info(f"Gemini CLI stdout length: {len(result.stdout) if result.stdout else 0}")
         if result.stderr:
             if not gemini_kern.IM_KERN.get():   # #3656: von P3 keine Inhalte ins Journal
-                logger.info(f"Gemini CLI stderr: {result.stderr[:200]}")
+                logger.info("Gemini CLI stderr: %s", _ohne_inhalt.beschreiben(result.stderr))
 
         raw_output = result.stdout.strip() if result.stdout else ""
 
         if not raw_output:
             if result.returncode != 0:
                 error_msg = result.stderr or "Unknown error from gemini CLI (empty response)"
-                logger.error(f"Gemini CLI error (empty stdout): {error_msg}")
+                logger.error("Gemini CLI error (empty stdout): %s", _ohne_inhalt.beschreiben(error_msg))
                 raise _cli_fehler("agy", 500, f"Gemini CLI error: {error_msg}")
             raise HTTPException(status_code=500, detail="Gemini CLI returned empty response")
 
@@ -3396,7 +3397,7 @@ async def _gemini_einmal(
             cli_response = json_module.loads(raw_output)
         except json_module.JSONDecodeError as e:
             logger.error(f"Failed to parse agy CLI JSON: {e}")
-            logger.error(f"Raw output: {raw_output[:500]}")
+            logger.error("Raw output: %s", _ohne_inhalt.beschreiben(raw_output))
             _agy_lauf_buchen(_lauf, model, "ok")       # #5143: Antwort ging hinaus, ohne Tokens
             # Return raw output as response if JSON parsing fails
             return AIResponse(

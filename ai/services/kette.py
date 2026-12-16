@@ -156,9 +156,10 @@ Rufer = Callable[[str, str, Optional[str]], Awaitable[object]]
 async def laufen(rufen: Rufer, wahl: Dict[str, dict], budget_s: float, nur_erster_weg: bool,
                  frist_setzen: Callable[[Optional[float]], object],
                  frist_zuruecksetzen: Callable[[object], None],
-                 reihe: Optional[List[str]] = None) -> dict:
-    """Huelle um _laufen: stellt den Rueckfall-Schalter von agy danach wieder her (#5044)."""
-    marke = agy_rueckfall.OHNE_RUECKFALL.set(agy_rueckfall.OHNE_RUECKFALL.get())
+                 reihe: Optional[List[str]] = None, ohne_rueckfall: bool = False) -> dict:
+    """Huelle um _laufen: stellt den Rueckfall-Schalter von agy danach wieder her (#5044).
+    `ohne_rueckfall` (#7223, nur_wege): agy weicht auf kein anderes Modell aus, auch nicht als letzter Weg."""
+    marke = agy_rueckfall.OHNE_RUECKFALL.set(agy_rueckfall.OHNE_RUECKFALL.get() or ohne_rueckfall)
     try:
         return await _laufen(rufen, wahl, budget_s, nur_erster_weg, frist_setzen, frist_zuruecksetzen, reihe)
     finally:
