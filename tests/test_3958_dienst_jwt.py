@@ -282,3 +282,50 @@ def test_dienst_ohne_dauer_422():
         assert e.value.status_code == 422
     finally:
         dj.AKTUELL.reset(marke)
+
+
+
+# --- #6929: Kosten fuer einen Mandanten -------------------------------------------------
+
+def _gebucht(tmp_path):
+    return [json.loads(z) for p in (tmp_path / "kb").glob("*.jsonl") for z in p.read_text().splitlines()]
+
+
+@pytest.mark.parametrize("kopf,mit_recht,erwartet", [
+    ("user-a1b2", True, ("user-a1b2", "kosten_kopf")),
+    ("User A", True, (None, "kosten_kopf")),            # ungueltig: ohne Mandant, aber nicht abgewiesen
+    ("", True, (None, "kosten_kopf")),
+    (None, True, ("arkturian", None)),                   # ohne Kopf wie bisher: Mandant des Dienstes
+])
+def test_dienst_nennt_den_mandanten_fuer_die_kosten(client, whisper, monkeypatch, tmp_path, kopf, mit_recht, erwartet):
+    monkeypatch.setenv("KOSTENBUCH_DIR", str(tmp_path / "kb"))
+    h = _kopf(_token(sub="service:cloud-api"))
+    if kopf is not None:
+        h["X-Kosten-Mandant"] = kopf
+    r = _transcribe(client, {**h, "X-Dienst": "diktat"})
+    assert r.status_code == 200, r.text
+    z = [x for x in _gebucht(tmp_path) if x["anbieter"] == "openai_stt"]
+    assert [(x["tenant"], x.get("tenant_quelle")) for x in z] == [erwartet]
+    assert z[0]["dienst"] == "diktat" and z[0]["aufrufer"] == "service:cloud-api"
+
+
+@pytest.mark.parametrize("weg", ["schluessel", "agent", "dienst ohne recht der route"])
+def test_kosten_kopf_zaehlt_nur_mit_recht_der_route(client, whisper, monkeypatch, tmp_path, weg):
+    """Sonst koennte jeder Aufrufer einem fremden Kunden Kosten zuschieben."""
+    monkeypatch.setenv("KOSTENBUCH_DIR", str(tmp_path / "kb"))
+    h = {"X-Kosten-Mandant": "user-fremd"}
+    if weg == "schluessel":
+        h["X-API-KEY"] = "instanz-schluessel-nie-ausgeben"
+    elif weg == "agent":
+        h.update(_kopf(_token(typ="agent", sub="agent:YouTube")), **{"X-API-KEY": "instanz-schluessel-nie-ausgeben"})
+    else:
+        h.update(_kopf(_token(permissions=["ai:chatgpt"])), **{"X-API-KEY": "instanz-schluessel-nie-ausgeben"})
+    # Ein Dienst mit ai:-Rechten, aber ohne das Recht der Route, wird hier schon vorher abgewiesen (403).
+    assert _transcribe(client, h).status_code == (403 if weg == "dienst ohne recht der route" else 200)
+    assert "user-fremd" not in {x["tenant"] for x in _gebucht(tmp_path)}
+    assert all("tenant_quelle" not in x for x in _gebucht(tmp_path))
+
+
+def test_vorlesen_hat_ein_eigenes_recht():
+    assert dj.recht_fuer("POST", "/ai/tts/sprechen") == "ai:tts:sprechen" and "ai:tts:sprechen" in dj.DIENST_RECHTE
+    assert dj.recht_fuer("GET", "/ai/tts/sprechen") is None
