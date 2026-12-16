@@ -198,6 +198,9 @@ Zuletzt geprobt:
 - Code-Rückweg am Kern für #6584 (c333e5e, Pool-Sperre), Tagesprobe 14.12.2026 über `app.prev`:
   - zurück auf 4817707 um 06:10:42Z, Health grün mit 48177076… um 06:10:49Z;
   - wieder vor um 06:10:57Z, Health grün mit c333e5e7… um 06:11:06Z. Danach `mandant_wege.pool_sperre` im ausgerollten Code: `alle` frei, `martin` und ohne Poolnamen 403 `pool_ohne_betreiberweg`. Beide Schritte in einer Lücke ohne CLI-Aufrufe und narrate-Jobs.
+- Code-Rückweg am Kern für #7223 (326f513, Gesprächsdaten in der Kette), Tagesprobe 17.12.2026 (Wiener Zeit) über `app.prev`:
+  - zurück auf 2729639 um 2026-12-16T23:03:27Z, Health grün mit 2729639… um 23:03:34Z;
+  - wieder vor um 23:03:38Z, Health grün mit 326f513… um 23:03:44Z. Davor am ausgerollten Stand `/ai/kette` mit `nur_wege` und `openai_schluessel` 403 `weg_nicht_freigegeben`, `nur_wege` ohne `wege` 422. Beide Schritte in einer Lücke ohne CLI-Aufrufe, narrate-Jobs und offene Verbindungen.
 - `VISION_LOKALE_WURZELN` auf oneal: zuletzt am 01.12.2026 mit `tmp-ai`, zurück um 06:06:17Z und wieder vor um 06:06:21Z, Health 200 (OnealServ, #4439/#4440). Davor am 30.11.2026, 11:05:29Z zurück und 11:05:33Z vor.
 - Code-Rückweg am Kern: am 30.11.2026 mit `rollback.sh` (#4441).
   - Zurück auf `api-ai-20261129-195200`, den Stand vor 326d587: Start 11:11:22Z, Health grün 11:11:57Z.
