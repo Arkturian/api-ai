@@ -191,3 +191,22 @@ def test_health_meldet_tts(client, monkeypatch):
                                                    "vorgabe": "gpt-realtime-2.1-mini"}
     monkeypatch.delenv("OPENAI_API_KEY")
     assert client.get("/health").json()["tts"] == {"faehig": False, "grund": "openai_nicht_konfiguriert"}
+
+
+
+def test_6929_vorlesen_mit_dienst_jwt_bucht_den_mandanten(client, openai_attrappe, topf, monkeypatch):
+    """Dienst-JWT mit ai:tts:sprechen statt Schluessel, der Mandant kommt aus X-Kosten-Mandant."""
+    from ai.services import dienst_jwt as dj
+    monkeypatch.setenv("API_ACCESS_KEY", "instanz-schluessel")
+    monkeypatch.setattr(dj, "entscheiden", lambda m, p, a: {"sub": "service:cloud-api", "recht": dj.recht_fuer(m, p)}
+                        if a == "Bearer dienst" else None)
+    from ai.services import jwt_pruefung
+    monkeypatch.setattr(jwt_pruefung, "claims_oder_none",
+                        lambda a: {"sub": "service:cloud-api", "type": "service", "tenant": "arkturian"}
+                        if a == "Bearer dienst" else None)
+    kopf = {"Authorization": "Bearer dienst", "X-Kosten-Mandant": "user-a1b2", "X-Dienst": "vorlesen"}
+    r = client.post("/ai/tts/sprechen", json=_rumpf(), headers=kopf)
+    assert r.status_code == 200, r.text
+    z = [x for x in _buchungen(topf) if x["anbieter"] == "openai_tts"]
+    assert [(x["tenant"], x["tenant_quelle"], x["dienst"]) for x in z] == [("user-a1b2", "kosten_kopf", "vorlesen")]
+    assert client.post("/ai/tts/sprechen", json=_rumpf(), headers={"X-Kosten-Mandant": "user-a1b2"}).status_code == 401

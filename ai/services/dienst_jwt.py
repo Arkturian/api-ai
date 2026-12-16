@@ -73,9 +73,10 @@ RECHT_JEV = "ai:jev"                    # #4279
 RECHT_DECISIONS = "ai:decisions"        # #4383 (service:storage-api, Missbrauchspruefung)
 RECHT_WEGE = "ai:wege:lesen"            # #4571 (cloud-api, GET /api/dienstwege/optionen)
 RECHT_BILD_FLOW = "ai:bild:flow"        # #4912 (service:beitragswerkstatt): Titelbilder ueber Flow
+RECHT_TTS_SPRECHEN = "ai:tts:sprechen"  # #6929 (service:cloud-api): Vorlesen im Portal
 DIENST_RECHTE = frozenset({RECHT_TRANSCRIBE, RECHT_CHATGPT, RECHT_REALTIME, RECHT_NARRATE,
                            RECHT_TEXT, RECHT_VISION, RECHT_DIALOG, RECHT_VERARBEITUNG, RECHT_JEV,
-                           RECHT_DECISIONS, RECHT_WEGE, RECHT_BILD_FLOW})
+                           RECHT_DECISIONS, RECHT_WEGE, RECHT_BILD_FLOW, RECHT_TTS_SPRECHEN})
 
 # Statische Geschwister von /ai/chatgpt/{request_id}, die keine Kennung sind.
 _CHATGPT_KEINE_KENNUNG = frozenset({"cost-status"})
@@ -140,6 +141,8 @@ def recht_fuer(methode: str, pfad: str) -> Optional[str]:
         return RECHT_TRANSCRIBE
     if methode == "POST" and pfad in _REALTIME_ROUTEN:
         return RECHT_REALTIME
+    if methode == "POST" and pfad == "/ai/tts/sprechen":
+        return RECHT_TTS_SPRECHEN
     if methode == "POST" and pfad in ("/ai/tts/narrate", "/ai/tts/narrate/preview"):
         return RECHT_NARRATE
     if methode == "GET" and pfad.startswith("/ai/tts/narrate/"):

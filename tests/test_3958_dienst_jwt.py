@@ -282,3 +282,82 @@ def test_dienst_ohne_dauer_422():
         assert e.value.status_code == 422
     finally:
         dj.AKTUELL.reset(marke)
+
+
+
+# --- #6929: Kosten fuer einen Mandanten -------------------------------------------------
+
+def _gebucht(tmp_path):
+    return [json.loads(z) for p in (tmp_path / "kb").glob("*.jsonl") for z in p.read_text().splitlines()]
+
+
+@pytest.mark.parametrize("kopf,mit_recht,erwartet", [
+    ("user-a1b2", True, ("user-a1b2", "kosten_kopf")),
+    ("User A", True, (None, "kosten_kopf")),            # ungueltig: ohne Mandant, aber nicht abgewiesen
+    ("", True, (None, "kosten_kopf")),
+    (None, True, ("arkturian", None)),                   # ohne Kopf wie bisher: Mandant des Dienstes
+])
+def test_dienst_nennt_den_mandanten_fuer_die_kosten(client, whisper, monkeypatch, tmp_path, kopf, mit_recht, erwartet):
+    monkeypatch.setenv("KOSTENBUCH_DIR", str(tmp_path / "kb"))
+    h = _kopf(_token(sub="service:cloud-api"))
+    if kopf is not None:
+        h["X-Kosten-Mandant"] = kopf
+    r = _transcribe(client, {**h, "X-Dienst": "diktat"})
+    assert r.status_code == 200, r.text
+    z = [x for x in _gebucht(tmp_path) if x["anbieter"] == "openai_stt"]
+    assert [(x["tenant"], x.get("tenant_quelle")) for x in z] == [erwartet]
+    assert z[0]["dienst"] == "diktat" and z[0]["aufrufer"] == "service:cloud-api"
+
+
+@pytest.mark.parametrize("weg", ["schluessel", "agent", "dienst ohne recht der route"])
+def test_kosten_kopf_zaehlt_nur_mit_recht_der_route(client, whisper, monkeypatch, tmp_path, weg):
+    """Sonst koennte jeder Aufrufer einem fremden Kunden Kosten zuschieben."""
+    monkeypatch.setenv("KOSTENBUCH_DIR", str(tmp_path / "kb"))
+    h = {"X-Kosten-Mandant": "user-fremd"}
+    if weg == "schluessel":
+        h["X-API-KEY"] = "instanz-schluessel-nie-ausgeben"
+    elif weg == "agent":
+        h.update(_kopf(_token(typ="agent", sub="agent:YouTube")), **{"X-API-KEY": "instanz-schluessel-nie-ausgeben"})
+    else:
+        h.update(_kopf(_token(permissions=["ai:chatgpt"])), **{"X-API-KEY": "instanz-schluessel-nie-ausgeben"})
+    # Ein Dienst mit ai:-Rechten, aber ohne das Recht der Route, wird hier schon vorher abgewiesen (403).
+    assert _transcribe(client, h).status_code == (403 if weg == "dienst ohne recht der route" else 200)
+    assert "user-fremd" not in {x["tenant"] for x in _gebucht(tmp_path)}
+    assert all("tenant_quelle" not in x for x in _gebucht(tmp_path))
+
+
+def test_vorlesen_hat_ein_eigenes_recht():
+    assert dj.recht_fuer("POST", "/ai/tts/sprechen") == "ai:tts:sprechen" and "ai:tts:sprechen" in dj.DIENST_RECHTE
+    assert dj.recht_fuer("GET", "/ai/tts/sprechen") is None
+
+
+
+def test_kosten_kopf_nur_an_den_zwei_portalpfaden():
+    """ReviewCodex 33445: /ai/jev mit ai:jev buchte auf den genannten Mandanten. Recht allein genuegt nicht."""
+    from ai.services import kostenbuch as kb
+    gut = [("POST", "/ai/tts/sprechen", "ai:tts:sprechen"), ("POST", "/ai/transcribe", "ai:transcribe")]
+    for m, p, r in gut:
+        assert kb.kosten_mandant(m, p, {"recht": r}, "user-a") == "user-a"
+        assert kb.kosten_mandant(m, p, {"recht": r}, "User A") is None
+        assert kb.kosten_mandant(m, p, {"recht": r}, None) is kb._FEHLT
+        assert kb.kosten_mandant(m, p, None, "user-a") is kb._FEHLT
+    for m, p, r in [("POST", "/ai/jev", "ai:jev"), ("POST", "/ai/audio/abschrift", "ai:transcribe"),
+                    ("POST", "/ai/audio/schnitt", "ai:transcribe"), ("POST", "/ai/chatgpt", "ai:chatgpt"),
+                    ("POST", "/ai/transcribe", "ai:tts:sprechen"), ("GET", "/ai/transcribe", "ai:transcribe"),
+                    ("POST", "/ai/transcribe/", "ai:transcribe")]:
+        assert kb.kosten_mandant(m, p, {"recht": r}, "user-a") is kb._FEHLT, p
+
+
+def test_kosten_kopf_an_chatgpt_bleibt_wirkungslos(client, chatgpt, monkeypatch):
+    """Am echten Pfad: dasselbe Token mit ai:chatgpt und Kopf setzt keinen Kostenmandanten."""
+    from ai.services import kostenbuch as kb
+    gesehen = []
+    echt = tr._chatgpt_mit_rechten
+
+    async def merken(*a, **k):
+        gesehen.append(dict(kb.KONTEXT.get() or {}))
+        return await echt(*a, **k)
+    monkeypatch.setattr(tr, "_chatgpt_mit_rechten", merken)
+    h = {**_kopf(_token(sub="service:cloud-api")), "X-Kosten-Mandant": "user-fremd"}
+    assert client.post("/ai/chatgpt", headers=h, json={"prompt": "x"}).status_code == 200
+    assert gesehen and "kosten_mandant" not in gesehen[0] and gesehen[0]["tenant"] == "arkturian"

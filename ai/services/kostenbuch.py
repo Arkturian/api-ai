@@ -92,7 +92,7 @@ def buchen(*, anbieter: str, art: str, modell: Optional[str] = None, anzahl: int
             "pfad": pfad or k.get("pfad"),
             "aufrufer": "unbekannt" if ohne_kennung else normalisieren(aufrufer or k.get("aufrufer")),
             "quelle": k.get("quelle") if not aufrufer else (k.get("quelle") or "angabe"),
-            "tenant": k.get("tenant") if mandant is AUS_KONTEXT else mandant,   # #4135: nur aus geprueftem JWT
+            "tenant": _mandant_aus(k) if mandant is AUS_KONTEXT else mandant,   # #4135: nur aus geprueftem JWT
             "anbieter": str(anbieter)[:40],
             "art": art if art in ARTEN else "geld",
             "modell": (str(modell)[:80] if modell else None),
@@ -106,6 +106,8 @@ def buchen(*, anbieter: str, art: str, modell: Optional[str] = None, anzahl: int
             "gegenwert_usd": _zahl(gegenwert_usd),
             "genauigkeit": genauigkeit if genauigkeit in GENAUIGKEITEN else "gezaehlt",
         }
+        if mandant is AUS_KONTEXT and "kosten_mandant" in k:
+            zeile["tenant_quelle"] = "kosten_kopf"
         if ohne_kennung:
             zeile["adresse"] = str(k.get("aufrufer") or "?")[:64]
             zeile["ua"] = str(k.get("ua") or "")[:60]
@@ -127,6 +129,27 @@ def buchen(*, anbieter: str, art: str, modell: Optional[str] = None, anzahl: int
                 fcntl.flock(f, fcntl.LOCK_UN)
     except Exception as e:                                    # noqa: BLE001
         logger.warning("Kostenbuch: nicht gebucht (%s)", type(e).__name__)
+
+
+#: #6929: Nur hier darf ein Dienst den Mandanten der Leistung nennen, je mit genau diesem Recht (Vorlesen und Diktat
+#: im Portal). Das Recht allein genuegt nicht: ai:transcribe gilt auch fuer Abschrift und Radio-Schnitt.
+KOSTEN_KOPF_ROUTEN = {("POST", "/ai/tts/sprechen"): "ai:tts:sprechen", ("POST", "/ai/transcribe"): "ai:transcribe"}
+_FEHLT = object()
+
+
+def kosten_mandant(methode: str, pfad: str, dienst: Optional[dict], kopf: Optional[str]):
+    """Wert fuer KONTEXT["kosten_mandant"]: der genannte Mandant, None bei ungueltiger Form, `_FEHLT`, wenn der Kopf
+    hier nicht zaehlt (fehlt, kein gepruefter Dienst, andere Route oder anderes Recht)."""
+    recht = KOSTEN_KOPF_ROUTEN.get(((methode or "").upper(), pfad))
+    if kopf is None or not recht or not isinstance(dienst, dict) or dienst.get("recht") != recht:
+        return _FEHLT
+    return kopf if _MANDANT_RE.fullmatch(kopf) else None
+
+
+def _mandant_aus(k: dict) -> Optional[str]:
+    """#6929: Nennt ein Dienst mit Recht der Route den Mandanten, fuer den er arbeitet, gilt der (None, wenn der Kopf
+    ungueltig war). Sonst der Mandant aus dem geprueften JWT."""
+    return k["kosten_mandant"] if "kosten_mandant" in k else k.get("tenant")
 
 
 # --- Einordnung -------------------------------------------------------------

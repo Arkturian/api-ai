@@ -254,9 +254,16 @@ async def _aufrufer_protokoll(request, call_next):
         # #5143: User-Agent fuer Aufrufer ohne Kennung; X-Dienst nur mit Dienst-JWT (6586/I5),
         # damit ein Dienst seine Teile trennt (cloud-api: sprechstile), ohne sich umzubenennen.
         dienst = ((k.get("x-dienst") or "").strip()[:40] or None) if jwt_typ == "service" else None
-        marke = _kb.KONTEXT.set({"pfad": pfad, "aufrufer": caller, "quelle": quelle, "tenant": tenant,
-                                 "jwt_typ": jwt_typ, "ua": (k.get("user-agent") or "")[:60],
-                                 "dienst": dienst})
+        kontext = {"pfad": pfad, "aufrufer": caller, "quelle": quelle, "tenant": tenant,
+                   "jwt_typ": jwt_typ, "ua": (k.get("user-agent") or "")[:60], "dienst": dienst}
+        # #6929: Fuer wen ein Dienst die Leistung erbringt (cloud-api: der Mensch beim Vorlesen). Gilt nur, wenn
+        # ein Dienst-JWT das Recht genau dieser Route traegt (request.state.dienst), und nur fuer das Kostenbuch:
+        # kein Recht, kein Weg, keine Grenze. Ungueltig heisst unbekannt, nie abweisen.
+        km = _kb.kosten_mandant(request.method, pfad, getattr(request.state, "dienst", None),
+                                k.get("x-kosten-mandant"))
+        if km is not _kb._FEHLT:
+            kontext["kosten_mandant"] = km
+        marke = _kb.KONTEXT.set(kontext)
     except Exception as e:
         logging.getLogger("api-ai.aufrufer").warning("Aufrufer vorab: %s", type(e).__name__)
     # 6701/I21: privates Konto? Eigener Schritt, der nie offen ausfaellt: aus_koepfen
