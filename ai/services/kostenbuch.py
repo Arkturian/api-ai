@@ -133,7 +133,9 @@ def buchen(*, anbieter: str, art: str, modell: Optional[str] = None, anzahl: int
 
 #: #6929: Nur hier darf ein Dienst den Mandanten der Leistung nennen, je mit genau diesem Recht (Vorlesen und Diktat
 #: im Portal). Das Recht allein genuegt nicht: ai:transcribe gilt auch fuer Abschrift und Radio-Schnitt.
-KOSTEN_KOPF_ROUTEN = {("POST", "/ai/tts/sprechen"): "ai:tts:sprechen", ("POST", "/ai/transcribe"): "ai:transcribe"}
+#: #7223: dazu die Kette mit ai:text (content-api: Protokoll eines Mitschnitts fuer den Mandanten des Menschen).
+KOSTEN_KOPF_ROUTEN = {("POST", "/ai/tts/sprechen"): "ai:tts:sprechen", ("POST", "/ai/transcribe"): "ai:transcribe",
+                      ("POST", "/ai/kette"): "ai:text"}
 _FEHLT = object()
 
 

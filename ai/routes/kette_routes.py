@@ -49,6 +49,9 @@ class KetteRumpf(BaseModel):
     wege: Optional[List[WegWahl]] = None
     budget_s: float = Field(default=k.BUDGET_VORGABE_S, ge=5)   # Obergrenze: k.budget_hoechstens()
     nur_erster_weg: bool = False
+    # #7223: Nur die Wege aus `wege`, in dieser Reihenfolge, kein Rueckfall auf die uebrige Kette.
+    # So legt ein Aufrufer fest, welcher Anbieter den Text bekommt (Gespraechsdaten, #7176).
+    nur_wege: bool = False
     # Angenommen, wirken auf den Abo-Wegen aber nicht (11330): Antwort sagt es.
     # max_tokens wirkt nur auf openai_schluessel, dort bis k.OPENAI_MAX_AUSGABE (#5694).
     max_tokens: Optional[int] = Field(default=None, ge=1, le=100000)
@@ -60,6 +63,8 @@ class KetteRumpf(BaseModel):
         if not self.budget_s <= hoechstens:
             raise ValueError(f"budget_s hoechstens {hoechstens:g} s ({k.BUDGET_HOECHSTENS_ENV})")
         namen = [w.weg for w in (self.wege or [])]
+        if self.nur_wege and not namen:
+            raise ValueError("nur_wege braucht mindestens einen Weg in wege")
         if len(namen) != len(set(namen)):
             raise ValueError("jeder Weg hoechstens einmal")
         for w in self.wege or []:
@@ -130,6 +135,18 @@ async def kette_endpoint(body: KetteRumpf,
                          x_agent_name: Optional[str] = Header(default=None, alias="X-Agent-Name")):
     aufrufer = _aufrufer(authorization, x_agent_name)
     wahl = {w.weg: w.model_dump() for w in (body.wege or [])}
+    reihe = None
+    if body.nur_wege:
+        # #7223: Jeder genannte Weg muss in KI_KETTE stehen. Kein Ersatz durch einen anderen
+        # Anbieter: Der Aufrufer hat genau diese verlangt.
+        frei = k.kette()
+        fehlt = [w.weg for w in body.wege if w.weg not in frei]
+        if fehlt:
+            logger.info("kette: caller=%s status=403 nur_wege %s nicht in %s", aufrufer, ",".join(fehlt), k.KETTE_ENV)
+            raise HTTPException(status_code=403, detail={
+                "error": "weg_nicht_freigegeben", "weg": fehlt[0], "wege": fehlt,
+                "hint": f"Diese Instanz fuehrt {', '.join(fehlt)} nicht in {k.KETTE_ENV}."})
+        reihe = [w.weg for w in body.wege]
     if k.OPENAI_WEG in wahl and k.OPENAI_WEG not in k.kette():
         # #5694: Ein bezahlter Weg laeuft nur, wenn die Instanz ihn nennt. Kein Rueckfall auf
         # die uebrigen Wege: Der Aufrufer hat ausdruecklich diesen verlangt.
@@ -141,7 +158,8 @@ async def kette_endpoint(body: KetteRumpf,
     rufen = rufer(body.prompt, body.system, body.max_tokens)
     try:
         erg = await k.laufen(rufen, wahl, body.budget_s, body.nur_erster_weg,
-                             t.CLI_FRIST.set, t.CLI_FRIST.reset)
+                             t.CLI_FRIST.set, t.CLI_FRIST.reset, reihe=reihe,
+                             ohne_rueckfall=body.nur_wege)
     except HTTPException as e:
         logger.info("kette: caller=%s status=%s", aufrufer, e.status_code)
         raise

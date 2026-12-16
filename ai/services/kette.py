@@ -156,9 +156,10 @@ Rufer = Callable[[str, str, Optional[str]], Awaitable[object]]
 async def laufen(rufen: Rufer, wahl: Dict[str, dict], budget_s: float, nur_erster_weg: bool,
                  frist_setzen: Callable[[Optional[float]], object],
                  frist_zuruecksetzen: Callable[[object], None],
-                 reihe: Optional[List[str]] = None) -> dict:
-    """Huelle um _laufen: stellt den Rueckfall-Schalter von agy danach wieder her (#5044)."""
-    marke = agy_rueckfall.OHNE_RUECKFALL.set(agy_rueckfall.OHNE_RUECKFALL.get())
+                 reihe: Optional[List[str]] = None, ohne_rueckfall: bool = False) -> dict:
+    """Huelle um _laufen: stellt den Rueckfall-Schalter von agy danach wieder her (#5044).
+    `ohne_rueckfall` (#7223, nur_wege): agy weicht auf kein anderes Modell aus, auch nicht als letzter Weg."""
+    marke = agy_rueckfall.OHNE_RUECKFALL.set(agy_rueckfall.OHNE_RUECKFALL.get() or ohne_rueckfall)
     try:
         return await _laufen(rufen, wahl, budget_s, nur_erster_weg, frist_setzen, frist_zuruecksetzen, reihe)
     finally:
@@ -173,8 +174,9 @@ async def _laufen(rufen: Rufer, wahl: Dict[str, dict], budget_s: float, nur_erst
     die feste Endantwort (429 kontingent, 503 wege_fehler/cli_fehlt, 504 budget) bzw.
     den Fehler der Anfrage (4xx) unveraendert.
 
-    `reihe` setzt nur der Server selbst (#4095: /ai/verarbeitung nach der
-    Konfiguration der Instanz), nie ein Aufrufer. Ohne sie gilt KI_KETTE."""
+    `reihe` setzt der Server (#4095: /ai/verarbeitung nach der Konfiguration der Instanz) oder
+    /ai/kette mit `nur_wege` (#7223): dann nur Wege, die schon in KI_KETTE stehen, geprueft in
+    kette_routes vor dem ersten Aufruf. Ohne sie gilt KI_KETTE."""
     reihe = [w for w in reihe if w in WEGE] if reihe is not None else kette()
     if nur_erster_weg:
         reihe = reihe[:1]

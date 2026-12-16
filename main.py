@@ -45,7 +45,18 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 from ai.services import privat_journal as _privat_journal  # noqa: E402  6701/I21
-_privat_journal.installieren("uvicorn", "uvicorn.error")
+from ai.services import log_ohne_inhalt as _ohne_inhalt  # noqa: E402  #7223
+
+
+def _journal_filter_installieren() -> None:
+    """Filter an alle Handler der Wurzel und von uvicorn: beim Import und noch einmal beim Start, weil uvicorn
+    seine Handler erst dann anlegt. 6701/I21: Zeilen privater Konten ohne Inhalt. #7223: Ausnahmen ohne Text,
+    auch in der Zeile, die uvicorn nach einer 500 schreibt (ReviewCodex 35205)."""
+    _privat_journal.installieren("uvicorn", "uvicorn.error")
+    _ohne_inhalt.installieren("uvicorn", "uvicorn.error")
+
+
+_journal_filter_installieren()
 from ai.clients.storage_abruf import AnfrageAusProtokoll  # noqa: E402
 logging.getLogger("httpx").addFilter(AnfrageAusProtokoll())
 
@@ -917,7 +928,8 @@ def root():
 @app.exception_handler(Exception)
 async def global_exception_handler(request: Request, exc: Exception):
     """Global exception handler"""
-    logger.error(f"Unhandled exception: {exc}", exc_info=True)
+    # #7223: Text einer Ausnahme kann Gespraechsdaten tragen
+    logger.error("Unhandled exception: %s\n%s", _ohne_inhalt.ausnahme(exc), _ohne_inhalt.stapel(exc))
     return JSONResponse(
         status_code=500,
         content={
@@ -938,8 +950,8 @@ async def startup_event():
         import asyncio as _asyncio
         _asyncio.get_event_loop().create_task(codex_konten_routes.mess_schleife())
         logger.info("codex-konten: Messschleife gestartet")
-    # 6701/I21: Journal-Filter auch an Handlern, die uvicorn erst beim Start anlegt
-    _privat_journal.installieren("uvicorn", "uvicorn.error")
+    # 6701/I21, #7223: Journal-Filter auch an Handlern, die uvicorn erst beim Start anlegt
+    _journal_filter_installieren()
     # 6701/I21 (ersetzt #4410): alte Auftragsdateien und Bildkopien im Takt aufraeumen
     if (os.getenv("AUFRAEUMEN_TAKT") or "an").strip().lower() != "aus":
         import asyncio as _asyncio

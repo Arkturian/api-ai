@@ -332,10 +332,12 @@ def test_vorlesen_hat_ein_eigenes_recht():
 
 
 
-def test_kosten_kopf_nur_an_den_zwei_portalpfaden():
-    """ReviewCodex 33445: /ai/jev mit ai:jev buchte auf den genannten Mandanten. Recht allein genuegt nicht."""
+def test_kosten_kopf_nur_an_den_freigegebenen_pfaden():
+    """ReviewCodex 33445: /ai/jev mit ai:jev buchte auf den genannten Mandanten. Recht allein genuegt nicht.
+    #7223: dazu die Kette mit ai:text (Mitschnitt der content-api)."""
     from ai.services import kostenbuch as kb
-    gut = [("POST", "/ai/tts/sprechen", "ai:tts:sprechen"), ("POST", "/ai/transcribe", "ai:transcribe")]
+    gut = [("POST", "/ai/tts/sprechen", "ai:tts:sprechen"), ("POST", "/ai/transcribe", "ai:transcribe"),
+           ("POST", "/ai/kette", "ai:text")]
     for m, p, r in gut:
         assert kb.kosten_mandant(m, p, {"recht": r}, "user-a") == "user-a"
         assert kb.kosten_mandant(m, p, {"recht": r}, "User A") is None
@@ -361,3 +363,31 @@ def test_kosten_kopf_an_chatgpt_bleibt_wirkungslos(client, chatgpt, monkeypatch)
     h = {**_kopf(_token(sub="service:cloud-api")), "X-Kosten-Mandant": "user-fremd"}
     assert client.post("/ai/chatgpt", headers=h, json={"prompt": "x"}).status_code == 200
     assert gesehen and "kosten_mandant" not in gesehen[0] and gesehen[0]["tenant"] == "arkturian"
+
+
+def test_kette_bucht_auf_den_genannten_mandanten(client, monkeypatch, tmp_path):
+    """#7223 am echten Pfad: Dienstausweis mit ai:text, Kette nur ueber codex, Kosten beim Menschen."""
+    from ai.services import kette as kt
+    from ai.services import kostenbuch as kb
+    monkeypatch.setenv("KOSTENBUCH_DIR", str(tmp_path / "kb"))
+    monkeypatch.setenv(kt.KETTE_ENV, "agy,codex")
+    gerufen = []
+
+    async def codex(prompt, model=None, api_key=None, request=None, x_api_key=None):
+        gerufen.append("codex")
+        kb.buchen(anbieter="codex", art="abo", modell=model, tokens_ein=10, tokens_aus=5)
+        return tr.AIResponse(response="Protokoll", model=model)
+
+    async def agy(*a, **k):
+        raise AssertionError("agy darf unter nur_wege nicht laufen")
+    monkeypatch.setattr(tr, "chatgpt_endpoint", codex)
+    monkeypatch.setattr(tr, "gemini_endpoint", agy)
+    h = {**_kopf(_token(sub="service:content-api", permissions=["ai:text"])),
+         "X-Kosten-Mandant": "user-a1b2", "X-Dienst": "mitschnitt"}
+    r = client.post("/ai/kette", headers=h, json={"prompt": "Transkript", "nur_wege": True,
+                                                    "wege": [{"weg": "codex"}]})
+    assert r.status_code == 200, r.text
+    z = [x for x in _gebucht(tmp_path) if x["anbieter"] == "codex"]
+    assert gerufen == ["codex"] and len(z) == 1
+    assert (z[0]["tenant"], z[0].get("tenant_quelle"), z[0]["dienst"], z[0]["aufrufer"]) == (
+        "user-a1b2", "kosten_kopf", "mitschnitt", "service:content-api")
