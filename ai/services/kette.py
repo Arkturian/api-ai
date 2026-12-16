@@ -174,8 +174,9 @@ async def _laufen(rufen: Rufer, wahl: Dict[str, dict], budget_s: float, nur_erst
     die feste Endantwort (429 kontingent, 503 wege_fehler/cli_fehlt, 504 budget) bzw.
     den Fehler der Anfrage (4xx) unveraendert.
 
-    `reihe` setzt nur der Server selbst (#4095: /ai/verarbeitung nach der
-    Konfiguration der Instanz), nie ein Aufrufer. Ohne sie gilt KI_KETTE."""
+    `reihe` setzt der Server (#4095: /ai/verarbeitung nach der Konfiguration der Instanz) oder
+    /ai/kette mit `nur_wege` (#7223): dann nur Wege, die schon in KI_KETTE stehen, geprueft in
+    kette_routes vor dem ersten Aufruf. Ohne sie gilt KI_KETTE."""
     reihe = [w for w in reihe if w in WEGE] if reihe is not None else kette()
     if nur_erster_weg:
         reihe = reihe[:1]

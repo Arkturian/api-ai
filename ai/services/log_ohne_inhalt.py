@@ -41,3 +41,21 @@ def beschreiben(text: Optional[str]) -> str:
     roh = text if isinstance(text, str) else str(text)
     abdruck = hashlib.sha256(roh.encode("utf-8", "replace")).hexdigest()[:8]
     return f"laenge={len(roh)} abdruck={abdruck} art={fehlerart(roh)}"
+
+
+def ausnahme(e: BaseException) -> str:
+    """Eine Ausnahme fuers Journal: Typ und `beschreiben` ihres Texts. Der Text einer Ausnahme kann Antwort
+    oder Prompt tragen (ReviewCodex 35125: pydantic nennt den Wert in `input_value`)."""
+    return f"typ={type(e).__name__} {beschreiben(str(e))}"
+
+
+def stapel(e: BaseException) -> str:
+    """Nur die Aufrufstellen (Datei, Zeile, Quelltext), ohne die Schlusszeile mit dem Text der Ausnahme."""
+    import traceback
+    return "".join(traceback.format_tb(e.__traceback__)).rstrip()
+
+
+def status_wort(wert) -> str:
+    """Ein Statuswort einer CLI (`ERROR`, `failed`) unveraendert, alles andere nur als `?`."""
+    s = str(wert or "")
+    return s if re.fullmatch(r"[A-Za-z_]{1,20}", s) else "?"

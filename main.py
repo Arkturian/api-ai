@@ -917,7 +917,8 @@ def root():
 @app.exception_handler(Exception)
 async def global_exception_handler(request: Request, exc: Exception):
     """Global exception handler"""
-    logger.error(f"Unhandled exception: {exc}", exc_info=True)
+    from ai.services import log_ohne_inhalt as _oi   # #7223: Text einer Ausnahme kann Gespraechsdaten tragen
+    logger.error("Unhandled exception: %s\n%s", _oi.ausnahme(exc), _oi.stapel(exc))
     return JSONResponse(
         status_code=500,
         content={

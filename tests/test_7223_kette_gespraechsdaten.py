@@ -82,6 +82,11 @@ FAELLE = {
     "agy_stderr": ("agy", 0, json.dumps({"status": "SUCCESS", "response": "ok",
                                          "usage": {"input_tokens": 1, "output_tokens": 1}}), f"stderr {MERK}"),
     "agy_leer": ("agy", 1, "", f"stderr {MERK}"),
+    # ReviewCodex 35125: gueltiges Fehler-JSON von agy, Claude mit unerwartetem Format (pydantic nennt input_value)
+    "agy_status_error": ("agy", 0, json.dumps({"status": "ERROR", "error": f"kaputt {MERK}", "response": ""}), ""),
+    "claude_formatwechsel": ("claude", 0, json.dumps({"type": "result", "is_error": False,
+                                                      "result": [MERK],   # kurz: pydantic kuerzt lange Werte
+                                                      "usage": {"input_tokens": 1, "output_tokens": 1}}), ""),
 }
 
 
@@ -214,3 +219,33 @@ def test_kosten_kopf_gilt_an_der_kette_mit_ai_text():
     assert kb.kosten_mandant("POST", "/ai/kette", None, "user-a1b2") is kb._FEHLT
     for p in ("/ai/claude", "/ai/gemini", "/ai/kette/"):
         assert kb.kosten_mandant("POST", p, {"recht": "ai:text"}, "user-a1b2") is kb._FEHLT, p
+
+
+def test_grok_fehler_kommt_nicht_ins_journal(client, cli, caplog):
+    cli.aus = json.dumps({"status": "error", "message": f"kaputt {MERK}"})
+    caplog.set_level(logging.DEBUG)
+    r = client.post("/ai/grok", json={"prompt": f"Transkript {MERK}"})
+    assert cli.befehle and r.status_code == 502
+    assert MERK not in _journal(caplog) and "laenge=" in _journal(caplog)
+
+
+def test_globaler_fehlerfaenger_ohne_text(monkeypatch, caplog):
+    """Eine Ausnahme, die bis zum Fehlerfaenger durchlaeuft, steht nur mit Typ und Aufrufstellen im Journal."""
+    caplog.set_level(logging.DEBUG)
+
+    def wirft():
+        raise ValueError(f"Antwort {MERK}")
+    try:
+        wirft()
+    except ValueError as e:
+        r = asyncio.run(main.global_exception_handler(None, e))
+    assert r.status_code == 500
+    j = _journal(caplog)
+    assert MERK not in j and "typ=ValueError" in j and "wirft()" in j
+
+
+def test_claude_ohne_sitzungsablage(client, cli, monkeypatch):
+    weg, cli.rc, cli.aus, cli.err = FAELLE["claude_ok"]
+    monkeypatch.setenv(k.KETTE_ENV, weg)
+    assert client.post("/ai/kette", json={"prompt": "x"}).status_code == 200
+    assert "--no-session-persistence" in cli.befehle[0]

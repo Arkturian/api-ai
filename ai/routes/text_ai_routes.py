@@ -1463,7 +1463,8 @@ async def _claude_mit_rechten(
             logger.info("claude: localized %d storage image(s) to /tmp" % len(_imgs))
         # #3607: Der Prompt geht ueber stdin. `-p` ist ein Schalter ohne Wert:
         # Als Argument wuerde ein Text mit fuehrendem `-` als CLI-Option gelesen.
-        cmd = ["claude", "-p", "--output-format", "json"]
+        # #7223: keine Sitzungsdatei unter CLAUDE_CONFIG_DIR/projects; der Dienst setzt nie eine Sitzung fort.
+        cmd = ["claude", "-p", "--output-format", "json", "--no-session-persistence"]
 
         # Add model - default to sonnet (günstig), user can override with opus/haiku
         selected_model = model or "sonnet"
@@ -1697,10 +1698,8 @@ async def _claude_mit_rechten(
     except HTTPException:
         raise
     except Exception as e:
-        import traceback
         error_msg = f"{type(e).__name__}: {str(e)}"
-        logger.error(f"Claude error: {error_msg}")
-        logger.error(f"Traceback: {traceback.format_exc()}")
+        logger.error("Claude error: %s\n%s", _ohne_inhalt.ausnahme(e), _ohne_inhalt.stapel(e))   # #7223
         raise HTTPException(status_code=500, detail=error_msg)
 
 
@@ -2448,10 +2447,8 @@ async def _chatgpt_einmal(
     except HTTPException:
         raise
     except Exception as e:
-        import traceback
         error_msg = f"{type(e).__name__}: {str(e)}"
-        logger.error(f"Codex error: {error_msg}")
-        logger.error(f"Traceback: {traceback.format_exc()}")
+        logger.error("Codex error: %s\n%s", _ohne_inhalt.ausnahme(e), _ohne_inhalt.stapel(e))   # #7223
         raise HTTPException(status_code=500, detail=error_msg)
 
 
@@ -2649,7 +2646,8 @@ async def grok_endpoint(
             grok_error = (
                 cli_response.get("message") or cli_response.get("error") or raw_output[:300]
             )
-            logger.error(f"grok CLI returned error: {grok_error!r} (returncode={result.returncode})")
+            logger.error("grok CLI returned error: %s (returncode=%s)", _ohne_inhalt.beschreiben(str(grok_error)),
+                         result.returncode)   # #7223
             raise HTTPException(
                 status_code=502,
                 detail={
@@ -2691,10 +2689,8 @@ async def grok_endpoint(
     except HTTPException:
         raise
     except Exception as e:
-        import traceback
         error_msg = f"{type(e).__name__}: {str(e)}"
-        logger.error(f"Grok CLI error: {error_msg}")
-        logger.error(f"Traceback: {traceback.format_exc()}")
+        logger.error("Grok CLI error: %s\n%s", _ohne_inhalt.ausnahme(e), _ohne_inhalt.stapel(e))   # #7223
         raise HTTPException(status_code=500, detail=error_msg)
 
 
@@ -3421,10 +3417,8 @@ async def _gemini_einmal(
         _lauf["usage"] = cli_response.get("usage")
         if status and status != "SUCCESS":
             agy_error = cli_response.get("error") or ""
-            logger.error(
-                f"agy CLI returned status={status!r} error={agy_error!r} "
-                f"(returncode={result.returncode})"
-            )
+            logger.error("agy CLI returned status=%s error: %s (returncode=%s)", _ohne_inhalt.status_wort(status),
+                         _ohne_inhalt.beschreiben(str(agy_error)), result.returncode)   # #7223
             # #3645: `alt_error` haelt den bisherigen Code im Text, die cloud-api
             # erkennt daran noch den agy-Fehler.
             _agy_fest = _cli_fehler_agy(agy_error, status)
@@ -3501,10 +3495,8 @@ async def _gemini_einmal(
         raise
     except Exception as e:
         _agy_lauf_buchen(_lauf, model, "fehler")
-        import traceback
         error_msg = f"{type(e).__name__}: {str(e)}"
-        logger.error(f"Gemini CLI error: {error_msg}")
-        logger.error(f"Traceback: {traceback.format_exc()}")
+        logger.error("Gemini CLI error: %s\n%s", _ohne_inhalt.ausnahme(e), _ohne_inhalt.stapel(e))   # #7223
         raise HTTPException(status_code=500, detail=error_msg)
 
 
@@ -3655,10 +3647,8 @@ async def gemini_vision_endpoint(
     except HTTPException:
         raise
     except Exception as e:
-        import traceback
         error_msg = f"{type(e).__name__}: {str(e)}"
-        logger.error(f"Gemini Vision (CLI bridge) error: {error_msg}")
-        logger.error(f"Traceback: {traceback.format_exc()}")
+        logger.error("Gemini Vision (CLI bridge) error: %s\n%s", _ohne_inhalt.ausnahme(e), _ohne_inhalt.stapel(e))   # #7223
         raise HTTPException(status_code=500, detail=error_msg)
 
 
