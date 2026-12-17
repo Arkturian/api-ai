@@ -169,7 +169,8 @@ class DeepSeekCostTracker:
     # ── Public track method ───────────────────────────────────────────
 
     def track_text(
-        self, model: str, input_tokens: int, output_tokens: int
+        self, model: str, input_tokens: int, output_tokens: int,
+        genauigkeit: str = "gezaehlt", ergebnis: Optional[str] = None,
     ) -> None:
         """Track a DeepSeek V4 chat-completion call. Routes to master if
         client mode, otherwise tracks locally.
@@ -189,10 +190,11 @@ class DeepSeekCostTracker:
                     f"deepseek_cost_tracker: master post failed ({e}); "
                     f"falling back to local — cap may temporarily lag"
                 )
-        self._track_local(model, input_tokens, output_tokens)
+        self._track_local(model, input_tokens, output_tokens, genauigkeit, ergebnis)
 
     def _track_local(
-        self, model: str, input_tokens: int, output_tokens: int
+        self, model: str, input_tokens: int, output_tokens: int,
+        genauigkeit: str = "gezaehlt", ergebnis: Optional[str] = None,
     ) -> None:
         cost_usd, cost_eur = self._cost_for_call(model, input_tokens, output_tokens)
         if cost_usd <= 0:
@@ -222,11 +224,24 @@ class DeepSeekCostTracker:
             self._check_thresholds()
         from ai.services import kostenbuch as _kb   # #4127
         _kb.buchen(anbieter="deepseek", art="geld", modell=model, tokens_ein=input_tokens,
-                   tokens_aus=output_tokens, usd=cost_usd)
+                   tokens_aus=output_tokens, usd=cost_usd, genauigkeit=genauigkeit, ergebnis=ergebnis)
         logger.info(
             f"DeepSeek tracked: text/{model} in={input_tokens} out={output_tokens} "
             f"= {cost_eur:.6f}EUR (total: {self._usage_data['total_cost_eur']:.4f}EUR)"
         )
+
+    # ── Fuer Reservierungen (#7228) ───────────────────────────────────
+
+    def kosten_usd(self, model: str, input_tokens: int, output_tokens: int) -> float:
+        return self._cost_for_call(model, input_tokens, output_tokens)[0]
+
+    def stand_eur(self) -> float:
+        """Gebuchte Kosten des Monats, frisch aus der Datei (zweiter uvicorn-Prozess)."""
+        self._maybe_reload_from_file()
+        with self._data_lock:
+            if self._usage_data.get("month") != datetime.now().strftime("%Y-%m"):
+                return 0.0
+            return float(self._usage_data.get("total_cost_eur", 0) or 0)
 
     # ── Block-decision + status ───────────────────────────────────────
 

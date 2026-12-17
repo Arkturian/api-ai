@@ -216,9 +216,10 @@ class MinimaxCostTracker:
 
     # ── Public track methods (one per metering shape) ─────────────────
 
-    def track_text(self, model: str, input_tokens: int, output_tokens: int) -> None:
+    def track_text(self, model: str, input_tokens: int, output_tokens: int,
+                   genauigkeit: str = "gezaehlt", ergebnis: Optional[str] = None) -> None:
         self._track(
-            "text", model,
+            "text", model, buchung={"genauigkeit": genauigkeit, "ergebnis": ergebnis},
             input_tokens=input_tokens, output_tokens=output_tokens,
         )
 
@@ -237,7 +238,7 @@ class MinimaxCostTracker:
     def track_music(self, model: str = "minimax-music-2.6", num_tracks: int = 1) -> None:
         self._track("music", model, num_tracks=num_tracks)
 
-    def _track(self, modality: str, model: str, **units) -> None:
+    def _track(self, modality: str, model: str, buchung: Optional[dict] = None, **units) -> None:
         """Internal: dispatch local-vs-master tracking. Client mode posts
         to master with retry-on-failure fallback to local file so a
         master outage doesn't silently lose accounting.
@@ -251,9 +252,9 @@ class MinimaxCostTracker:
                     f"minimax_cost_tracker: master post failed ({e}); "
                     f"falling back to local — cap may temporarily lag"
                 )
-        self._track_local(modality, model, **units)
+        self._track_local(modality, model, buchung, **units)
 
-    def _track_local(self, modality: str, model: str, **units) -> None:
+    def _track_local(self, modality: str, model: str, buchung: Optional[dict] = None, **units) -> None:
         cost_usd, cost_eur = self._cost_for_call(model, **units)
         if cost_usd <= 0:
             return
@@ -279,11 +280,25 @@ class MinimaxCostTracker:
         from ai.services import kostenbuch as _kb   # #4127
         _kb.buchen(anbieter="minimax", art="geld", modell=model, usd=cost_usd,
                    tokens_ein=units.get("input_tokens", 0), tokens_aus=units.get("output_tokens", 0),
-                   zeichen=units.get("chars", 0), anzahl=units.get("num_images") or units.get("num_tracks") or 1)
+                   zeichen=units.get("chars", 0), anzahl=units.get("num_images") or units.get("num_tracks") or 1,
+                   **(buchung or {}))
         logger.info(
             f"MiniMax tracked: {modality}/{model} = {cost_eur:.6f}EUR "
             f"(total: {self._usage_data['total_cost_eur']:.4f}EUR)"
         )
+
+    # ── Fuer Reservierungen (#7228) ───────────────────────────────────
+
+    def kosten_usd(self, model: str, input_tokens: int, output_tokens: int) -> float:
+        return self._cost_for_call(model, input_tokens=input_tokens, output_tokens=output_tokens)[0]
+
+    def stand_eur(self) -> float:
+        """Gebuchte Kosten des Monats, frisch aus der Datei (zweiter uvicorn-Prozess)."""
+        self._maybe_reload_from_file()
+        with self._data_lock:
+            if self._usage_data.get("month") != datetime.now().strftime("%Y-%m"):
+                return 0.0
+            return float(self._usage_data.get("total_cost_eur", 0) or 0)
 
     # ── Block-decision + status ───────────────────────────────────────
 

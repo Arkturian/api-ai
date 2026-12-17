@@ -41,16 +41,29 @@ STROM = _sse(
 
 
 class Zaehler:
-    def __init__(self):
+    """Attrappe mit der Schnittstelle der Kostenzaehler (DeepSeek, MiniMax)."""
+
+    def __init__(self, data_dir):
         self.gebucht = []
         self.sperre = False
+        self.data_dir = data_dir
+        self.monthly_budget_eur = 25.0
+        self.stand = 0.0
 
     def should_block_request(self):
         return self.sperre
 
-    def track_text(self, model, input_tokens, output_tokens):
+    def kosten_usd(self, model, ein, aus):
+        return (ein * 0.27 + aus * 1.10) / 1_000_000
+
+    def stand_eur(self):
+        return self.stand
+
+    def track_text(self, model, input_tokens, output_tokens, genauigkeit="gezaehlt", ergebnis=None):
         from ai.services import aufruf
+        self.stand += self.kosten_usd(model, input_tokens, output_tokens) / 1.05
         self.gebucht.append((model, input_tokens, output_tokens, (aufruf.KONTEXT.get() or {}).get("aufrufer")))
+        self.arten = getattr(self, "arten", []) + [(genauigkeit, ergebnis)]
 
 
 class Anbieter:
@@ -64,8 +77,8 @@ class Anbieter:
 
 
 @pytest.fixture
-def welt(monkeypatch):
-    a, z = Anbieter(), Zaehler()
+def welt(monkeypatch, tmp_path):
+    a, z = Anbieter(), Zaehler(tmp_path)
     monkeypatch.setenv("DEEPSEEK_API_KEY", SCHLUESSEL)
     monkeypatch.delenv("DEEPSEEK_ANTHROPIC_BASE_URL", raising=False)
     monkeypatch.delenv("ZAI_API_KEY", raising=False)
@@ -229,7 +242,81 @@ def test_count_tokens_ohne_buchung(welt, client):
 
 
 def test_sse_leser_ueber_stueckgrenzen():
-    leser = ad.SseLeser()
-    for i in range(0, len(STROM), 7):
-        leser.futter(STROM[i:i + 7])
+    leser = ad.SseFilter("deepseek")
+    aus = b"".join(leser.futter(STROM[i:i + 7]) for i in range(0, len(STROM), 7)) + leser.rest()
+    assert aus == STROM
     assert ad.tokens(leser.usage) == (1000, 80) and leser.fertig
+
+
+# --- Zweitpruefung ReviewCodex 35968: Reservierung, Abbruch, Fehlertext ------------------
+
+def _reservierungen(z):
+    import glob
+    d = {}
+    for p in glob.glob(str(z.data_dir / "deepseek_reservierungen_*.json")):
+        d.update(json.loads(open(p).read()))
+    return d
+
+
+def test_rest_reicht_nicht_429_ohne_aufruf(welt, client):
+    welt.zaehler.stand = 25.0 - 0.0005          # Hoechstbetrag fuer 1000 Ausgabetokens ~0,001 EUR
+    r = _post(client)
+    assert (r.status_code, r.json()["error"]["code"]) == (429, "monatsdeckel")
+    assert welt.anfragen == [] and welt.zaehler.gebucht == []
+
+
+def test_buchung_geschaetzt_und_reservierung_frei(welt, client):
+    assert _post(client).status_code == 200
+    assert welt.zaehler.arten == [("geschaetzt", None)]
+    assert _reservierungen(welt.zaehler) == {}
+
+
+def test_strom_ohne_message_stop_bucht_hoechstbetrag_als_fehler(welt, client):
+    welt.antwort = httpx.Response(200, content=STROM.split(b"event: message_delta")[0])
+    r = _post(client, rumpf={**RUMPF, "stream": True})
+    assert r.status_code == 200
+    (modell, ein, aus, wer), = welt.zaehler.gebucht
+    assert aus == RUMPF["max_tokens"] and ein > 0 and wer == "Tester"
+    assert welt.zaehler.arten == [("geschaetzt", "fehler")]
+    assert _reservierungen(welt.zaehler) == {}
+
+
+def test_ablehnung_4xx_gibt_frei_ohne_buchung(welt, client):
+    welt.antwort = httpx.Response(400, json={"error": {"type": "invalid_request_error", "message": "x"}})
+    assert _post(client).status_code == 400
+    assert welt.zaehler.gebucht == [] and _reservierungen(welt.zaehler) == {}
+
+
+def test_5xx_bucht_hoechstbetrag(welt, client):
+    welt.antwort = httpx.Response(500, json={"error": {"type": "api_error", "message": "x"}})
+    assert _post(client).status_code == 502
+    assert welt.zaehler.arten == [("geschaetzt", "fehler")]
+
+
+def test_buchung_scheitert_reservierung_bleibt(welt, client, monkeypatch):
+    def kaputt(*a, **k):
+        raise RuntimeError("zaehler")
+    monkeypatch.setattr(welt.zaehler, "track_text", kaputt)
+    assert _post(client).status_code == 200
+    (eintrag,) = _reservierungen(welt.zaehler).values()
+    assert eintrag["haengt"] is True
+    # Die haengende Reservierung zaehlt weiter: passt der naechste Aufruf nur ohne sie, kommt 429.
+    welt.zaehler.stand = 25.0 - 1.5 * eintrag["usd"] / 1.05
+    r = _post(client)
+    assert (r.status_code, r.json()["error"]["code"]) == (429, "monatsdeckel")
+
+
+def test_freie_fehlerart_geht_nicht_hinaus(welt, client):
+    welt.antwort = httpx.Response(400, json={"error": {"type": "DIAGNOSE_frei", "message": "geheim"}})
+    r = _post(client)
+    assert r.status_code == 400 and "DIAGNOSE_frei" not in r.text and "geheim" not in r.text
+    assert r.json()["error"]["type"] == "api_error"
+
+
+def test_fehlerereignis_ueber_stueckgrenzen_ersetzt():
+    roh = _sse({"type": "message_start", "message": {"usage": {"input_tokens": 3}}},
+               {"type": "error", "error": {"type": "overloaded_error", "message": "MARKER"}})
+    f = ad.SseFilter("deepseek")
+    aus = b"".join(f.futter(roh[i:i + 5]) for i in range(0, len(roh), 5)) + f.rest()
+    assert b"MARKER" not in aus and b"overloaded_error" in aus and f.fehler
+    assert aus.startswith(roh.split(b"event: error")[0])
