@@ -356,3 +356,14 @@ def test_eingabe_obergrenze_in_bytes():
     _, _, _, n = ad.vorbereiten(ad.ANBIETER["deepseek"], rumpf)
     assert n >= 900                                  # 300 CJK-Zeichen = 900 Bytes
     assert ad.__name__ and n == len(json.dumps(rumpf, ensure_ascii=False).encode())
+
+
+def test_fehlendes_recht_nennt_klaren_satz(welt, client):
+    """Cloud 447d27c4: ruhende Agenten scheitern beim ersten Aufruf mit einem klaren Satz."""
+    r = _post(client, kopf={**GUT, "Authorization": "Bearer ohne"})
+    assert r.status_code == 403
+    assert r.json()["error"]["message"].startswith("Dieser Agent braucht eine Freigabe für DeepSeek")
+    r = _post(client, kopf={**GUT, "Authorization": "Bearer ohne"}, anbieter="minimax",
+              rumpf={**RUMPF, "model": "MiniMax-M3"})
+    assert r.json()["error"]["message"].startswith("Dieser Agent braucht eine Freigabe für MiniMax")
+    assert welt.anfragen == []

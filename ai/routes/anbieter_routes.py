@@ -26,6 +26,16 @@ def recht(anbieter: str) -> str:
     return f"{RECHT_PRAEFIX}{anbieter}"
 
 
+#: Anzeigename fuer den Satz, den Claude Code dem Menschen zeigt (Cloud 447d27c4)
+ANZEIGE = {"deepseek": "DeepSeek", "minimax": "MiniMax", "zai": "Z.ai"}
+
+
+def freigabe_satz(anbieter: str) -> str:
+    """Klarer Satz bei fehlendem Recht; ruhende Agenten bekommen das Recht erst bei Bedarf."""
+    name = ANZEIGE.get(anbieter, anbieter)
+    return f"Dieser Agent braucht eine Freigabe für {name} (Recht {recht(anbieter)}, Vergabe über AuthAPI)."
+
+
 def _fehler_antwort(e: HTTPException) -> JSONResponse:
     d = e.detail if isinstance(e.detail, dict) and e.detail.get("type") == "error" else {
         "type": "error", "error": {"type": "api_error", "message": str(e.detail)}}
@@ -55,7 +65,7 @@ def _anmelden(authorization: Optional[str], anbieter: str) -> str:
     if name:
         return name
     if code == "permission_missing":
-        raise fehler(403, f"Recht {recht(anbieter)} fehlt (Vergabe ueber AuthAPI)", code=code)
+        raise fehler(403, freigabe_satz(anbieter), code=code)
     if code == "agent_jwt_required":
         raise fehler(403, "Nur Agenten-JWT", code=code)
     raise fehler(401, "Agenten-JWT im Kopf Authorization noetig", code="unauthorized")
