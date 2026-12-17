@@ -35,6 +35,8 @@ from typing import Optional
 
 import httpx
 
+from ai.services.zaehler_datei import DateiZaehler
+
 logger = logging.getLogger(__name__)
 
 
@@ -55,7 +57,7 @@ DEEPSEEK_PRICING = {
 EUR_USD_RATE = 1.05
 
 
-class DeepSeekCostTracker:
+class DeepSeekCostTracker(DateiZaehler):
     """Singleton cost tracker for DeepSeek V4 chat-completion usage."""
 
     _instance: Optional["DeepSeekCostTracker"] = None
@@ -131,15 +133,6 @@ class DeepSeekCostTracker:
             logger.error(f"Failed to load deepseek usage data: {e}")
             self._reset_monthly_data()
 
-    def _save_data(self) -> None:
-        try:
-            self.data_dir.mkdir(parents=True, exist_ok=True)
-            self._usage_data["alerts_sent"] = list(self._alerts_sent)
-            self._usage_data["last_updated"] = datetime.now().isoformat()
-            with open(self.data_file, "w") as f:
-                json.dump(self._usage_data, f, indent=2)
-        except Exception as e:
-            logger.error(f"Failed to save deepseek usage data: {e}")
 
     def _reset_monthly_data(self) -> None:
         self._usage_data = {
@@ -169,13 +162,14 @@ class DeepSeekCostTracker:
     # ── Public track method ───────────────────────────────────────────
 
     def track_text(
-        self, model: str, input_tokens: int, output_tokens: int
-    ) -> None:
+        self, model: str, input_tokens: int, output_tokens: int,
+        genauigkeit: str = "gezaehlt", ergebnis: Optional[str] = None,
+    ) -> bool:
         """Track a DeepSeek V4 chat-completion call. Routes to master if
-        client mode, otherwise tracks locally.
+        client mode, otherwise tracks locally. False: lokal nicht gespeichert (#7228).
         """
         if input_tokens <= 0 and output_tokens <= 0:
-            return
+            return True
         if self.master_url and self.shared_secret:
             try:
                 self._post_to_master(
@@ -183,50 +177,64 @@ class DeepSeekCostTracker:
                     input_tokens=input_tokens,
                     output_tokens=output_tokens,
                 )
-                return
+                return True
             except Exception as e:
                 logger.error(
                     f"deepseek_cost_tracker: master post failed ({e}); "
                     f"falling back to local — cap may temporarily lag"
                 )
-        self._track_local(model, input_tokens, output_tokens)
+        return self._track_local(model, input_tokens, output_tokens, genauigkeit, ergebnis)
 
     def _track_local(
-        self, model: str, input_tokens: int, output_tokens: int
-    ) -> None:
+        self, model: str, input_tokens: int, output_tokens: int,
+        genauigkeit: str = "gezaehlt", ergebnis: Optional[str] = None,
+    ) -> bool:
+        """Bucht lokal. True, wenn die Monatsdatei den Betrag sicher traegt (#7228)."""
         cost_usd, cost_eur = self._cost_for_call(model, input_tokens, output_tokens)
         if cost_usd <= 0:
-            return
-        with self._data_lock:
-            current_month = datetime.now().strftime("%Y-%m")
-            if self._usage_data.get("month") != current_month:
-                self._reset_monthly_data()
-            self._usage_data["total_cost_usd"] += cost_usd
-            self._usage_data["total_cost_eur"] += cost_eur
-            self._usage_data["request_count"] += 1
-            by_model = self._usage_data.setdefault("by_model", {})
-            stats = by_model.setdefault(model, {
-                "modality": "text",
-                "request_count": 0,
-                "input_tokens": 0,
-                "output_tokens": 0,
-                "cost_usd": 0.0,
-                "cost_eur": 0.0,
-            })
-            stats["request_count"] += 1
-            stats["input_tokens"] += input_tokens
-            stats["output_tokens"] += output_tokens
-            stats["cost_usd"] += cost_usd
-            stats["cost_eur"] += cost_eur
-            self._save_data()
-            self._check_thresholds()
+            return True
+        try:
+            with self._data_lock, self._datei_sperre():
+                self._frisch_laden()
+                current_month = datetime.now().strftime("%Y-%m")
+                if self._usage_data.get("month") != current_month:
+                    self._reset_monthly_data()
+                self._usage_data["total_cost_usd"] += cost_usd
+                self._usage_data["total_cost_eur"] += cost_eur
+                self._usage_data["request_count"] += 1
+                by_model = self._usage_data.setdefault("by_model", {})
+                stats = by_model.setdefault(model, {
+                    "modality": "text",
+                    "request_count": 0,
+                    "input_tokens": 0,
+                    "output_tokens": 0,
+                    "cost_usd": 0.0,
+                    "cost_eur": 0.0,
+                })
+                stats["request_count"] += 1
+                stats["input_tokens"] += input_tokens
+                stats["output_tokens"] += output_tokens
+                stats["cost_usd"] += cost_usd
+                stats["cost_eur"] += cost_eur
+                gespeichert = self._save_data()
+                self._check_thresholds()
+        except OSError as e:
+            logger.error("%s: Monatsdatei gesperrt/nicht schreibbar (%s)", type(self).__name__, e)
+            gespeichert = False
         from ai.services import kostenbuch as _kb   # #4127
         _kb.buchen(anbieter="deepseek", art="geld", modell=model, tokens_ein=input_tokens,
-                   tokens_aus=output_tokens, usd=cost_usd)
+                   tokens_aus=output_tokens, usd=cost_usd, genauigkeit=genauigkeit, ergebnis=ergebnis)
         logger.info(
             f"DeepSeek tracked: text/{model} in={input_tokens} out={output_tokens} "
             f"= {cost_eur:.6f}EUR (total: {self._usage_data['total_cost_eur']:.4f}EUR)"
         )
+        return gespeichert
+
+    # ── Fuer Reservierungen (#7228) ───────────────────────────────────
+
+    def kosten_usd(self, model: str, input_tokens: int, output_tokens: int) -> float:
+        return self._cost_for_call(model, input_tokens, output_tokens)[0]
+
 
     # ── Block-decision + status ───────────────────────────────────────
 
@@ -306,7 +314,8 @@ class DeepSeekCostTracker:
     # ── Hard-cap kill-switch ──────────────────────────────────────────
 
     def trip_hard_cap(self, reason: str = "") -> None:
-        with self._data_lock:
+        with self._data_lock, self._datei_sperre():
+            self._frisch_laden()
             self._usage_data["deepseek_hard_cap_active"] = True
             self._usage_data["deepseek_hard_cap_reason"] = reason
             self._usage_data["deepseek_hard_cap_tripped_at"] = (
@@ -320,7 +329,8 @@ class DeepSeekCostTracker:
         )
 
     def clear_hard_cap(self) -> dict:
-        with self._data_lock:
+        with self._data_lock, self._datei_sperre():
+            self._frisch_laden()
             was_active = bool(self._usage_data.get("deepseek_hard_cap_active"))
             self._usage_data["deepseek_hard_cap_active"] = False
             self._usage_data["deepseek_hard_cap_reason"] = ""
