@@ -256,7 +256,14 @@ jobs:
   # dorthin; die PDREI_*-Secrets sind geloescht.
 
   # ============================================================================
-  # O'NEAL: aiserver.oneal.eu (via arkturian.com jump host)
+  # O'NEAL: aiserver.oneal.eu, direkt vom Kern (#7256)
+  # Runner `arkserver-runner-oneal-api-ai` unter dem Systembenutzer runner-oneal
+  # (Label oneal). Der Benutzer haelt nur den Schluessel oneal_deploy und
+  # `Host oneal`; der Waechter oneal-job-start.sh laesst vor jedem Job nur
+  # Arkturian/api-ai deploy.yml@main, Job deploy-aiserver durch (#7257,
+  # agentos-betrieb arkserver/README.md). Bis 17.12.2026 lief dieser Job ueber
+  # appleboy als root am Hub und sprang von dort weiter (Hub-Schluessel, #6717).
+  # Jobname und Workflow-Datei nicht umbenennen, sonst weist der Waechter ab.
   # ============================================================================
   deploy-aiserver:
     name: Deploy to aiserver.oneal.eu
@@ -266,78 +273,77 @@ jobs:
       github.ref == 'refs/heads/main' &&
       (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
       (github.event_name != 'workflow_dispatch' || inputs.deploy_aiserver)
-    runs-on: [self-hosted, Linux, arkserver]
+    runs-on: [self-hosted, oneal]
+    timeout-minutes: 15
+    concurrency:
+      group: deploy-oneal-api-ai
+      cancel-in-progress: false
     environment:
       name: oneal
       url: https://gsgbot.arkturian.com
 
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Deploy via arkturian.com jump host
-        uses: appleboy/ssh-action@v1.0.3
+      - name: Deploy direkt vom Kern (ssh oneal)
         env:
           TARGET_SHA: ${{ github.sha }}
-        with:
-          host: ${{ secrets.DEPLOY_HOST }}
-          port: ${{ secrets.DEPLOY_PORT }}
-          username: ${{ secrets.DEPLOY_USER }}
-          key: ${{ secrets.DEPLOY_SSH_KEY }}
-          command_timeout: 10m
-          envs: TARGET_SHA
-          script: |
-            set -euo pipefail
-            echo "=== Deploying api-ai to aiserver.oneal.eu via jump host ==="
-            echo "🎯 Target SHA: $TARGET_SHA"
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ! "$TARGET_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::oneal: kein fester Commit, nichts ausgerollt"
+            exit 3
+          fi
+          echo "=== Deploying api-ai to aiserver.oneal.eu (direkt, #7256) ==="
+          echo "🎯 Target SHA: $TARGET_SHA"
 
-            # SSH to aiserver and deploy via git. TARGET_SHA is forwarded
-            # explicitly because the inner heredoc is single-quoted.
-            ssh -o StrictHostKeyChecking=no -i ~/.ssh/oneal_aiserver gsgbot@aiserver.oneal.eu "TARGET_SHA='$TARGET_SHA' bash -s" << 'DEPLOY_SCRIPT'
-            set -euo pipefail
+          # TARGET_SHA geht ausdruecklich mit, weil das Skript in einfachen
+          # Anfuehrungszeichen steht. Der Schluessel auf oneal ist `restrict`:
+          # kein Terminal, keine Weiterleitung, Befehle ueber bash -s gehen.
+          ssh oneal "TARGET_SHA='$TARGET_SHA' bash -s" << 'DEPLOY_SCRIPT'
+          set -euo pipefail
 
-            DEPLOY_PATH="/var/code/api-ai"
+          DEPLOY_PATH="/var/code/api-ai"
 
-            echo "=== Updating repository (waiting for $TARGET_SHA) ==="
-            cd "$DEPLOY_PATH"
-            git clean -fd --exclude=venv --exclude=.env
-            for i in $(seq 1 15); do
-              git fetch origin --prune --quiet || true
-              if git cat-file -e "${TARGET_SHA}^{commit}" 2>/dev/null; then
-                echo "✓ Commit $TARGET_SHA visible after $i fetch attempt(s)"
-                git checkout -f main 2>/dev/null || true
-                git reset --hard "$TARGET_SHA"
-                break
-              fi
-              if [ "$i" -eq 15 ]; then
-                echo "❌ Commit $TARGET_SHA never appeared after 15 attempts (~45s)"
-                exit 1
-              fi
-              sleep 3
-            done
+          echo "=== Updating repository (waiting for $TARGET_SHA) ==="
+          cd "$DEPLOY_PATH"
+          git clean -fd --exclude=venv --exclude=.env
+          for i in $(seq 1 15); do
+            git fetch origin --prune --quiet || true
+            if git cat-file -e "${TARGET_SHA}^{commit}" 2>/dev/null; then
+              echo "✓ Commit $TARGET_SHA visible after $i fetch attempt(s)"
+              git checkout -f main 2>/dev/null || true
+              git reset --hard "$TARGET_SHA"
+              break
+            fi
+            if [ "$i" -eq 15 ]; then
+              echo "❌ Commit $TARGET_SHA never appeared after 15 attempts (~45s)"
+              exit 1
+            fi
+            sleep 3
+          done
 
-            echo "=== Installing dependencies ==="
-            source venv/bin/activate
-            pip install --upgrade pip
-            pip install --no-cache-dir -r requirements.txt
+          echo "=== Installing dependencies ==="
+          source venv/bin/activate
+          pip install --upgrade pip
+          pip install --no-cache-dir -r requirements.txt
 
-            echo "=== Restarting service ==="
-            sudo systemctl restart api-ai.service
+          echo "=== Restarting service ==="
+          sudo systemctl restart api-ai.service
 
-            echo "=== Health check (with retry) ==="
-            for i in $(seq 1 15); do
-              if curl -fsS --max-time 5 http://127.0.0.1:8003/health > /dev/null 2>&1; then
-                echo "✅ Healthy after ${i} attempt(s)"
-                curl -s http://127.0.0.1:8003/health
-                echo
-                break
-              fi
-              if [ "$i" -eq 15 ]; then
-                echo "❌ Service did not come up within 30s"
-                sudo systemctl status api-ai.service --no-pager | tail -20 || true
-                exit 1
-              fi
-              sleep 2
-            done
-            echo "=== Deployment complete ==="
-            DEPLOY_SCRIPT
+          echo "=== Health check (with retry) ==="
+          for i in $(seq 1 15); do
+            if curl -fsS --max-time 5 http://127.0.0.1:8003/health > /dev/null 2>&1; then
+              echo "✅ Healthy after ${i} attempt(s)"
+              curl -s http://127.0.0.1:8003/health
+              echo
+              break
+            fi
+            if [ "$i" -eq 15 ]; then
+              echo "❌ Service did not come up within 30s"
+              sudo systemctl status api-ai.service --no-pager | tail -20 || true
+              exit 1
+            fi
+            sleep 2
+          done
+          echo "=== Deployment complete ==="
+          DEPLOY_SCRIPT
