@@ -38,6 +38,8 @@ from typing import Optional
 
 import httpx
 
+from ai.services.zaehler_datei import DateiZaehler
+
 logger = logging.getLogger(__name__)
 
 
@@ -77,7 +79,7 @@ MINIMAX_PRICING = {
 EUR_USD_RATE = 1.05
 
 
-class MinimaxCostTracker:
+class MinimaxCostTracker(DateiZaehler):
     """Singleton cost tracker for MiniMax multimodal API usage."""
 
     _instance: Optional["MinimaxCostTracker"] = None
@@ -156,15 +158,6 @@ class MinimaxCostTracker:
             logger.error(f"Failed to load minimax usage data: {e}")
             self._reset_monthly_data()
 
-    def _save_data(self) -> None:
-        try:
-            self.data_dir.mkdir(parents=True, exist_ok=True)
-            self._usage_data["alerts_sent"] = list(self._alerts_sent)
-            self._usage_data["last_updated"] = datetime.now().isoformat()
-            with open(self.data_file, "w") as f:
-                json.dump(self._usage_data, f, indent=2)
-        except Exception as e:
-            logger.error(f"Failed to save minimax usage data: {e}")
 
     def _reset_monthly_data(self) -> None:
         self._usage_data = {
@@ -217,8 +210,8 @@ class MinimaxCostTracker:
     # ── Public track methods (one per metering shape) ─────────────────
 
     def track_text(self, model: str, input_tokens: int, output_tokens: int,
-                   genauigkeit: str = "gezaehlt", ergebnis: Optional[str] = None) -> None:
-        self._track(
+                   genauigkeit: str = "gezaehlt", ergebnis: Optional[str] = None) -> bool:
+        return self._track(
             "text", model, buchung={"genauigkeit": genauigkeit, "ergebnis": ergebnis},
             input_tokens=input_tokens, output_tokens=output_tokens,
         )
@@ -238,7 +231,7 @@ class MinimaxCostTracker:
     def track_music(self, model: str = "minimax-music-2.6", num_tracks: int = 1) -> None:
         self._track("music", model, num_tracks=num_tracks)
 
-    def _track(self, modality: str, model: str, buchung: Optional[dict] = None, **units) -> None:
+    def _track(self, modality: str, model: str, buchung: Optional[dict] = None, **units) -> bool:
         """Internal: dispatch local-vs-master tracking. Client mode posts
         to master with retry-on-failure fallback to local file so a
         master outage doesn't silently lose accounting.
@@ -246,37 +239,43 @@ class MinimaxCostTracker:
         if self.master_url and self.shared_secret:
             try:
                 self._post_to_master(modality=modality, model=model, units=units)
-                return
+                return True
             except Exception as e:
                 logger.error(
                     f"minimax_cost_tracker: master post failed ({e}); "
                     f"falling back to local — cap may temporarily lag"
                 )
-        self._track_local(modality, model, buchung, **units)
+        return self._track_local(modality, model, buchung, **units)
 
-    def _track_local(self, modality: str, model: str, buchung: Optional[dict] = None, **units) -> None:
+    def _track_local(self, modality: str, model: str, buchung: Optional[dict] = None, **units) -> bool:
+        """Bucht lokal. True, wenn die Monatsdatei den Betrag sicher traegt (#7228)."""
         cost_usd, cost_eur = self._cost_for_call(model, **units)
         if cost_usd <= 0:
-            return
-        with self._data_lock:
-            current_month = datetime.now().strftime("%Y-%m")
-            if self._usage_data.get("month") != current_month:
-                self._reset_monthly_data()
-            self._usage_data["total_cost_usd"] += cost_usd
-            self._usage_data["total_cost_eur"] += cost_eur
-            self._usage_data["request_count"] += 1
-            by_model = self._usage_data.setdefault("by_model", {})
-            stats = by_model.setdefault(model, {
-                "modality": modality,
-                "request_count": 0,
-                "cost_usd": 0.0,
-                "cost_eur": 0.0,
-            })
-            stats["request_count"] += 1
-            stats["cost_usd"] += cost_usd
-            stats["cost_eur"] += cost_eur
-            self._save_data()
-            self._check_thresholds()
+            return True
+        try:
+            with self._data_lock, self._datei_sperre():
+                self._frisch_laden()
+                current_month = datetime.now().strftime("%Y-%m")
+                if self._usage_data.get("month") != current_month:
+                    self._reset_monthly_data()
+                self._usage_data["total_cost_usd"] += cost_usd
+                self._usage_data["total_cost_eur"] += cost_eur
+                self._usage_data["request_count"] += 1
+                by_model = self._usage_data.setdefault("by_model", {})
+                stats = by_model.setdefault(model, {
+                    "modality": modality,
+                    "request_count": 0,
+                    "cost_usd": 0.0,
+                    "cost_eur": 0.0,
+                })
+                stats["request_count"] += 1
+                stats["cost_usd"] += cost_usd
+                stats["cost_eur"] += cost_eur
+                gespeichert = self._save_data()
+                self._check_thresholds()
+        except OSError as e:
+            logger.error("%s: Monatsdatei gesperrt/nicht schreibbar (%s)", type(self).__name__, e)
+            gespeichert = False
         from ai.services import kostenbuch as _kb   # #4127
         _kb.buchen(anbieter="minimax", art="geld", modell=model, usd=cost_usd,
                    tokens_ein=units.get("input_tokens", 0), tokens_aus=units.get("output_tokens", 0),
@@ -286,19 +285,13 @@ class MinimaxCostTracker:
             f"MiniMax tracked: {modality}/{model} = {cost_eur:.6f}EUR "
             f"(total: {self._usage_data['total_cost_eur']:.4f}EUR)"
         )
+        return gespeichert
 
     # ── Fuer Reservierungen (#7228) ───────────────────────────────────
 
     def kosten_usd(self, model: str, input_tokens: int, output_tokens: int) -> float:
         return self._cost_for_call(model, input_tokens=input_tokens, output_tokens=output_tokens)[0]
 
-    def stand_eur(self) -> float:
-        """Gebuchte Kosten des Monats, frisch aus der Datei (zweiter uvicorn-Prozess)."""
-        self._maybe_reload_from_file()
-        with self._data_lock:
-            if self._usage_data.get("month") != datetime.now().strftime("%Y-%m"):
-                return 0.0
-            return float(self._usage_data.get("total_cost_eur", 0) or 0)
 
     # ── Block-decision + status ───────────────────────────────────────
 
@@ -381,7 +374,8 @@ class MinimaxCostTracker:
     # ── Hard-cap kill-switch (mirrors GCP-webhook pattern) ────────────
 
     def trip_hard_cap(self, reason: str = "") -> None:
-        with self._data_lock:
+        with self._data_lock, self._datei_sperre():
+            self._frisch_laden()
             self._usage_data["minimax_hard_cap_active"] = True
             self._usage_data["minimax_hard_cap_reason"] = reason
             self._usage_data["minimax_hard_cap_tripped_at"] = (
@@ -395,7 +389,8 @@ class MinimaxCostTracker:
         )
 
     def clear_hard_cap(self) -> dict:
-        with self._data_lock:
+        with self._data_lock, self._datei_sperre():
+            self._frisch_laden()
             was_active = bool(self._usage_data.get("minimax_hard_cap_active"))
             self._usage_data["minimax_hard_cap_active"] = False
             self._usage_data["minimax_hard_cap_reason"] = ""

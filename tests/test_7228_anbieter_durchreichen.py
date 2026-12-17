@@ -320,3 +320,39 @@ def test_fehlerereignis_ueber_stueckgrenzen_ersetzt():
     aus = b"".join(f.futter(roh[i:i + 5]) for i in range(0, len(roh), 5)) + f.rest()
     assert b"MARKER" not in aus and b"overloaded_error" in aus and f.fehler
     assert aus.startswith(roh.split(b"event: error")[0])
+
+
+# --- Zweitpruefung ReviewCodex 36001 ------------------------------------------------------
+
+def test_nicht_gespeichert_reservierung_bleibt(welt, client, monkeypatch):
+    """Meldet der Zaehler, dass die Monatsdatei den Betrag nicht traegt, bleibt die Reservierung."""
+    monkeypatch.setattr(welt.zaehler, "track_text", lambda *a, **k: False)
+    assert _post(client).status_code == 200
+    (eintrag,) = _reservierungen(welt.zaehler).values()
+    assert eintrag["haengt"] is True
+
+
+def test_echter_zaehler_meldet_schreibfehler(tmp_path, monkeypatch):
+    from ai.services import kostenbuch
+    from ai.services.deepseek_cost_tracker import DeepSeekCostTracker
+    import threading
+    monkeypatch.setattr(kostenbuch, "buchen", lambda **k: None)
+    z = object.__new__(DeepSeekCostTracker)
+    z.master_url, z.shared_secret, z.data_dir = "", "", tmp_path
+    z.monthly_budget_eur, z.block_on_budget_exceeded = 25.0, True
+    z._data_lock = threading.Lock()
+    z._reset_monthly_data()
+    z._check_thresholds = lambda: None
+    assert z.track_text("deepseek-v4-pro", 100, 100) is True
+    import os as _os
+    def kaputt(*a, **k):
+        raise OSError("voll")
+    monkeypatch.setattr(_os, "replace", kaputt)
+    assert z.track_text("deepseek-v4-pro", 100, 100) is False
+
+
+def test_eingabe_obergrenze_in_bytes():
+    rumpf = {**RUMPF, "messages": [{"role": "user", "content": "早上好" * 100}]}
+    _, _, _, n = ad.vorbereiten(ad.ANBIETER["deepseek"], rumpf)
+    assert n >= 900                                  # 300 CJK-Zeichen = 900 Bytes
+    assert ad.__name__ and n == len(json.dumps(rumpf, ensure_ascii=False).encode())

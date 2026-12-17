@@ -123,7 +123,7 @@ def zaehler(a: Anbieter):
 
 
 def vorbereiten(a: Anbieter, rumpf: Any) -> Tuple[Dict[str, Any], str, bool, int]:
-    """Prueft den Rumpf und setzt die Ausgabegrenze. Liefert (rumpf, modell, strom, zeichen)."""
+    """Prueft den Rumpf und setzt die Ausgabegrenze. Liefert (rumpf, modell, strom, bytes_utf8)."""
     if not isinstance(rumpf, dict):
         raise fehler(400, "JSON-Objekt erwartet", code="invalid_body")
     modell = str(rumpf.get("model") or "").strip()
@@ -139,10 +139,18 @@ def vorbereiten(a: Anbieter, rumpf: Any) -> Tuple[Dict[str, Any], str, bool, int
         raise fehler(400, "max_tokens muss eine ganze Zahl >= 1 sein", code="invalid_max_tokens")
     if grenze > MAX_AUSGABE_TOKENS:
         raise fehler(400, f"max_tokens hoechstens {MAX_AUSGABE_TOKENS}", code="max_tokens_too_large")
-    zeichen = len(json.dumps(rumpf, ensure_ascii=False))
-    if zeichen > MAX_EINGABE_ZEICHEN:
+    text = json.dumps(rumpf, ensure_ascii=False)
+    if len(text) > MAX_EINGABE_ZEICHEN:
         raise fehler(413, f"Anfrage hoechstens {MAX_EINGABE_ZEICHEN} Zeichen", code="input_too_large")
-    return rumpf, modell, bool(rumpf.get("stream")), zeichen
+    return rumpf, modell, bool(rumpf.get("stream")), len(text.encode("utf-8"))
+
+
+def vollstaendig(usage: Any) -> bool:
+    """Beide Pflichtzaehler ausdruecklich gemeldet (auch 0); fehlt einer, ist der Ausgang offen."""
+    if not isinstance(usage, dict):
+        return False
+    return all(isinstance(usage.get(k), int) and not isinstance(usage.get(k), bool) and usage[k] >= 0
+               for k in ("input_tokens", "output_tokens"))
 
 
 def tokens(usage: Dict[str, Any]) -> Tuple[int, int]:
@@ -316,14 +324,14 @@ async def senden(name: str, rumpf_roh: Any, eingang: Dict[str, str], aufrufer: O
     if not key:
         raise fehler(403, f"{a.name} ist auf dieser Instanz nicht eingerichtet", code="provider_not_configured")
     z = zaehler(a)
-    rumpf, modell, strom, zeichen = vorbereiten(a, rumpf_roh)
+    rumpf, modell, strom, groesse = vorbereiten(a, rumpf_roh)
     kontext = aufruf.KONTEXT.get()
     kontext = dict(kontext) if isinstance(kontext, dict) else {}
     if aufrufer:
         # Gebucht wird auf den geprueften Agenten, nicht auf einen frei waehlbaren X-Agent-Name.
         kontext.update(aufrufer=aufrufer, quelle="jwt")
     setzen = _kontext(kontext)
-    r = dk.reservieren(z, a.name, a.modelle[modell], dk.eingabe_schaetzen(zeichen), rumpf["max_tokens"], fehler)
+    r = dk.reservieren(z, a.name, a.modelle[modell], dk.eingabe_schaetzen(groesse), rumpf["max_tokens"], fehler)
 
     def offen(ergebnis: str = "fehler") -> None:
         dk.abschliessen(z, r, None, None, ergebnis=ergebnis, kontext_setzen=setzen)
@@ -333,57 +341,59 @@ async def senden(name: str, rumpf_roh: Any, eingang: Dict[str, str], aufrufer: O
         anfrage = client.build_request("POST", f"{basis_url(a)}/v1/messages", json=rumpf, headers=_koepfe(key, eingang))
         antwort = await client.send(anfrage, stream=True)
     except httpx.ConnectError:
-        await _schliessen(None, client)
         dk.freigeben(z, r)
+        await _schliessen(None, client)
         raise fehler(502, f"{a.name}: Netzfehler", code="network_error")
     except httpx.TimeoutException:
-        await _schliessen(None, client)
         offen()
+        await _schliessen(None, client)
         raise fehler(504, f"{a.name}: Zeitueberschreitung", code="timeout")
     except httpx.HTTPError:
-        await _schliessen(None, client)
         offen()
+        await _schliessen(None, client)
         raise fehler(502, f"{a.name}: Netzfehler", code="network_error")
     except BaseException:
         offen()
         raise
 
     if antwort.status_code != 200:
+        # Zuerst abschliessen, synchron; jedes await danach kann ein Abbruch unterbrechen.
+        if _sicher_abgelehnt(antwort.status_code):
+            dk.freigeben(z, r)
+        else:
+            offen()
         try:
             roh = await antwort.aread()
         except httpx.HTTPError:
             roh = b""
         finally:
             await _schliessen(antwort, client)
-        if _sicher_abgelehnt(antwort.status_code):
-            dk.freigeben(z, r)
-        else:
-            offen()
         raise _fehler_aus_antwort(a, antwort.status_code, roh)
 
     if not strom:
         try:
             roh = await antwort.aread()
         except httpx.HTTPError:
-            await _schliessen(antwort, client)
             offen()
+            await _schliessen(antwort, client)
             raise fehler(502, f"{a.name}: Antwort abgebrochen", code="upstream_error")
         except BaseException:
             offen()
             raise
-        await _schliessen(antwort, client)
         try:
             daten = json.loads(roh)
         except ValueError:
             daten = None
         usage = daten.get("usage") if isinstance(daten, dict) else None
-        if not isinstance(usage, dict):
+        # Zuerst abschliessen, synchron, dann schliessen (ReviewCodex 36001 M2).
+        if vollstaendig(usage):
+            ein, aus = tokens(usage)
+            dk.abschliessen(z, r, ein, aus, ergebnis="ok", kontext_setzen=setzen)
+        else:
             offen()
-            if not isinstance(daten, dict):
-                raise fehler(502, f"{a.name}: Antwort unlesbar", code="unreadable_response")
-            return 200, daten
-        ein, aus = tokens(usage)
-        dk.abschliessen(z, r, ein, aus, ergebnis="ok", kontext_setzen=setzen)
+        await _schliessen(antwort, client)
+        if not isinstance(daten, dict):
+            raise fehler(502, f"{a.name}: Antwort unlesbar", code="unreadable_response")
         return 200, daten
 
     filt = SseFilter(a.name)
@@ -399,8 +409,8 @@ async def senden(name: str, rumpf_roh: Any, eingang: Dict[str, str], aufrufer: O
                 yield rest
         finally:
             # Zuerst abrechnen, synchron: ein Abbruch kann jedes await im finally unterbrechen.
-            ein, aus = tokens(filt.usage)
-            if filt.fertig and not filt.fehler and (ein or aus):
+            if filt.fertig and not filt.fehler and vollstaendig(filt.usage):
+                ein, aus = tokens(filt.usage)
                 dk.abschliessen(z, r, ein, aus, ergebnis="ok", kontext_setzen=setzen)
             else:
                 offen()

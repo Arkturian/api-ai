@@ -32,7 +32,9 @@ logger = logging.getLogger(__name__)
 
 EUR_USD = 1.05                      # wie die Zaehler
 RESERVIERUNG_MAX_S = 3600           # laenger laeuft kein Aufruf (TIMEOUT 600 s)
-ZEICHEN_JE_TOKEN = 2                # vorsichtig: lieber zu viel reservieren
+#: Obergrenze der Eingabe: Byte-basierte Tokenizer (BPE auf UTF-8, DeepSeek, MiniMax)
+#: bilden nie mehr Tokens als Bytes; dazu ein Zuschlag fuer Vorlagen des Anbieters.
+ZUSCHLAG_TOKENS = 1000
 
 
 @dataclass
@@ -46,8 +48,9 @@ class Reservierung:
     offen: bool = True
 
 
-def eingabe_schaetzen(zeichen: int) -> int:
-    return max(1, -(-int(zeichen) // ZEICHEN_JE_TOKEN))
+def eingabe_schaetzen(bytes_utf8: int) -> int:
+    """Obergrenze der Eingabetokens aus der Groesse des Rumpfs in UTF-8-Bytes (ReviewCodex 36001)."""
+    return max(1, int(bytes_utf8)) + ZUSCHLAG_TOKENS
 
 
 def _datei(z: Any, anbieter: str) -> Path:
@@ -136,11 +139,15 @@ def abschliessen(z: Any, r: Reservierung, ein: Optional[int], aus: Optional[int]
             d = _lesen(pfad)
             try:
                 with kontext_setzen():
-                    z.track_text(r.modell, int(ein), int(aus), genauigkeit="geschaetzt",
-                                 ergebnis=None if ergebnis == "ok" else ergebnis)
+                    gespeichert = z.track_text(r.modell, int(ein), int(aus), genauigkeit="geschaetzt",
+                                               ergebnis=None if ergebnis == "ok" else ergebnis)
+                grund = None if gespeichert is not False else "nicht gespeichert"
             except Exception as e:                                  # noqa: BLE001
+                grund = type(e).__name__
+            if grund is not None:
+                # Erst nach bestaetigter Speicherung freigeben; sonst traegt die Reservierung den Betrag.
                 logger.error("anbieter-deckel: Buchung %s gescheitert (%s), Reservierung bleibt stehen",
-                             r.anbieter, type(e).__name__)
+                             r.anbieter, grund)
                 if r.id in d:
                     d[r.id]["haengt"] = True
                     _schreiben(pfad, d)
