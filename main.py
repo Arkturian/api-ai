@@ -191,6 +191,7 @@ _BEZAHLPFADE = (
     "/ai/openai",        # #3640: Platform-Schluessel der Instanz
     "/ai/verarbeitung",  # #4095: je nach Instanz Schluesselweg (openai)
     "/ai/subq",          # #5982/#6129: SubQ (Cloud-Security 8b068356); /v1/ prueft selbst
+    "/ai/anbieter",      # #7228: DeepSeek/MiniMax/Z.ai fuer Agenten, prueft selbst (Agenten-JWT)
 )
 
 
@@ -384,6 +385,9 @@ async def _require_api_key(request, call_next):
         return await call_next(request)
     # #6129: Der Durchreicher fuer codex-Agenten prueft selbst (Agenten-JWT oder Schluessel).
     if pfad.startswith("/ai/subq/v1/"):
+        return await call_next(request)
+    # #7228: Der Anbieter-Durchreicher prueft selbst (nur Agenten-JWT mit Recht je Anbieter).
+    if pfad.startswith("/ai/anbieter/"):
         return await call_next(request)
     if not erwartet:
         # #3607: Unser Kern bleibt ohne Schluessel offen (nginx schuetzt, #1755).
@@ -606,6 +610,8 @@ from ai.routes import claude_anmeldung_routes  # noqa: E402  (#4794)
 from ai.routes import subq_routes  # noqa: E402  (#6129)
 app.include_router(claude_anmeldung_routes.router, prefix="/ai", tags=["Claude-Anmeldung (#4794)"])
 app.include_router(subq_routes.router, prefix="/ai", tags=["SubQ fuer Agenten (#6129)"])
+from ai.routes import anbieter_routes  # noqa: E402  (#7228)
+app.include_router(anbieter_routes.router, prefix="/ai", tags=["Fremde Modelle fuer Agenten (#7228)"])
 from ai.routes import extern_routes  # noqa: E402
 app.include_router(extern_routes.router, prefix="/ai", tags=["Extern (#3656)"])
 from ai.routes import audio_mix_routes  # noqa: E402

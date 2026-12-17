@@ -126,6 +126,11 @@ def test_geschuetzte_routen_weisen_ab(instanz, request, methode, pfad):
         assert (r.status_code, r.json()["error"]["code"]) == (401, "unauthorized"), f"{methode} {pfad}"
         assert instanz == [], instanz
         return
+    if pfad.startswith("/ai/anbieter/"):
+        # #7228: Der Anbieter-Durchreicher prueft selbst (Agenten-JWT), Fehler in Anthropic-Form.
+        assert (r.status_code, r.json()["error"]["code"]) == (401, "unauthorized"), f"{methode} {pfad}"
+        assert instanz == [], instanz
+        return
     assert (r.status_code, r.json()["detail"]["error"]) == soll, f"{methode} {pfad}"
 
 
