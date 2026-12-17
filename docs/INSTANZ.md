@@ -11,10 +11,12 @@ Kundeninstanzen mit eigener auth-api beschreibt `TENANT.md`. Diese Datei gilt f�
 | Knoten | Code | Dienst | Port | Benutzer | Ausrollen |
 |---|---|---|---|---|---|
 | arkserver (Kern) | `/opt/api-ai/app` (root, seit #5498; vorher `/var/www/api-ai.arkturian.com`) | `api-ai` | 127.0.0.1:8000 | `apiai` (Drop-in `zzz-apiai.conf`) | `deploy-arkserver.yml` → `sudo agentos-deploy api-ai <commit>` → `deploy/install.sh` |
-| oneal (aiserver) | `/var/code/api-ai` (git) | api-ai | 127.0.0.1:8003 | `gsgbot` | `deploy.yml`, Job `deploy-aiserver` (`ENABLE_AISERVER_DEPLOY`) |
+| oneal (aiserver) | `/var/code/api-ai` (git) | api-ai | 127.0.0.1:8003 | `gsgbot` | `deploy.yml`, Job `deploy-aiserver` (`ENABLE_AISERVER_DEPLOY`), seit #7256 direkt vom Kern über den Runner `arkserver-runner-oneal-api-ai` (siehe unten) |
 | arkturian | — | — | — | — | aus seit 14.11. (`ENABLE_ARKTURIAN_DEPLOY=false`, #2935) |
 
 Ausgerollt wird nur über `./devops release` (dev → main → Actions). Ein Push auf main bedient alle eingeschalteten Knoten.
+
+**Nach oneal seit #7256 (17.12.2026):** Der Job `deploy-aiserver` läuft auf dem Runner `arkserver-runner-oneal-api-ai` (Label `oneal`) unter dem Systembenutzer `runner-oneal` am Kern und ruft `ssh oneal "… bash -s"` direkt auf. Dieser Benutzer hält nur den Schlüssel `oneal_deploy` und `Host oneal`. Auf oneal steht der Schlüssel mit `from=` Kern und `restrict`, also kein Terminal und keine Weiterleitung. Vor jedem Job lässt der Wächter `oneal-job-start.sh` nur `Arkturian/api-ai` `deploy.yml@refs/heads/main` mit dem Job `deploy-aiserver` durch, das Protokoll steht in `~runner-oneal/runner-waechter-oneal.log` (#7257, agentos-betrieb `arkserver/README.md`). Workflow-Datei und Jobname deshalb nicht umbenennen. Runner einrichten: Ordner `/home/runner-oneal/actions-runner-api-ai`, `config.sh --labels oneal`, `svc.sh install runner-oneal`, danach als root `runner-oneal-einrichten` und erst dann starten; `runner-oneal-einrichten --pruefen` muss rc 0 geben. Vorher lief der Job über `appleboy/ssh-action` als root am Hub und sprang von dort mit `oneal_aiserver` weiter. Rückweg: Revert des Workflow-Commits, solange der Hub-Schlüssel noch steht (#6717 nimmt ihn danach weg).
 
 **Am Kern seit #5498 (Teil von #5384):** Der Runner kopiert nichts mehr. `agentos-deploy` (root) holt nur die Spitze von main mit einem Deploy-Schlüssel in die root-eigene Kopie `/usr/local/src/api-ai` und startet deren `deploy/install.sh`. Das Skript
 - prüft vorab, **ohne etwas zu schreiben**: die Kette von Quelle und Ziel bis `/` (root-eigen, nicht schreibbar, kein Verweis), die vollständige Allowlist, ein Lock mit Prüfsummen und die **wirksame Unit**. Für die Unit heißt das:
