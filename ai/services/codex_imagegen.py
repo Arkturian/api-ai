@@ -244,6 +244,31 @@ def png_masse(data: bytes) -> tuple:
     return int(w), int(h)
 
 
+def _bild_entfernen(pfad: str, home: str) -> None:
+    """#7521/N17: Das erzeugte Bild ist Klartext und geht nach dem Auftrag immer weg.
+    Im Dienstmodus darf apiai unter generated_images nicht loeschen, dann loescht der
+    Wrapper als CLI-Benutzer. Scheitert es, steht es im Journal (ohne Pfad); das
+    Aufraeumen des Wrappers nimmt es spaetestens nach 2 h."""
+    import subprocess
+    from ai.services import cli_dienst
+    user = (os.getenv("CODEX_RUN_AS_USER") or "").strip()
+    if cli_dienst.aktiv() and user:
+        try:
+            r = subprocess.run(cli_dienst.bild_entfernen_befehl(user, home, pfad),
+                               capture_output=True, text=True, timeout=15)
+            if r.returncode != 0:
+                logger.error("codex imagegen: Bild nicht entfernt (Wrapper rc=%s)", r.returncode)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            logger.error("codex imagegen: Bild nicht entfernt (%s)", type(e).__name__)
+        return
+    try:
+        Path(pfad).unlink()
+    except FileNotFoundError:
+        pass
+    except OSError as e:
+        logger.error("codex imagegen: Bild nicht entfernt (%s)", type(e).__name__)
+
+
 def _nicht_fuer_private_konten() -> None:
     """#7521: codex legte je Bildauftrag eine Sitzungsdatei (Auftragstext und Bild im
     Klartext) im Text-Home ab, ohne Ablauf. Bis der Weg nachweislich nichts mehr
@@ -391,50 +416,47 @@ async def generate_with_codex_imagegen(
         logger.error("codex imagegen: Pfad ausserhalb generated_images verweigert: %s", pfad)
         raise HTTPException(status_code=502, detail={"error": "codex_imagegen_path_refused"})
 
+    # #7521/N17: Das Bild unter $CODEX_HOME/generated_images ist Klartext. Es geht
+    # in jedem Fall weg, auch wenn Einpassen oder Ablage scheitern (sonst lag es
+    # bis zum Aufraeumen des Wrappers, 2 h). Im Storage liegt es danach, bei
+    # privaten Konten verschluesselt fuer die Inhaberin.
     try:
-        data = Path(pfad).read_bytes()
-        w, h = png_masse(data)
-    except (OSError, ValueError) as e:
-        raise HTTPException(status_code=502, detail={"error": "codex_imagegen_unreadable", "exc": str(e)[:200]})
-    from ai.services import ki_wege
-    ki_wege.anmeldung_belegt("codex")      # #6822: das Bild ist da, unabhaengig von der Ablage
-
-    # Genaue Groesse durch Einpassen (seit 15.09.): das Modell waehlt die
-    # Pixelzahl, wir bringen das Bild auf die verlangte — nie durch
-    # Erfinden, nur durch Verkleinern/Beschneiden und <= 10 % Hochrechnen.
-    size_fit = None
-    if width and height:
         try:
-            data, size_fit = await asyncio.to_thread(passe_ein, data, int(width), int(height))
-            w, h = int(width), int(height)
-        except QuelleZuKlein as e:
-            try:
-                Path(pfad).unlink()
-            except OSError:
-                pass
-            raise HTTPException(status_code=502, detail={
-                "error": "codex_imagegen_too_small", "source": e.source, "requested": e.target,
-                "scale_needed": round(e.scale, 3),
-                "hint": "Das Abo lieferte weniger Pixel als verlangt; fuer diese Groesse bezahlter Pfad (route=api)."})
+            data = Path(pfad).read_bytes()
+            w, h = png_masse(data)
+        except (OSError, ValueError) as e:
+            raise HTTPException(status_code=502, detail={"error": "codex_imagegen_unreadable", "exc": str(e)[:200]})
+        from ai.services import ki_wege
+        ki_wege.anmeldung_belegt("codex")      # #6822: das Bild ist da, unabhaengig von der Ablage
 
-    request_id = f"codex_{uuid.uuid4().hex[:8]}"
-    saved = await save_file_and_record(
-        data=data,
-        original_filename=f"img_codex_{request_id}.png",
-        context="image-generation",
-        is_public=not private,
-        private=private,
-        grant_scope=grant_scope,
-        ttl_hours=ttl_hours,
-        collection_id=collection_id,
-        link_id=link_id,
-    )
-    # Hinterlassenschaft von codex nicht liegen lassen: das Bild ist im
-    # Storage, die Kopie unter $CODEX_HOME waere nur Plattenfuellung.
-    try:
-        Path(pfad).unlink()
-    except OSError:
-        pass
+        # Genaue Groesse durch Einpassen (seit 15.09.): das Modell waehlt die
+        # Pixelzahl, wir bringen das Bild auf die verlangte — nie durch
+        # Erfinden, nur durch Verkleinern/Beschneiden und <= 10 % Hochrechnen.
+        size_fit = None
+        if width and height:
+            try:
+                data, size_fit = await asyncio.to_thread(passe_ein, data, int(width), int(height))
+                w, h = int(width), int(height)
+            except QuelleZuKlein as e:
+                raise HTTPException(status_code=502, detail={
+                    "error": "codex_imagegen_too_small", "source": e.source, "requested": e.target,
+                    "scale_needed": round(e.scale, 3),
+                    "hint": "Das Abo lieferte weniger Pixel als verlangt; fuer diese Groesse bezahlter Pfad (route=api)."})
+
+        request_id = f"codex_{uuid.uuid4().hex[:8]}"
+        saved = await save_file_and_record(
+            data=data,
+            original_filename=f"img_codex_{request_id}.png",
+            context="image-generation",
+            is_public=not private,
+            private=private,
+            grant_scope=grant_scope,
+            ttl_hours=ttl_hours,
+            collection_id=collection_id,
+            link_id=link_id,
+        )
+    finally:
+        await asyncio.to_thread(_bild_entfernen, pfad, str(home))
 
     logger.info("codex imagegen (Abo, 0 EUR): %dx%d -> storage %s", w, h, saved.id)
     return {

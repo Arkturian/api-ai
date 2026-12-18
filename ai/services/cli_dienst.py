@@ -74,6 +74,17 @@ def codex_befehl(user: str, cmd: List[str], env: dict) -> List[str]:
     return ["sudo", "-n", "-u", user, os.path.join(wrapper_dir(), CODEX_WRAPPER), art] + list(cmd[1:])
 
 
+def bild_entfernen_befehl(user: str, codex_home: Optional[str], pfad: str) -> List[str]:
+    """#7521/N17: Ein Abo-Bild unter <CODEX_HOME>/generated_images loescht nur der
+    CLI-Benutzer (apiai hat dort kein Schreibrecht). Der Wrapper prueft den Pfad."""
+    if konto_modus():
+        from ai.services import codex_konten
+        konto = codex_konten.konto_aus_home(codex_home) or codex_konten.aktiv()
+        return ["sudo", "-n", "-u", user, os.path.join(wrapper_dir(), CODEX_DIENST_WRAPPER), konto,
+                "bild-entfernen", pfad]
+    return ["sudo", "-n", "-u", user, os.path.join(wrapper_dir(), CODEX_WRAPPER), "bild-entfernen", pfad]
+
+
 def agy_befehl(user: str, cmd: List[str]) -> List[str]:
     return ["sudo", "-n", "-u", user, os.path.join(wrapper_dir(), AGY_WRAPPER)] + list(cmd[1:])
 
