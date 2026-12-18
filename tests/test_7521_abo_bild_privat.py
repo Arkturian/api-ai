@@ -104,9 +104,11 @@ def _wrapper_kopie(tmp_path):
     haupt.mkdir()
     (haupt / "auth.json").write_text("{}")
     s = (REPO / "deploy" / "apiai" / "codex-als-alex").read_text()
-    s = s.replace("WURZEL=/var/lib/api-ai-cli", f"WURZEL={wurzel}")
-    s = s.replace("HAUPT=/home/alex/.codex", f"HAUPT={haupt}")
-    s = s.replace("exec env -i", "echo START env -i")
+    for alt, neu in (("WURZEL=/var/lib/api-ai-cli\n", f"WURZEL={wurzel}\n"),
+                     ("HAUPT=/home/alex/.codex\n", f"HAUPT={haupt}\n"),
+                     ("exec env -i", "echo START env -i")):
+        assert s.count(alt) == 1, alt
+        s = s.replace(alt, neu)
     p = tmp_path / "codex-als-alex"
     p.write_text(s)
     p.chmod(0o755)
@@ -123,6 +125,7 @@ def _datei(p: Path, alter_s: float):
 
 def test_text_home_verliert_alte_sitzungen_nicht_den_altbestand(tmp_path):
     p, text, haupt = _wrapper_kopie(tmp_path)
+    text.mkdir()
     alt = _datei(text / "sessions" / "2026" / "12" / "17" / "rollout-alt.jsonl", 2 * 86400)
     neu = _datei(text / "sessions" / "2026" / "12" / "18" / "rollout-neu.jsonl", 600)
     bild = _datei(text / "generated_images" / "x" / "a.png", 3 * 3600)
@@ -143,3 +146,47 @@ def test_haupt_home_wird_nie_aufgeraeumt(tmp_path):
     r = subprocess.run([str(p), "haupt", "exec", "--json", "-"], input="x", capture_output=True, text=True)
     assert r.returncode == 0 and "START" in r.stdout, r.stderr
     assert eigen.exists(), "im Haupt-Home liegen Alex' eigene codex-Sitzungen"
+
+
+@pytest.mark.parametrize("art", ["gleich", "verweis_auf_haupt", "unterordner_verweis", "text_im_haupt"])
+def test_text_home_muss_getrennt_sein(tmp_path, art):
+    """ReviewCodex M1 (37922): Zeigt das Text-Home auf das Haupt-Home, raeumte
+    aufraeumen Alex' eigene Sitzungen ab. Jetzt bricht der Wrapper vorher ab."""
+    p, text, haupt = _wrapper_kopie(tmp_path)
+    eigen = [_datei(haupt / o / "behalten", 3 * 86400) for o in ("sessions", "generated_images")]
+    s = p.read_text()
+    if art == "gleich":
+        s = s.replace(f"TEXT=$WURZEL/codex-text\n", f"TEXT={haupt}\n")
+    elif art == "verweis_auf_haupt":
+        text.symlink_to(haupt, target_is_directory=True)
+    elif art == "unterordner_verweis":
+        text.mkdir()
+        (text / "sessions").symlink_to(haupt / "sessions", target_is_directory=True)
+    else:
+        innen = haupt / "codex-text"
+        innen.mkdir()
+        s = s.replace("TEXT=$WURZEL/codex-text\n", f"TEXT={innen}\n")
+    p.write_text(s)
+    r = subprocess.run([str(p), "text", "exec", "--json", "-s", "read-only", "-"], input="x",
+                       capture_output=True, text=True)
+    assert r.returncode == 64 and "START" not in r.stdout, (r.returncode, r.stdout, r.stderr)
+    assert all(f.exists() for f in eigen)
+
+
+def test_aufraeumen_meldet_fehler_statt_zu_schweigen(tmp_path):
+    """ReviewCodex (37922): Ein Loeschfehler war mit `|| true` unsichtbar."""
+    p, text, haupt = _wrapper_kopie(tmp_path)
+    text.mkdir()
+    gesperrt = text / "sessions" / "2026"
+    alt = _datei(gesperrt / "alt.jsonl", 2 * 86400)
+    gesperrt.chmod(0o500)
+    try:
+        r = subprocess.run([str(p), "text", "exec", "--json", "-s", "read-only", "-"], input="x",
+                           capture_output=True, text=True)
+    finally:
+        gesperrt.chmod(0o700)
+    if os.geteuid() == 0:
+        pytest.skip("root loescht trotz 0500")
+    assert r.returncode == 0 and "START" in r.stdout, r.stderr
+    assert "aufraeumen in sessions unvollstaendig" in r.stderr
+    assert "alt.jsonl" not in r.stderr and alt.exists()

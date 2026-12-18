@@ -9,6 +9,7 @@ WURZEL=/var/lib/api-ai-cli
 BIN=/home/alex/.local/bin/codex
 
 HAUPT=/home/alex/.codex
+TEXT=$WURZEL/codex-text
 # #3165: Werkzeuge, die codex als alex nie bekommt (codex features list, 16.11.)
 # code_mode_host bleibt erlaubt: image_gen laeuft in dieser codex-Fassung ueber den
 # Code-Modus, und der hat ohne Shell keinen Dateizugriff (Kanarienprobe 16.11.).
@@ -43,19 +44,39 @@ text_home_heilen() {
   [[ -e "$link" || -L "$link" ]] || ln -s -- "$HAUPT/auth.json" "$link"
 }
 
-# #7521: dieselbe Funktion wie in codex-als-dienst (Test haelt beide gleich).
-# Nur im Text-Home: im Haupt-Home liegen Alex' eigene codex-Sitzungen.
+# #7521: Heilen und Aufraeumen nur in einem echten, eigenen Text-Home. Ein
+# Verweis oder dasselbe Verzeichnis wie das Haupt-Home (auch darunter) hiesse:
+# aufraeumen loescht Alex' eigene codex-Sitzungen. Dann bricht der Wrapper ab.
+text_home_getrennt() {
+  local d ch h
+  [[ -d "$CH" && ! -L "$CH" ]] || fehler "Text-Home fehlt oder ist ein Verweis"
+  [[ ! "$CH" -ef "$HAUPT" ]] || fehler "Text-Home ist das Haupt-Home"
+  ch=$(realpath -e -- "$CH") && h=$(realpath -e -- "$HAUPT") || fehler "Text- oder Haupt-Home nicht aufloesbar"
+  [[ "$ch/" != "$h/"* && "$h/" != "$ch/"* ]] || fehler "Text-Home liegt im Haupt-Home oder umgekehrt"
+  for d in sessions generated_images; do
+    [[ ! -L "$CH/$d" ]] || fehler "$d im Text-Home ist ein Verweis"
+  done
+}
+
+# Dieselbe Funktion wie in codex-als-dienst (Test haelt beide gleich).
 aufraeumen() {
   # Abo-Bilder liegen nach dem Hochladen im Storage; apiai darf hier nicht
   # loeschen (kein Schreibrecht), deshalb raeumt der Wrapper auf. Dazu die
-  # Sitzungsprotokolle (Prompts!) nach einem Tag.
-  find "$CH/generated_images" -type f -mmin +120 -delete 2>/dev/null || true
-  find "$CH/sessions" -type f -mmin +1440 -delete 2>/dev/null || true
+  # Sitzungsprotokolle (Prompts!) nach einem Tag. Fehlt ein Ordner, ist nichts
+  # zu tun; scheitert das Loeschen, steht ein fester Hinweis ohne Dateinamen
+  # auf stderr (#7521, nicht verschlucken).
+  local d min
+  for d in generated_images:120 sessions:1440; do
+    min=${d#*:}; d=$CH/${d%%:*}
+    [[ -d "$d" ]] || continue
+    find "$d" -type f -mmin +"$min" -delete 2>/dev/null \
+      || echo "codex-wrapper: aufraeumen in ${d##*/} unvollstaendig" >&2
+  done
 }
 
 case "${1:-}" in
-  haupt) CH=$HAUPT ;;
-  text)  CH=$WURZEL/codex-text ;;
+  haupt) CH=$HAUPT; textmodus=0 ;;
+  text)  CH=$TEXT; textmodus=1 ;;
   konfig)  # nur Modell und Effort aus dem Top-Level-Block, nie den Rest (MCP-Zugaenge o. ae.)
     awk '/^[[:space:]]*\[/{exit} /^(model|model_reasoning_effort)[[:space:]]*=/{print}' "$HAUPT/config.toml"
     exit 0 ;;
@@ -128,7 +149,8 @@ else
   fehler "nur --version, debug models oder exec"
 fi
 
-if [[ "$CH" != "$HAUPT" ]]; then text_home_heilen; aufraeumen; fi
+# Am Modus, nicht am Pfadnamen: auch ein Text-Home gleich dem Haupt-Home bricht ab.
+if (( textmodus )); then text_home_getrennt; text_home_heilen; aufraeumen; fi
 
 exec env -i HOME=/home/alex PATH=/home/alex/.local/bin:/usr/local/bin:/usr/bin:/bin \
   NO_COLOR=1 LANG=C.UTF-8 CODEX_HOME="$CH" "$BIN" "${args[@]}"
