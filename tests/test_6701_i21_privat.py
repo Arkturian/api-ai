@@ -177,27 +177,27 @@ def _jwt(monkeypatch, tokens):
 
 
 def test_weg_vision_bruecke_legt_nichts_ab(storage, monkeypatch, tmp_path):
-    """Die Vision-Bruecke lud Bilder eine Stunde oeffentlich hoch. Bei privat geht
-    das Bild nur als lokale Datei an gemini und ist danach weg."""
+    """Die Vision-Bruecke lud Bilder eine Stunde oeffentlich hoch. Seit N19 (Projekt 39) fuehrt
+    sie fuer ein privates Konto gar nicht mehr zu agy: 403 vor jeder Ablage, auch vor der
+    lokalen Bildkopie."""
+    import glob
     from ai.routes import text_ai_routes as tr
     _jwt(monkeypatch, {"tok-privat": {"type": "agent", "sub": "agent:PrivatAgent", "agent_name": "PrivatAgent",
                                       "owner_email": INHABERIN, "privat": True}})
-    gesehen = {}
+    gerufen = []
 
     async def gemini(prompt, model=None, api_key=None, request=None):
-        pfade = list(prompt.image_paths or [])
-        gesehen["pfade"] = pfade
-        gesehen["da"] = [os.path.exists(p) for p in pfade]
+        gerufen.append(prompt)
         return {"response": "ok", "model": "gemini", "provider": "gemini"}
     monkeypatch.setattr(tr, "gemini_endpoint", gemini)
+    vorher = set(glob.glob("/tmp/vision-privat-*"))
     png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
     r = TestClient(main.app).post("/ai/gemini/vision", headers={"Authorization": "Bearer tok-privat"},
                                   json={"prompt": {"text": "Was ist das?", "images": [png]}})
-    assert r.status_code == 200, r.text
-    assert storage.uploads == []
-    assert gesehen["pfade"] and all(p.startswith("/tmp/vision-privat-") for p in gesehen["pfade"])
-    assert all(gesehen["da"])
-    assert not any(os.path.exists(p) for p in gesehen["pfade"])
+    assert r.status_code == 403, r.text
+    assert r.json()["detail"]["error"] == "privat_weg_nicht_verfuegbar"
+    assert storage.uploads == [] and gerufen == []
+    assert set(glob.glob("/tmp/vision-privat-*")) == vorher
 
 
 # --- Ablage scheitert lieber, als offen abzulegen ----------------------------
