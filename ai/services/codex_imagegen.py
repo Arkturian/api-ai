@@ -244,29 +244,41 @@ def png_masse(data: bytes) -> tuple:
     return int(w), int(h)
 
 
-def _bild_entfernen(pfad: str, home: str) -> None:
-    """#7521/N17: Das erzeugte Bild ist Klartext und geht nach dem Auftrag immer weg.
-    Im Dienstmodus darf apiai unter generated_images nicht loeschen, dann loescht der
-    Wrapper als CLI-Benutzer. Scheitert es, steht es im Journal (ohne Pfad); das
-    Aufraeumen des Wrappers nimmt es spaetestens nach 2 h."""
+def _lauf_entfernen(lauf: Optional[str], pfad: Optional[str], home: Path) -> None:
+    """#7521/N17, #7529: Den Ordner dieses Laufs unter <home>/generated_images entfernen. Er heisst
+    wie die Lauf-Kennung; ist sie nicht bekannt, aber ein gueltiger Bildpfad, dessen Ordner. Im
+    Dienstmodus darf apiai dort nicht loeschen, dann loescht der Wrapper als CLI-Benutzer. Scheitert
+    es, steht es im Journal (ohne Pfad); den Rest nimmt das Aufraeumen des Wrappers."""
+    import shutil
     import subprocess
+    from ai.routes.text_ai_routes import LAUF_FORM
     from ai.services import cli_dienst
+    wurzel = home / "generated_images"
+    if lauf and LAUF_FORM.fullmatch(lauf):
+        ziel = wurzel / lauf
+    elif pfad and pfad_ist_erlaubt(pfad, home):
+        ziel = Path(pfad).parent
+    else:
+        return
     user = (os.getenv("CODEX_RUN_AS_USER") or "").strip()
     if cli_dienst.aktiv() and user:
         try:
-            r = subprocess.run(cli_dienst.bild_entfernen_befehl(user, home, pfad),
+            r = subprocess.run(cli_dienst.bild_entfernen_befehl(user, str(home), str(ziel)),
                                capture_output=True, text=True, timeout=15)
             if r.returncode != 0:
-                logger.error("codex imagegen: Bild nicht entfernt (Wrapper rc=%s)", r.returncode)
+                logger.error("codex imagegen: Lauf-Ordner nicht entfernt (Wrapper rc=%s)", r.returncode)
         except (OSError, subprocess.TimeoutExpired) as e:
-            logger.error("codex imagegen: Bild nicht entfernt (%s)", type(e).__name__)
+            logger.error("codex imagegen: Lauf-Ordner nicht entfernt (%s)", type(e).__name__)
         return
     try:
-        Path(pfad).unlink()
+        if ziel.is_symlink() or ziel.parent.resolve() != wurzel.resolve():
+            logger.error("codex imagegen: Lauf-Ordner verweigert")
+            return
+        shutil.rmtree(ziel)
     except FileNotFoundError:
         pass
     except OSError as e:
-        logger.error("codex imagegen: Bild nicht entfernt (%s)", type(e).__name__)
+        logger.error("codex imagegen: Lauf-Ordner nicht entfernt (%s)", type(e).__name__)
 
 
 async def generate_with_codex_imagegen(
@@ -327,85 +339,86 @@ async def generate_with_codex_imagegen(
     from ai.services import cli_dienst
     _ordner = (cli_dienst.arbeitsordner_kontext("codex-imagegen-") if cli_dienst.aktiv()
                else tempfile.TemporaryDirectory(prefix="codex-imagegen-"))
-    with _ordner as arbeitsdir:
-        from ai.routes.text_ai_routes import CODEX_SPERR_ARGS
-        # #3165: der Prompt ist fremder Text; ausser der Bilderzeugung (ueber den
-        # Code-Modus) kein Werkzeug.
-        # #7521: --ephemeral, sonst legt codex je Auftrag eine Sitzungsdatei mit
-        # Auftragstext und Bild im Home ab (gemessen 18.12.: das Bild kommt trotzdem).
-        cmd = ["codex", "exec", "--json", "--ephemeral", "--skip-git-repo-check", "-s", "read-only",
-               "-C", arbeitsdir, *CODEX_SPERR_ARGS]
-        if cfg_modell:
-            cmd += ["-m", cfg_modell]
-        if cfg_effort:
-            cmd += ["-c", f"model_reasoning_effort={cfg_effort}"]
-        kopien: list = []
-        try:
-            if referenzen:
-                # Erst laden (422 bei unlesbarer Referenz, bevor codex laeuft),
-                # dann fuer den codex-Benutzer lesbar machen, dann nativ
-                # anhaengen. `-i` ist variadisch: `--` beendet die Optionen,
-                # sonst verschluckt es den Prompt-Platzhalter `-`.
-                from ai.routes.image_ai_routes import _download_reference_images
-                from ai.routes.text_ai_routes import bilder_fuer_codex_benutzer
-                geladen = await _download_reference_images(referenzen)
-                lokale = []
-                for name, daten, _mime in geladen:
-                    ziel = os.path.join(arbeitsdir, os.path.basename(name))
-                    with open(ziel, "wb") as fh:
-                        fh.write(daten)
-                    lokale.append(ziel)
-                lokale, kopien = bilder_fuer_codex_benutzer(lokale, eigene_ordner=(arbeitsdir,))
-                for pfad_ref in lokale:
-                    cmd += ["-i", pfad_ref]
-                cmd.append("--")
-            cmd.append("-")
-            phasen: dict = {}
+    # #7521/N17, #7529: Alles, was codex unter $CODEX_HOME/generated_images fuer diesen Lauf
+    # abgelegt hat, ist Klartext und geht in jedem Fall weg: nach Erfolg, Fehler, Zeitablauf,
+    # fehlender Pfadzeile, auch ein zweites Bild. Der Ordner heisst wie die Lauf-Kennung
+    # (thread_id aus thread.started), so trifft es nie einen gleichzeitigen Auftrag.
+    phasen: dict = {}
+    pfad = None
+    try:
+        with _ordner as arbeitsdir:
+            from ai.routes.text_ai_routes import CODEX_SPERR_ARGS
+            # #3165: der Prompt ist fremder Text; ausser der Bilderzeugung (ueber den
+            # Code-Modus) kein Werkzeug.
+            # #7521: --ephemeral, sonst legt codex je Auftrag eine Sitzungsdatei mit
+            # Auftragstext und Bild im Home ab (gemessen 18.12.: das Bild kommt trotzdem).
+            cmd = ["codex", "exec", "--json", "--ephemeral", "--skip-git-repo-check", "-s", "read-only",
+                   "-C", arbeitsdir, *CODEX_SPERR_ARGS]
+            if cfg_modell:
+                cmd += ["-m", cfg_modell]
+            if cfg_effort:
+                cmd += ["-c", f"model_reasoning_effort={cfg_effort}"]
+            kopien: list = []
             try:
-                result = await asyncio.to_thread(
-                    _run_cli_with_pgid, cmd, env, CODEX_IMAGEGEN_TIMEOUT_S, arbeitsdir, anweisung, phasen,
+                if referenzen:
+                    # Erst laden (422 bei unlesbarer Referenz, bevor codex laeuft),
+                    # dann fuer den codex-Benutzer lesbar machen, dann nativ
+                    # anhaengen. `-i` ist variadisch: `--` beendet die Optionen,
+                    # sonst verschluckt es den Prompt-Platzhalter `-`.
+                    from ai.routes.image_ai_routes import _download_reference_images
+                    from ai.routes.text_ai_routes import bilder_fuer_codex_benutzer
+                    geladen = await _download_reference_images(referenzen)
+                    lokale = []
+                    for name, daten, _mime in geladen:
+                        ziel = os.path.join(arbeitsdir, os.path.basename(name))
+                        with open(ziel, "wb") as fh:
+                            fh.write(daten)
+                        lokale.append(ziel)
+                    lokale, kopien = bilder_fuer_codex_benutzer(lokale, eigene_ordner=(arbeitsdir,))
+                    for pfad_ref in lokale:
+                        cmd += ["-i", pfad_ref]
+                    cmd.append("--")
+                cmd.append("-")
+                try:
+                    result = await asyncio.to_thread(
+                        _run_cli_with_pgid, cmd, env, CODEX_IMAGEGEN_TIMEOUT_S, arbeitsdir, anweisung, phasen,
+                    )
+                finally:
+                    logger.info("codex imagegen Phasen (s ab Start): %s, home=%s",
+                                " ".join(f"{k}={v}" for k, v in phasen.items()) or "-", home.name)
+            except subprocess.TimeoutExpired:
+                raise HTTPException(
+                    status_code=504,
+                    detail={"error": "codex_imagegen_timeout", "timeout_s": CODEX_IMAGEGEN_TIMEOUT_S},
                 )
             finally:
-                logger.info("codex imagegen Phasen (s ab Start): %s, home=%s",
-                            " ".join(f"{k}={v}" for k, v in phasen.items()) or "-", home.name)
-        except subprocess.TimeoutExpired:
+                for k in kopien:
+                    try:
+                        os.remove(k)
+                    except OSError:
+                        pass
+
+        text, fehler = agentenantwort_aus_jsonl(result.stdout or "")
+        if not text:
+            from ai.services import ki_wege
+            abgelehnt = ki_wege.refresh_ablehnung("codex", 502, result.stderr, fehler)
+            if abgelehnt is not None:              # #6822: fester Fehler, nie Text aus stderr
+                raise abgelehnt
+        if fehler and not text:
+            raise HTTPException(status_code=502, detail={"error": "codex_imagegen_failed", "message": fehler[:400]})
+
+        pfad = pfad_aus_antwort(text)
+        if not pfad:
+            logger.error("codex imagegen: keine Pfadzeile (laenge=%d)", len(text or ""))
             raise HTTPException(
-                status_code=504,
-                detail={"error": "codex_imagegen_timeout", "timeout_s": CODEX_IMAGEGEN_TIMEOUT_S},
+                status_code=502,
+                detail={"error": "codex_imagegen_no_path", "agent_text": (text or "")[:300],
+                        "stderr": (result.stderr or "")[-300:]},
             )
-        finally:
-            for k in kopien:
-                try:
-                    os.remove(k)
-                except OSError:
-                    pass
+        if not pfad_ist_erlaubt(pfad, home):
+            logger.error("codex imagegen: Pfad ausserhalb generated_images verweigert")
+            raise HTTPException(status_code=502, detail={"error": "codex_imagegen_path_refused"})
 
-    text, fehler = agentenantwort_aus_jsonl(result.stdout or "")
-    if not text:
-        from ai.services import ki_wege
-        abgelehnt = ki_wege.refresh_ablehnung("codex", 502, result.stderr, fehler)
-        if abgelehnt is not None:              # #6822: fester Fehler, nie Text aus stderr
-            raise abgelehnt
-    if fehler and not text:
-        raise HTTPException(status_code=502, detail={"error": "codex_imagegen_failed", "message": fehler[:400]})
-
-    pfad = pfad_aus_antwort(text)
-    if not pfad:
-        logger.error("codex imagegen: keine Pfadzeile in der Antwort: %s", (text or "")[:300])
-        raise HTTPException(
-            status_code=502,
-            detail={"error": "codex_imagegen_no_path", "agent_text": (text or "")[:300],
-                    "stderr": (result.stderr or "")[-300:]},
-        )
-    if not pfad_ist_erlaubt(pfad, home):
-        logger.error("codex imagegen: Pfad ausserhalb generated_images verweigert: %s", pfad)
-        raise HTTPException(status_code=502, detail={"error": "codex_imagegen_path_refused"})
-
-    # #7521/N17: Das Bild unter $CODEX_HOME/generated_images ist Klartext. Es geht
-    # in jedem Fall weg, auch wenn Einpassen oder Ablage scheitern (sonst lag es
-    # bis zum Aufraeumen des Wrappers, 2 h). Im Storage liegt es danach, bei
-    # privaten Konten verschluesselt fuer die Inhaberin.
-    try:
         try:
             data = Path(pfad).read_bytes()
             w, h = png_masse(data)
@@ -441,8 +454,7 @@ async def generate_with_codex_imagegen(
             link_id=link_id,
         )
     finally:
-        await asyncio.to_thread(_bild_entfernen, pfad, str(home))
-
+        await asyncio.to_thread(_lauf_entfernen, phasen.get("lauf"), pfad, home)
     logger.info("codex imagegen (Abo, 0 EUR): %dx%d -> storage %s", w, h, saved.id)
     return {
         "id": saved.id,

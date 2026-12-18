@@ -85,6 +85,16 @@ def bild_entfernen_befehl(user: str, codex_home: Optional[str], pfad: str) -> Li
     return ["sudo", "-n", "-u", user, os.path.join(wrapper_dir(), CODEX_WRAPPER), "bild-entfernen", pfad]
 
 
+def codex_aufraeumen_befehl(user: str) -> List[str]:
+    """#7529: Der Takt der api-ai stoesst das Aufraeumen des codex-Heims an (generated_images nach
+    2 h, sessions nach einem Tag), statt auf den naechsten Textaufruf zu warten."""
+    if konto_modus():
+        from ai.services import codex_konten
+        return ["sudo", "-n", "-u", user, os.path.join(wrapper_dir(), CODEX_DIENST_WRAPPER),
+                codex_konten.aktiv(), "aufraeumen"]
+    return ["sudo", "-n", "-u", user, os.path.join(wrapper_dir(), CODEX_WRAPPER), "aufraeumen"]
+
+
 def agy_befehl(user: str, cmd: List[str]) -> List[str]:
     return ["sudo", "-n", "-u", user, os.path.join(wrapper_dir(), AGY_WRAPPER)] + list(cmd[1:])
 

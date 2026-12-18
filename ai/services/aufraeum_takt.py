@@ -144,6 +144,26 @@ def alte_eintraege_loeschen(ordner: Iterable[Path], max_alter_s: float, jetzt: f
     return n
 
 
+def codex_heim_aufraeumen() -> int:
+    """#7529: Auffangnetz fuer Abo-Bilder, deren Lauf-Ordner nicht entfernt werden konnte. Im
+    Dienstmodus darf apiai unter generated_images nicht loeschen; der Wrapper raeumt als
+    CLI-Benutzer auf. 1 heisst angestossen, 0 nichts zu tun oder gescheitert (im Journal)."""
+    import subprocess
+    from ai.services import cli_dienst
+    user = (os.getenv("CODEX_RUN_AS_USER") or "").strip()
+    if not (cli_dienst.aktiv() and user):
+        return 0
+    try:
+        r = subprocess.run(cli_dienst.codex_aufraeumen_befehl(user), capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        logger.error("aufraeumen: codex-Heim nicht angestossen (%s)", type(e).__name__)
+        return 0
+    if r.returncode != 0:
+        logger.error("aufraeumen: codex-Heim, Wrapper rc=%s", r.returncode)
+        return 0
+    return 1
+
+
 def privat_tmp_loeschen(jetzt: float, wurzel: str = "/tmp") -> int:
     n = 0
     for d in glob.glob(os.path.join(wurzel, "vision-privat-*")):
@@ -167,6 +187,7 @@ def durchgang(jetzt: Optional[float] = None,
         "vision_privat": privat_tmp_loeschen(t),
         "privat_akten": alte_dateien_loeschen([privat_auftrag._akten_dir()], AKTEN_MAX_ALTER_S, t),
         "cli_reste": alte_eintraege_loeschen(cli_ordner(), VISION_MAX_ALTER_S, t),
+        "codex_heim": codex_heim_aufraeumen(),
     }
 
 

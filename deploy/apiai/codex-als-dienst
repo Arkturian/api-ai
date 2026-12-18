@@ -42,19 +42,28 @@ starte() {  # codex mit fester Umgebung
 }
 
 bild_entfernen() {
-  # #7521/N17: Genau ein Abo-Bild nach dem Hochladen loeschen. apiai darf in
-  # generated_images nicht schreiben; ohne diesen Befehl laege das Bild bis zum
-  # naechsten aufraeumen (2 h) im Klartext. Nur eine Datei direkt in einem
-  # Unterordner von generated_images, kein Verweis. Schon weg: nichts zu tun.
+  # #7521/N17, #7529: Abo-Bilder eines Laufs nach dem Auftrag loeschen, auch wenn er gescheitert
+  # ist. apiai darf in generated_images nicht schreiben; ohne diesen Befehl laegen sie bis zum
+  # naechsten aufraeumen (2 h) im Klartext. Erlaubt: der Ordner eines Laufs direkt unter
+  # generated_images (nur Dateien darin, kein Unterordner, kein Verweis, keine zweiten Namen)
+  # oder eine Datei direkt darin. Schon weg: nichts zu tun.
   [[ $# -eq 1 ]] || fehler "bild-entfernen braucht genau einen Pfad"
-  local wurzel p
+  local wurzel p rest
   wurzel=$(realpath -e -- "$CH/generated_images") || exit 0
   [[ -e "$1" || -L "$1" ]] || exit 0
   [[ ! -L "$1" ]] || fehler "bild-entfernen: Verweis"
   p=$(realpath -e -- "$1") || exit 0
-  [[ "$p" =~ ^"$wurzel"/[A-Za-z0-9-]+/[A-Za-z0-9._-]+$ && -f "$p" ]] \
-    || fehler "bild-entfernen: Pfad ausserhalb von generated_images"
-  rm -f -- "$p" || fehler "bild-entfernen: nicht geloescht"
+  if [[ -d "$p" && "$p" =~ ^"$wurzel"/[A-Za-z0-9-]+$ ]]; then
+    rest=$(find "$p" -mindepth 1 \( ! -type f -o -links +1 \) -print -quit) \
+      || fehler "bild-entfernen: Lauf-Ordner nicht lesbar"
+    [[ -z "$rest" ]] || fehler "bild-entfernen: Lauf-Ordner enthaelt mehr als Dateien"
+    find "$p" -mindepth 1 -maxdepth 1 -type f -delete && rmdir -- "$p" \
+      || fehler "bild-entfernen: nicht geloescht"
+  elif [[ -f "$p" && "$p" =~ ^"$wurzel"/[A-Za-z0-9-]+/[A-Za-z0-9._-]+$ ]]; then
+    rm -f -- "$p" || fehler "bild-entfernen: nicht geloescht"
+  else
+    fehler "bild-entfernen: Pfad ausserhalb von generated_images"
+  fi
 }
 
 aufraeumen() {
@@ -76,6 +85,9 @@ case "${1:-}" in
   haupt|text) shift ;;
   bild-entfernen)  # #7521/N17
     shift; bild_entfernen "$@"; exit 0 ;;
+  aufraeumen)  # #7529, angestossen vom Takt der api-ai
+    [[ $# -eq 1 ]] || fehler "aufraeumen ohne weitere Argumente"
+    aufraeumen; exit 0 ;;
   konfig)
     [[ $# -eq 1 ]] || fehler "konfig ohne weitere Argumente"
     [[ -f "$CH/config.toml" ]] || exit 0

@@ -226,6 +226,9 @@ def bilder_fuer_codex_benutzer(pfade, eigene_ordner=()):
     return neu, kopien
 
 
+LAUF_FORM = re.compile(r"[0-9a-f][0-9a-f-]{7,63}")
+
+
 def _jsonl_phasen(zeilen_mit_zeit) -> dict:
     """[(sekunden_seit_start, zeile)] aus `codex exec --json` -> erste Zeit je
     Ereignis: start (thread.started), turn (turn.started), antwort (erste
@@ -240,6 +243,10 @@ def _jsonl_phasen(zeilen_mit_zeit) -> dict:
         typ = ev.get("type") if isinstance(ev, dict) else None
         if typ == "thread.started":
             out.setdefault("start", t)
+            # #7529: die Lauf-Kennung ist auch der Ordnername unter generated_images (gemessen 18.12.)
+            lauf = ev.get("thread_id")
+            if isinstance(lauf, str) and LAUF_FORM.fullmatch(lauf):
+                out.setdefault("lauf", lauf)
         elif typ == "turn.started":
             out.setdefault("turn", t)
         elif typ == "item.completed" and (ev.get("item") or {}).get("type") == "agent_message":
