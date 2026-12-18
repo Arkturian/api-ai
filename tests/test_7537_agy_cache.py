@@ -126,3 +126,24 @@ def test_kennwort_ueber_eine_stueckgrenze(tmp_path, monkeypatch):
     kennwort = "KANARIEabc123"
     (agy / "gross.bin").write_bytes(b"x" * ((1 << 20) - 5) + kennwort.encode())
     assert kh.suchen(kennwort, {"agy": str(agy)}) == {"agy": ["gross.bin"]}
+
+
+def test_pipe_haelt_die_suche_nicht_fest(tmp_path, monkeypatch):
+    """Cloud-release 37933: Wird zwischen Pruefung und Oeffnen aus einer Datei eine Pipe (oder steht
+    die Pruefung daneben), darf open() nicht blockieren. Nachgestellt: isfile luegt fuer die Pipe.
+    Am alten Stand haengt die Suche (rot), neu laeuft sie durch."""
+    import threading
+    agy = tmp_path / "agy"
+    agy.mkdir()
+    os.mkfifo(agy / "pipe")
+    (agy / "treffer.txt").write_text("KANARIEabc123")
+    echt = os.path.isfile
+    monkeypatch.setattr(os.path, "isfile", lambda p: True if str(p).endswith("pipe") else echt(p))
+    ergebnis = {}
+    t = threading.Thread(target=lambda: ergebnis.update(kh.suchen("KANARIEabc123", {"agy": str(agy)})), daemon=True)
+    t.start()
+    t.join(timeout=5)
+    if t.is_alive():
+        os.open(agy / "pipe", os.O_WRONLY | os.O_NONBLOCK)    # loest den haengenden Leser
+        pytest.fail("Suche blieb an der Pipe haengen")
+    assert ergebnis == {"agy": ["treffer.txt"]}

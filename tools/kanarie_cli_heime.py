@@ -20,6 +20,7 @@ import argparse
 import json
 import os
 import secrets
+import stat
 import subprocess
 import sys
 import tempfile
@@ -90,9 +91,17 @@ def suchen(kennwort: str, heime: Dict[str, str]) -> Dict[str, List[str]]:
             for d in dateien:
                 p = os.path.join(ordner, d)
                 try:
-                    if os.path.islink(p) or not os.path.isfile(p) or os.path.getsize(p) > MAX_DATEI:
+                    # Cloud-release 37933: am offenen Deskriptor pruefen. O_NOFOLLOW gegen einen inzwischen
+                    # gesetzten Verweis, O_NONBLOCK gegen eine Pipe, die das Lesen sonst festhielte.
+                    fd = os.open(p, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+                except OSError:
+                    continue
+                try:
+                    st = os.fstat(fd)
+                    if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_DATEI:
                         continue
-                    with open(p, "rb") as f:
+                    f, fd = os.fdopen(fd, "rb"), -1      # ab hier schliesst `with`
+                    with f:
                         rest = b""
                         while True:
                             stueck = f.read(1 << 20)
@@ -104,6 +113,9 @@ def suchen(kennwort: str, heime: Dict[str, str]) -> Dict[str, List[str]]:
                             rest = stueck[-len(nadel):]
                 except OSError:
                     continue
+                finally:
+                    if fd >= 0:
+                        os.close(fd)
         funde[name] = sorted(treffer)
     return funde
 
