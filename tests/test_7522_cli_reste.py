@@ -99,7 +99,7 @@ def test_ohne_dienstmodus_keine_cli_ordner(monkeypatch):
 # --- ReviewCodex 37930: Wurzeln, Lesefehler ---------------------------------
 
 @pytest.mark.parametrize("welcher", ["eingang", "arbeit"])
-def test_wurzel_als_verweis_wird_nicht_betreten(dienst, tmp_path, welcher):
+def test_wurzel_als_verweis_wird_nicht_betreten(dienst, tmp_path, caplog, welcher):
     from ai.services import aufraeum_takt as at
     wurzel = dict(zip(("eingang", "arbeit"), dienst))[welcher]
     ziel = tmp_path / "aufbewahrt"
@@ -109,8 +109,13 @@ def test_wurzel_als_verweis_wird_nicht_betreten(dienst, tmp_path, welcher):
     _alt(behalten, 2 * 3600)
     wurzel.rmdir()
     wurzel.symlink_to(ziel, target_is_directory=True)
-    at.durchgang(auftraege=lambda: 0)
+    with caplog.at_level("WARNING", logger="api-ai.aufraeumen"):
+        at.durchgang(auftraege=lambda: 0)
     assert behalten.exists()
+    # Cloud-release 37933: gemeldet, nicht still ausgelassen, ohne Pfad
+    assert [r.getMessage() for r in caplog.records if "Verweis" in r.getMessage()] == [
+        "aufraeumen: CLI-Ordner ist ein Verweis, nicht betreten"]
+    assert all(str(ziel) not in r.getMessage() for r in caplog.records)
 
 
 @pytest.mark.parametrize("name", ["EINGANG", "ARBEIT"])
@@ -123,7 +128,7 @@ def test_keine_wurzel_ausserhalb_eines_absoluten_unterordners(dienst, monkeypatc
 
 
 @pytest.mark.parametrize("fehler", ["lstat", "scandir"])
-def test_lesefehler_laesst_den_ordner_stehen(dienst, monkeypatch, fehler):
+def test_lesefehler_laesst_den_ordner_stehen(dienst, monkeypatch, caplog, fehler):
     """Ein einmaliger Lesefehler darf einen alten Ordner mit frischer Datei nicht wegnehmen."""
     from pathlib import Path
     from ai.services import aufraeum_takt as at
@@ -144,5 +149,49 @@ def test_lesefehler_laesst_den_ordner_stehen(dienst, monkeypatch, fehler):
             raise OSError("Lesefehler")
         return echt(p, *a, **kw)
     monkeypatch.setattr(os, fehler, einmal)
-    at.durchgang(auftraege=lambda: 0)
+    with caplog.at_level("WARNING", logger="api-ai.aufraeumen"):
+        at.durchgang(auftraege=lambda: 0)
     assert versuche and frisch.exists()
+    hinweise = [r.getMessage() for r in caplog.records if "nicht lesbar" in r.getMessage()]
+    assert hinweise == ["aufraeumen: Eintrag nicht lesbar, bleibt bis zum naechsten Durchgang (OSError)"]
+    assert all(str(alt) not in r.getMessage() and "referenz" not in r.getMessage() for r in caplog.records)
+
+
+def test_unlesbare_wurzel_bricht_den_durchgang_nicht_ab(dienst, monkeypatch, caplog):
+    """Cloud-release 37933: ein Fehler bei iterdir an der Wurzel brach den ganzen Durchgang ab."""
+    from pathlib import Path
+    from ai.services import aufraeum_takt as at
+    eingang, arbeit = dienst
+    alt = arbeit / "codex-imagegen-alt"
+    alt.mkdir()
+    _alt(alt, 2 * 3600)
+    echt = Path.iterdir
+
+    def iterdir(self):
+        if self == eingang:
+            raise PermissionError("nein")
+        return echt(self)
+    monkeypatch.setattr(Path, "iterdir", iterdir)
+    with caplog.at_level("WARNING", logger="api-ai.aufraeumen"):
+        ergebnis = at.durchgang(auftraege=lambda: 0)
+    assert ergebnis["cli_reste"] == 1 and not alt.exists()
+    assert "aufraeumen: CLI-Ordner nicht lesbar (PermissionError)" in [r.getMessage() for r in caplog.records]
+
+
+def test_loeschfehler_nennt_keinen_namen(dienst, monkeypatch, caplog):
+    """Cloud-release 37933: p.name aus der Warnung."""
+    from ai.services import aufraeum_takt as at
+    eingang, _ = dienst
+    alt = eingang / "ailoc_geheimname.jpg"
+    alt.write_bytes(b"x")
+    _alt(alt, 30 * 86400)
+
+    def unlink(self, *a, **kw):
+        raise PermissionError("nein")
+    from pathlib import Path
+    monkeypatch.setattr(Path, "unlink", unlink)
+    with caplog.at_level("WARNING", logger="api-ai.aufraeumen"):
+        at.durchgang(auftraege=lambda: 0)
+    meldungen = [r.getMessage() for r in caplog.records]
+    assert "aufraeumen: Eintrag nicht geloescht (PermissionError)" in meldungen
+    assert not any("geheimname" in m for m in meldungen)
