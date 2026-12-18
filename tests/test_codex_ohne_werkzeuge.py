@@ -126,7 +126,7 @@ def test_vorgabe_bleibt_im_hauptverzeichnis(monkeypatch, tmp_path):
     laeufe = _verdrahten(monkeypatch, tmp_path)
     asyncio.run(t._chatgpt_einmal(t.Prompt(prompt="x", tools=True), "gpt-5.6-luna", "x"))
     assert umgebungen[0]["CODEX_HOME"] == str(tmp_path / "codex")
-    assert "--ephemeral" not in laeufe[0]
+    assert "--ephemeral" in laeufe[0]   # #7521: auch mit Werkzeugen keine Sitzungsdatei
     assert not Path(str(tmp_path / "codex") + "-text").exists()
 
 

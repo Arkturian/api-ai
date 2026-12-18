@@ -143,7 +143,18 @@ def _wrapper(tmp_path, name):
     """Kopie des Wrappers, deren exec nur ausgibt, was gestartet wuerde."""
     s = (REPO / "deploy" / "apiai" / name).read_text()
     s = s.replace("exec env -i", "echo START env -i").replace("cd /var/lib/apiai-agy/arbeit", ":")
-    s = s.replace('[[ "$CH" == "$HAUPT" ]] || text_home_heilen', ":")
+    if name == "codex-als-alex":
+        # #7521 (ReviewCodex): Haupt- und Text-Home auf getrennte Wegwerf-Wurzeln
+        # legen, statt den Aufruf von Heilen/Aufraeumen wegzuersetzen. Jede
+        # Ersetzung muss genau einmal greifen, sonst faellt sie still aus.
+        haupt, text = tmp_path / "haupt", tmp_path / "codex-text"
+        haupt.mkdir(exist_ok=True)
+        text.mkdir(exist_ok=True)
+        (haupt / "auth.json").write_text("{}")
+        for alt, neu in (("HAUPT=/home/alex/.codex\n", f"HAUPT={haupt}\n"),
+                         ("TEXT=$WURZEL/codex-text\n", f"TEXT={text}\n")):
+            assert s.count(alt) == 1, alt
+            s = s.replace(alt, neu)
     p = tmp_path / name
     p.write_text(s)
     p.chmod(0o755)

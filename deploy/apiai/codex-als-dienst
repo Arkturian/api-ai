@@ -44,9 +44,16 @@ starte() {  # codex mit fester Umgebung
 aufraeumen() {
   # Abo-Bilder liegen nach dem Hochladen im Storage; apiai darf hier nicht
   # loeschen (kein Schreibrecht), deshalb raeumt der Wrapper auf. Dazu die
-  # Sitzungsprotokolle (Prompts!) nach einem Tag.
-  find "$CH/generated_images" -type f -mmin +120 -delete 2>/dev/null || true
-  find "$CH/sessions" -type f -mmin +1440 -delete 2>/dev/null || true
+  # Sitzungsprotokolle (Prompts!) nach einem Tag. Fehlt ein Ordner, ist nichts
+  # zu tun; scheitert das Loeschen, steht ein fester Hinweis ohne Dateinamen
+  # auf stderr (#7521, nicht verschlucken).
+  local d min
+  for d in generated_images:120 sessions:1440; do
+    min=${d#*:}; d=$CH/${d%%:*}
+    [[ -d "$d" ]] || continue
+    find "$d" -type f -mmin +"$min" -delete 2>/dev/null \
+      || echo "codex-wrapper: aufraeumen in ${d##*/} unvollstaendig" >&2
+  done
 }
 
 case "${1:-}" in

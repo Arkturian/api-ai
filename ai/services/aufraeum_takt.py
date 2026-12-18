@@ -8,8 +8,11 @@ Ein Durchgang:
   * Auftraege aelter als narrate_jobs.TTL_DAYS -> Grabstein, Nebendateien weg;
   * Bildkopien fuer CLI-Vision, die nach einem Abbruch liegen blieben
     (`vision-<user>`, `.aiapi-neutral/.vision`, `/tmp/vision-privat-*`), aelter als 1 h;
-  * Akten privater Auftraege (privat_auftrag) aelter als 7 Tage.
-Geloescht wird nur unterhalb dieser Ordner und nur Dateien, nie Ordner ausserhalb.
+  * Akten privater Auftraege (privat_auftrag) aelter als 7 Tage;
+  * im Dienstmodus Eingang und Arbeitsordner der CLIs (`cli_dienst.eingang()`,
+    `cli_dienst.arbeit()`, #7522), aelter als 1 h: Bildkopien und Arbeitsordner,
+    die nach einem harten Abbruch liegen blieben.
+Geloescht wird nur unterhalb dieser Ordner, nie Ordner ausserhalb.
 """
 from __future__ import annotations
 
@@ -64,6 +67,67 @@ def alte_dateien_loeschen(ordner: Iterable[Path], max_alter_s: float, jetzt: flo
     return n
 
 
+def cli_ordner() -> List[Path]:
+    """#7522: Eingang und Arbeitsordner der CLIs, nur im Dienstmodus (sonst gibt es sie nicht).
+    Nur absolute Pfade unterhalb von / (ReviewCodex 37930: "/" wurde sonst zu Path("."))."""
+    from ai.services import cli_dienst
+    if not cli_dienst.aktiv():
+        return []
+    out = []
+    for roh in (cli_dienst.eingang(), cli_dienst.arbeit()):
+        p = Path(roh) if roh else None
+        if p is None or not p.is_absolute() or p == Path("/"):
+            logger.error("aufraeumen: CLI-Ordner ungueltig, uebersprungen")
+            continue
+        out.append(p)
+    return out
+
+
+def _juengste_aenderung(p: Path, jetzt: float) -> float:
+    """mtime eines Eintrags; bei einem Ordner die juengste darin (ohne Verweisen zu folgen).
+    Laesst sich etwas nicht lesen, gilt der Eintrag als frisch (ReviewCodex 37930): lieber
+    einen Rest einen Tag laenger als eine laufende Datei weg."""
+    try:
+        t = p.lstat().st_mtime
+    except OSError:
+        return jetzt
+    if p.is_dir() and not p.is_symlink():
+        fehler: list = []
+        for wurzel, ordner, dateien in os.walk(p, onerror=fehler.append):
+            for n in ordner + dateien:
+                try:
+                    t = max(t, os.lstat(os.path.join(wurzel, n)).st_mtime)
+                except OSError:
+                    return jetzt
+        if fehler:
+            return jetzt
+    return t
+
+
+def alte_eintraege_loeschen(ordner: Iterable[Path], max_alter_s: float, jetzt: float) -> int:
+    """Wie alte_dateien_loeschen, nimmt aber auch alte Unterordner ganz weg (Arbeitsordner
+    unter arbeit/). Ein Ordner gilt als alt, wenn auch nichts darin juenger ist. Eine Wurzel,
+    die selbst ein Verweis ist, wird nicht betreten."""
+    n = 0
+    for o in ordner:
+        if o.is_symlink() or not o.is_dir():
+            continue
+        for p in o.iterdir():
+            try:
+                if p.is_symlink() or jetzt - _juengste_aenderung(p, jetzt) <= max_alter_s:
+                    continue
+                if p.is_dir():
+                    shutil.rmtree(p)
+                elif p.is_file():
+                    p.unlink()
+                else:
+                    continue
+                n += 1
+            except OSError as e:
+                logger.warning("aufraeumen: %s nicht geloescht (%s)", p.name, type(e).__name__)
+    return n
+
+
 def privat_tmp_loeschen(jetzt: float, wurzel: str = "/tmp") -> int:
     n = 0
     for d in glob.glob(os.path.join(wurzel, "vision-privat-*")):
@@ -86,6 +150,7 @@ def durchgang(jetzt: Optional[float] = None,
         "vision_kopien": alte_dateien_loeschen(vision_ordner(), VISION_MAX_ALTER_S, t),
         "vision_privat": privat_tmp_loeschen(t),
         "privat_akten": alte_dateien_loeschen([privat_auftrag._akten_dir()], AKTEN_MAX_ALTER_S, t),
+        "cli_reste": alte_eintraege_loeschen(cli_ordner(), VISION_MAX_ALTER_S, t),
     }
 
 

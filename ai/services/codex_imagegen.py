@@ -321,7 +321,9 @@ async def generate_with_codex_imagegen(
         from ai.routes.text_ai_routes import CODEX_SPERR_ARGS
         # #3165: der Prompt ist fremder Text; ausser der Bilderzeugung (ueber den
         # Code-Modus) kein Werkzeug.
-        cmd = ["codex", "exec", "--json", "--skip-git-repo-check", "-s", "read-only",
+        # #7521: --ephemeral, sonst legt codex je Auftrag eine Sitzungsdatei mit
+        # Auftragstext und Bild im Home ab (gemessen 18.12.: das Bild kommt trotzdem).
+        cmd = ["codex", "exec", "--json", "--ephemeral", "--skip-git-repo-check", "-s", "read-only",
                "-C", arbeitsdir, *CODEX_SPERR_ARGS]
         if cfg_modell:
             cmd += ["-m", cfg_modell]
