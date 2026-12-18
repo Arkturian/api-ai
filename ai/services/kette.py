@@ -119,7 +119,8 @@ def einordnen(e: BaseException) -> Tuple[str, Optional[str]]:
         fehler = d.get("error")
         if fehler == "kontingent":
             return "kontingent", d.get("resets_at")
-        if fehler in ("cli_fehlt", "openai_schluessel_fehlt", "openai_text_grenze_fehlt"):
+        # N19: agy fuer ein privates Konto gesperrt; die Kette geht mit dem naechsten Weg weiter.
+        if fehler in ("cli_fehlt", "openai_schluessel_fehlt", "openai_text_grenze_fehlt", "privat_weg_nicht_verfuegbar"):
             return "fehlt", None
         if fehler == "claude_account_unavailable":
             if d.get("grund") == "limit":

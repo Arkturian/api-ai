@@ -2979,6 +2979,17 @@ async def _gemini_weiterreichen(prompt, model, request):
     return JSONResponse(inhalt, status_code=r.status_code)
 
 
+def _agy_nicht_fuer_private_konten() -> None:
+    """Projekt 39 N19: agy legt jede Unterhaltung im Klartext in seinem eigenen Ordner ab
+    (conversations, brain, log), geloescht erst nach rund 15 min. Fuer ein privates Konto gibt
+    es den Weg deshalb nicht, wie die Abschrift (6701/I21). Geprueft vor jedem Schreiben. In
+    der Kette gilt der Weg dann als fehlend, sie geht mit dem naechsten weiter (kette.einordnen)."""
+    if _aufruf.privat().privat:
+        raise HTTPException(status_code=403, detail={
+            "error": "privat_weg_nicht_verfuegbar", "weg": "agy",
+            "hint": "agy legt den Auftrag auf dem Rechner ab und steht privaten Konten nicht zur Verfuegung."})
+
+
 @router.post("/gemini", response_model=AIResponse)
 async def gemini_endpoint(
     prompt: Prompt,
@@ -2992,6 +3003,7 @@ async def gemini_endpoint(
     Ist die Modellgruppe (gemini, claude, vorgabe) als erschoepft vermerkt, laeuft gleich das
     Rueckfallmodell aus AGY_RUECKFALL; sonst das angefragte Modell, und erst bei `kontingent`
     der Rueckfall. Die Antwort traegt dann `modell_rueckfall`. Ohne AGY_RUECKFALL: wie vorher."""
+    _agy_nicht_fuer_private_konten()
     from ai.services import agy_rueckfall as ar
     angefragt = model or prompt.model
     ziele = ar.ziele(angefragt, prompt.effort)
@@ -3567,6 +3579,7 @@ async def gemini_vision_endpoint(
     import uuid
     import httpx
 
+    _agy_nicht_fuer_private_konten()            # N19: vor jeder Ablage, auch der Bildkopie
     _cli_eingaben_pruefen(prompt, model)
     model = model or prompt.model
 
@@ -3590,10 +3603,6 @@ async def gemini_vision_endpoint(
         storage_key = storage_api_key()
 
         image_urls = []
-        _privat_bilder = None
-        if images_b64 and _aufruf.privat().privat:
-            import tempfile
-            _privat_bilder = tempfile.mkdtemp(prefix="vision-privat-", dir="/tmp")  # 0700, Wurzel /tmp/ erlaubt
         if images_b64:
             async with httpx.AsyncClient(timeout=30.0) as client:
                 for i, img_b64 in enumerate(images_b64):
@@ -3613,14 +3622,6 @@ async def gemini_vision_endpoint(
                             or img_bytes.startswith(b"GIF8")
                             or (img_bytes[:4] == b"RIFF" and img_bytes[8:12] == b"WEBP")):
                         raise HTTPException(status_code=422, detail={"error": "vision_not_an_image"})
-                    if _privat_bilder is not None:
-                        # 6701/I21: Bild eines privaten Kontos nie (oeffentlich) in den Storage;
-                        # lokal an gemini_endpoint, der es in seinen Arbeitsordner kopiert.
-                        _ziel = os.path.join(_privat_bilder, f"vision_{i}.{ext}")
-                        with open(_ziel, "wb") as _fh:
-                            _fh.write(img_bytes)
-                        image_urls.append(_ziel)
-                        continue
                     resp = await client.post(
                         f"{storage_url}/storage/upload",
                         files={"file": (f"vision_{uuid.uuid4().hex[:8]}_{i}.{ext}", img_bytes, mime_type)},
@@ -3638,12 +3639,7 @@ async def gemini_vision_endpoint(
         if model:
             logger.info(f"Vision: ignoring requested model={model!r}; gemini CLI uses its default")
         delegate = Prompt(prompt=prompt_text, system=prompt.system, image_paths=image_urls or None)
-        try:
-            return await gemini_endpoint(delegate, model=None, api_key=api_key)
-        finally:
-            if _privat_bilder is not None:
-                import shutil
-                shutil.rmtree(_privat_bilder, ignore_errors=True)
+        return await gemini_endpoint(delegate, model=None, api_key=api_key)
 
     except HTTPException:
         raise
