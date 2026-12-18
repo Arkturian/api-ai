@@ -64,3 +64,82 @@ def test_offenes_konto_nimmt_den_abo_weg_wie_bisher(codex):
     r = _bild("tok-offen", route="subscription")
     assert len(codex) == 1, r.text
     assert r.status_code == 502, r.text   # Attrappe ohne Pfadzeile
+
+
+# --- Ursache (Schritt 2): codex ohne Sitzungsdatei --------------------------
+
+def test_bildweg_startet_codex_mit_ephemeral(codex):
+    """Am alten Stand rot: der Bildweg startete codex ohne --ephemeral."""
+    _bild("tok-offen", route="subscription")
+    assert "--ephemeral" in codex[0]
+    assert codex[0][-1] == "-"
+
+
+# --- Auffangnetz (Schritt 3): codex-als-alex raeumt das Text-Home auf -------
+
+import os
+import re
+import subprocess
+import time
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[1]
+
+
+def _funktion(name_datei, fn="aufraeumen"):
+    s = (REPO / "deploy" / "apiai" / name_datei).read_text()
+    m = re.search(rf"^{fn}\(\) \{{\n.*?^\}}\n", s, re.S | re.M)
+    assert m, f"{fn} fehlt in {name_datei}"
+    return m.group(0)
+
+
+def test_beide_wrapper_raeumen_mit_derselben_funktion_auf():
+    assert _funktion("codex-als-alex") == _funktion("codex-als-dienst")
+
+
+def _wrapper_kopie(tmp_path):
+    """codex-als-alex mit Wurzeln unter tmp_path; exec gibt nur aus, was startete."""
+    wurzel, haupt = tmp_path / "cli", tmp_path / "haupt"
+    (wurzel / "arbeit").mkdir(parents=True)
+    haupt.mkdir()
+    (haupt / "auth.json").write_text("{}")
+    s = (REPO / "deploy" / "apiai" / "codex-als-alex").read_text()
+    s = s.replace("WURZEL=/var/lib/api-ai-cli", f"WURZEL={wurzel}")
+    s = s.replace("HAUPT=/home/alex/.codex", f"HAUPT={haupt}")
+    s = s.replace("exec env -i", "echo START env -i")
+    p = tmp_path / "codex-als-alex"
+    p.write_text(s)
+    p.chmod(0o755)
+    return p, wurzel / "codex-text", haupt
+
+
+def _datei(p: Path, alter_s: float):
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text("x")
+    t = time.time() - alter_s
+    os.utime(p, (t, t))
+    return p
+
+
+def test_text_home_verliert_alte_sitzungen_nicht_den_altbestand(tmp_path):
+    p, text, haupt = _wrapper_kopie(tmp_path)
+    alt = _datei(text / "sessions" / "2026" / "12" / "17" / "rollout-alt.jsonl", 2 * 86400)
+    neu = _datei(text / "sessions" / "2026" / "12" / "18" / "rollout-neu.jsonl", 600)
+    bild = _datei(text / "generated_images" / "x" / "a.png", 3 * 3600)
+    aufbewahrt = _datei(text / "aufbewahrt-7521" / "sessions" / "2026" / "11" / "26" / "r.jsonl", 20 * 86400)
+    eigen = _datei(haupt / "sessions" / "2026" / "12" / "01" / "alex.jsonl", 10 * 86400)
+    r = subprocess.run([str(p), "text", "exec", "--json", "-s", "read-only", "-"], input="x",
+                       capture_output=True, text=True)
+    assert r.returncode == 0 and "START" in r.stdout, r.stderr
+    assert not alt.exists() and not bild.exists()
+    assert neu.exists(), "juenger als ein Tag bleibt"
+    assert aufbewahrt.exists(), "Altbestand liegt ausserhalb von sessions/ und bleibt bis zu Alex' Ja"
+    assert eigen.exists()
+
+
+def test_haupt_home_wird_nie_aufgeraeumt(tmp_path):
+    p, text, haupt = _wrapper_kopie(tmp_path)
+    eigen = _datei(haupt / "sessions" / "2026" / "12" / "01" / "alex.jsonl", 10 * 86400)
+    r = subprocess.run([str(p), "haupt", "exec", "--json", "-"], input="x", capture_output=True, text=True)
+    assert r.returncode == 0 and "START" in r.stdout, r.stderr
+    assert eigen.exists(), "im Haupt-Home liegen Alex' eigene codex-Sitzungen"

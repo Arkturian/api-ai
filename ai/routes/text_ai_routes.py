@@ -1063,8 +1063,9 @@ CODEX_NUR_TEXT = ["--ephemeral",
 
 def _codex_werkzeug_args(tools: bool) -> list:
     """tools=False -> codex ohne Shell, Code-Modus, Apps und Plugins, mit
-    Minimal-Instruktion und ohne Sitzungsdateien."""
-    return [] if tools else list(CODEX_OHNE_WERKZEUGE) + list(CODEX_NUR_TEXT)
+    Minimal-Instruktion und ohne Sitzungsdateien. tools=True -> nur ohne
+    Sitzungsdateien (#7521: sonst blieb jeder Auftrag im Haupt-Home liegen)."""
+    return ["--ephemeral"] if tools else list(CODEX_OHNE_WERKZEUGE) + list(CODEX_NUR_TEXT)
 
 
 def _codex_text_home(haupt: str) -> Optional[str]:

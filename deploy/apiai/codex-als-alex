@@ -41,9 +41,16 @@ text_home_heilen() {
     fi
   fi
   [[ -e "$link" || -L "$link" ]] || ln -s -- "$HAUPT/auth.json" "$link"
+}
+
+# #7521: dieselbe Funktion wie in codex-als-dienst (Test haelt beide gleich).
+# Nur im Text-Home: im Haupt-Home liegen Alex' eigene codex-Sitzungen.
+aufraeumen() {
   # Abo-Bilder liegen nach dem Hochladen im Storage; apiai darf hier nicht
-  # loeschen (kein Gruppen-Schreibrecht), deshalb raeumt der Wrapper auf.
+  # loeschen (kein Schreibrecht), deshalb raeumt der Wrapper auf. Dazu die
+  # Sitzungsprotokolle (Prompts!) nach einem Tag.
   find "$CH/generated_images" -type f -mmin +120 -delete 2>/dev/null || true
+  find "$CH/sessions" -type f -mmin +1440 -delete 2>/dev/null || true
 }
 
 case "${1:-}" in
@@ -121,7 +128,7 @@ else
   fehler "nur --version, debug models oder exec"
 fi
 
-[[ "$CH" == "$HAUPT" ]] || text_home_heilen
+if [[ "$CH" != "$HAUPT" ]]; then text_home_heilen; aufraeumen; fi
 
 exec env -i HOME=/home/alex PATH=/home/alex/.local/bin:/usr/local/bin:/usr/bin:/bin \
   NO_COLOR=1 LANG=C.UTF-8 CODEX_HOME="$CH" "$BIN" "${args[@]}"

@@ -143,7 +143,7 @@ def _wrapper(tmp_path, name):
     """Kopie des Wrappers, deren exec nur ausgibt, was gestartet wuerde."""
     s = (REPO / "deploy" / "apiai" / name).read_text()
     s = s.replace("exec env -i", "echo START env -i").replace("cd /var/lib/apiai-agy/arbeit", ":")
-    s = s.replace('[[ "$CH" == "$HAUPT" ]] || text_home_heilen', ":")
+    s = s.replace('if [[ "$CH" != "$HAUPT" ]]; then text_home_heilen; aufraeumen; fi', ":")
     p = tmp_path / name
     p.write_text(s)
     p.chmod(0o755)
