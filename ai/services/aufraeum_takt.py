@@ -68,36 +68,53 @@ def alte_dateien_loeschen(ordner: Iterable[Path], max_alter_s: float, jetzt: flo
 
 
 def cli_ordner() -> List[Path]:
-    """#7522: Eingang und Arbeitsordner der CLIs, nur im Dienstmodus (sonst gibt es sie nicht)."""
+    """#7522: Eingang und Arbeitsordner der CLIs, nur im Dienstmodus (sonst gibt es sie nicht).
+    Nur absolute Pfade unterhalb von / (ReviewCodex 37930: "/" wurde sonst zu Path("."))."""
     from ai.services import cli_dienst
     if not cli_dienst.aktiv():
         return []
-    return [Path(cli_dienst.eingang()), Path(cli_dienst.arbeit())]
+    out = []
+    for roh in (cli_dienst.eingang(), cli_dienst.arbeit()):
+        p = Path(roh) if roh else None
+        if p is None or not p.is_absolute() or p == Path("/"):
+            logger.error("aufraeumen: CLI-Ordner ungueltig, uebersprungen")
+            continue
+        out.append(p)
+    return out
 
 
-def _juengste_aenderung(p: Path) -> float:
-    """mtime eines Eintrags; bei einem Ordner die juengste darin (ohne Verweisen zu folgen)."""
-    t = p.lstat().st_mtime
+def _juengste_aenderung(p: Path, jetzt: float) -> float:
+    """mtime eines Eintrags; bei einem Ordner die juengste darin (ohne Verweisen zu folgen).
+    Laesst sich etwas nicht lesen, gilt der Eintrag als frisch (ReviewCodex 37930): lieber
+    einen Rest einen Tag laenger als eine laufende Datei weg."""
+    try:
+        t = p.lstat().st_mtime
+    except OSError:
+        return jetzt
     if p.is_dir() and not p.is_symlink():
-        for wurzel, ordner, dateien in os.walk(p):
+        fehler: list = []
+        for wurzel, ordner, dateien in os.walk(p, onerror=fehler.append):
             for n in ordner + dateien:
                 try:
                     t = max(t, os.lstat(os.path.join(wurzel, n)).st_mtime)
                 except OSError:
-                    pass
+                    return jetzt
+        if fehler:
+            return jetzt
     return t
 
 
 def alte_eintraege_loeschen(ordner: Iterable[Path], max_alter_s: float, jetzt: float) -> int:
     """Wie alte_dateien_loeschen, nimmt aber auch alte Unterordner ganz weg (Arbeitsordner
-    unter arbeit/). Ein Ordner gilt als alt, wenn auch nichts darin juenger ist."""
+    unter arbeit/). Ein Ordner gilt als alt, wenn auch nichts darin juenger ist. Eine Wurzel,
+    die selbst ein Verweis ist, wird nicht betreten."""
     n = 0
     for o in ordner:
-        if not o.is_dir():
+        if o.is_symlink() or not o.is_dir():
             continue
         for p in o.iterdir():
             try:
-                if p.is_symlink() or jetzt - _juengste_aenderung(p) <= max_alter_s:
+                if p.is_symlink() or jetzt - _juengste_aenderung(p, jetzt) <= max_alter_s:
                     continue
                 if p.is_dir():
                     shutil.rmtree(p)

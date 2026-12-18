@@ -94,3 +94,55 @@ def test_ohne_dienstmodus_keine_cli_ordner(monkeypatch):
     from ai.services import aufraeum_takt as at
     monkeypatch.delenv("API_AI_CLI_WRAPPER_DIR", raising=False)
     assert at.cli_ordner() == []
+
+
+# --- ReviewCodex 37930: Wurzeln, Lesefehler ---------------------------------
+
+@pytest.mark.parametrize("welcher", ["eingang", "arbeit"])
+def test_wurzel_als_verweis_wird_nicht_betreten(dienst, tmp_path, welcher):
+    from ai.services import aufraeum_takt as at
+    wurzel = dict(zip(("eingang", "arbeit"), dienst))[welcher]
+    ziel = tmp_path / "aufbewahrt"
+    ziel.mkdir()
+    behalten = ziel / "behalten.jpg"
+    behalten.write_bytes(b"x")
+    _alt(behalten, 2 * 3600)
+    wurzel.rmdir()
+    wurzel.symlink_to(ziel, target_is_directory=True)
+    at.durchgang(auftraege=lambda: 0)
+    assert behalten.exists()
+
+
+@pytest.mark.parametrize("name", ["EINGANG", "ARBEIT"])
+def test_keine_wurzel_ausserhalb_eines_absoluten_unterordners(dienst, monkeypatch, name):
+    from pathlib import Path
+    from ai.services import aufraeum_takt as at
+    monkeypatch.setenv("API_AI_CLI_" + name, "/")
+    assert all(p.is_absolute() and p != Path("/") for p in at.cli_ordner())
+    assert len(at.cli_ordner()) == 1
+
+
+@pytest.mark.parametrize("fehler", ["lstat", "scandir"])
+def test_lesefehler_laesst_den_ordner_stehen(dienst, monkeypatch, fehler):
+    """Ein einmaliger Lesefehler darf einen alten Ordner mit frischer Datei nicht wegnehmen."""
+    from pathlib import Path
+    from ai.services import aufraeum_takt as at
+    _, arbeit = dienst
+    alt = arbeit / "codex-imagegen-alt"
+    alt.mkdir()
+    frisch = alt / "referenz.png"
+    frisch.write_bytes(b"x")
+    _alt(frisch, 15)
+    _alt(alt, 2 * 3600)
+    echt = getattr(os, fehler)
+    ziel = frisch if fehler == "lstat" else alt
+    versuche = []
+
+    def einmal(p, *a, **kw):
+        if not versuche and isinstance(p, (str, Path)) and Path(p) == ziel:
+            versuche.append(p)
+            raise OSError("Lesefehler")
+        return echt(p, *a, **kw)
+    monkeypatch.setattr(os, fehler, einmal)
+    at.durchgang(auftraege=lambda: 0)
+    assert versuche and frisch.exists()
