@@ -244,6 +244,20 @@ def png_masse(data: bytes) -> tuple:
     return int(w), int(h)
 
 
+def _nicht_fuer_private_konten() -> None:
+    """#7521: codex legte je Bildauftrag eine Sitzungsdatei (Auftragstext und Bild im
+    Klartext) im Text-Home ab, ohne Ablauf. Bis der Weg nachweislich nichts mehr
+    hinterlaesst, gibt es ihn fuer private Konten nicht (wie die Abschrift, 6701/I21).
+    Unter route=auto greift danach die Regel fuer ein gescheitertes Abo: bezahlt nur mit
+    confirm_api_billing, sonst dieser Fehler."""
+    from ai.services import aufruf
+    if aufruf.privat().privat:
+        raise HTTPException(status_code=403, detail={
+            "error": "privat_weg_nicht_verfuegbar",
+            "hint": "Der Abo-Bildweg legt den Auftrag auf dem Rechner ab und steht privaten Konten "
+                    "nicht zur Verfuegung; bezahlt ueber route=api mit confirm_api_billing=true."})
+
+
 async def generate_with_codex_imagegen(
     prompt: str,
     collection_id: str,
@@ -266,6 +280,7 @@ async def generate_with_codex_imagegen(
     from ai.clients.storage_client import save_file_and_record
     from ai.routes.text_ai_routes import _run_cli_with_pgid
 
+    _nicht_fuer_private_konten()
     pruefe_groessenwunsch(image_size, width, height)
     referenzen = [u for u in (reference_image_urls or []) if u]
     if len(referenzen) > MAX_REFERENZEN:
