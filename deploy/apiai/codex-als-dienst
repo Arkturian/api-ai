@@ -41,6 +41,22 @@ starte() {  # codex mit fester Umgebung
     NO_COLOR=1 LANG=C.UTF-8 CODEX_HOME="$CH" "$NODE" "$BIN" "$@"
 }
 
+bild_entfernen() {
+  # #7521/N17: Genau ein Abo-Bild nach dem Hochladen loeschen. apiai darf in
+  # generated_images nicht schreiben; ohne diesen Befehl laege das Bild bis zum
+  # naechsten aufraeumen (2 h) im Klartext. Nur eine Datei direkt in einem
+  # Unterordner von generated_images, kein Verweis. Schon weg: nichts zu tun.
+  [[ $# -eq 1 ]] || fehler "bild-entfernen braucht genau einen Pfad"
+  local wurzel p
+  wurzel=$(realpath -e -- "$CH/generated_images") || exit 0
+  [[ -e "$1" || -L "$1" ]] || exit 0
+  [[ ! -L "$1" ]] || fehler "bild-entfernen: Verweis"
+  p=$(realpath -e -- "$1") || exit 0
+  [[ "$p" =~ ^"$wurzel"/[A-Za-z0-9-]+/[A-Za-z0-9._-]+$ && -f "$p" ]] \
+    || fehler "bild-entfernen: Pfad ausserhalb von generated_images"
+  rm -f -- "$p" || fehler "bild-entfernen: nicht geloescht"
+}
+
 aufraeumen() {
   # Abo-Bilder liegen nach dem Hochladen im Storage; apiai darf hier nicht
   # loeschen (kein Schreibrecht), deshalb raeumt der Wrapper auf. Dazu die
@@ -58,6 +74,8 @@ aufraeumen() {
 
 case "${1:-}" in
   haupt|text) shift ;;
+  bild-entfernen)  # #7521/N17
+    shift; bild_entfernen "$@"; exit 0 ;;
   konfig)
     [[ $# -eq 1 ]] || fehler "konfig ohne weitere Argumente"
     [[ -f "$CH/config.toml" ]] || exit 0

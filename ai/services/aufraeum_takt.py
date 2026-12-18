@@ -89,19 +89,25 @@ def _juengste_aenderung(p: Path, jetzt: float) -> float:
     einen Rest einen Tag laenger als eine laufende Datei weg."""
     try:
         t = p.lstat().st_mtime
-    except OSError:
-        return jetzt
+    except OSError as e:
+        return _gilt_als_frisch(e, jetzt)
     if p.is_dir() and not p.is_symlink():
         fehler: list = []
         for wurzel, ordner, dateien in os.walk(p, onerror=fehler.append):
             for n in ordner + dateien:
                 try:
                     t = max(t, os.lstat(os.path.join(wurzel, n)).st_mtime)
-                except OSError:
-                    return jetzt
+                except OSError as e:
+                    return _gilt_als_frisch(e, jetzt)
         if fehler:
-            return jetzt
+            return _gilt_als_frisch(fehler[0], jetzt)
     return t
+
+
+def _gilt_als_frisch(e: BaseException, jetzt: float) -> float:
+    """Fester Hinweis ohne Namen (ReviewCodex 37930 Nachtrag): der Rest bleibt sichtbar."""
+    logger.warning("aufraeumen: Eintrag nicht lesbar, bleibt bis zum naechsten Durchgang (%s)", type(e).__name__)
+    return jetzt
 
 
 def alte_eintraege_loeschen(ordner: Iterable[Path], max_alter_s: float, jetzt: float) -> int:
@@ -110,9 +116,19 @@ def alte_eintraege_loeschen(ordner: Iterable[Path], max_alter_s: float, jetzt: f
     die selbst ein Verweis ist, wird nicht betreten."""
     n = 0
     for o in ordner:
-        if o.is_symlink() or not o.is_dir():
+        if o.is_symlink():
+            # Cloud-release 37933: nicht still auslassen, ohne Pfad melden
+            logger.error("aufraeumen: CLI-Ordner ist ein Verweis, nicht betreten")
             continue
-        for p in o.iterdir():
+        if not o.is_dir():
+            continue
+        try:
+            eintraege = list(o.iterdir())
+        except OSError as e:
+            # Cloud-release 37933: ein Fehler an einer Wurzel bricht den Durchgang nicht ab
+            logger.error("aufraeumen: CLI-Ordner nicht lesbar (%s)", type(e).__name__)
+            continue
+        for p in eintraege:
             try:
                 if p.is_symlink() or jetzt - _juengste_aenderung(p, jetzt) <= max_alter_s:
                     continue
@@ -124,7 +140,7 @@ def alte_eintraege_loeschen(ordner: Iterable[Path], max_alter_s: float, jetzt: f
                     continue
                 n += 1
             except OSError as e:
-                logger.warning("aufraeumen: %s nicht geloescht (%s)", p.name, type(e).__name__)
+                logger.warning("aufraeumen: Eintrag nicht geloescht (%s)", type(e).__name__)
     return n
 
 
