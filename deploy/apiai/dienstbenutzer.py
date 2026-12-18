@@ -6,6 +6,7 @@
                                   --anmeldung verschieben|neu --codex-home /root/.codex
     dienstbenutzer.py pruefen     --unit agentos-api-ai --app /opt/agentos/api-ai --konto haupt
     dienstbenutzer.py zurueck     --unit agentos-api-ai
+    dienstbenutzer.py wrapper     --unit agentos-api-ai --app /opt/agentos/api-ai
 
 einrichten  legt Benutzer, Ordner, codex-Kopie, Wrapper und sudoers an. Am laufenden Dienst aendert es nichts,
             und es ist wiederholbar.
@@ -14,6 +15,9 @@ umschalten  prueft vorab ohne etwas zu schreiben, haelt den Dienst an, vermerkt 
             startet und prueft am laufenden Dienst. Scheitert ein Schritt, geht es von selbst zurueck (Exit 3).
 pruefen     liest nur. Je Punkt eine Zeile `ok|rot <punkt> <hinweis>`, Exit 1, wenn einer rot ist.
 zurueck     nimmt das Umschalten zurueck, mit der neuesten Fassung der Anmeldung.
+wrapper     (#7528) setzt nur die Wrapper unter /usr/local/libexec/api-ai neu, die dort schon liegen, aus den Vorlagen
+            dieses Stands. Nur wenn die Unit als `apiai` laeuft, sonst Exit 2 ohne Aenderung. Der Kundenlauf ruft es
+            vor dem Neustart der api-ai, damit Code und Wrapper zusammen passen.
 
 Exit: 0 gut, 1 Pruefung rot, 2 abgelehnt (nichts geaendert), 3 gescheitert und zurueckgerollt, 4 gescheitert, auch
 der Rueckweg (Mensch noetig; der Vermerk bleibt liegen, der Dienst kann stehen).
@@ -381,6 +385,29 @@ class Dienstbenutzer:
                 self.datei(f"{self.WRAPPER}/{name}", (VORLAGEN / name).read_bytes(), 0o755)
             self._sudoers_setzen()
 
+    # --- wrapper (#7528) --------------------------------------------------------------
+
+    WRAPPER_AUF_KUNDENBOXEN = ("codex-als-dienst", "agy-als-dienst")
+
+    def wrapper_setzen(self) -> List[str]:
+        """Die Wrapper dieses Stands an ihren Ort, aber nur dort, wo die Box schon im Dienstmodus ist. Legt nichts
+        an, was `einrichten` anlegt (Benutzer, Ordner, sudoers, Konten): Fehlt der codex-Wrapper, ist die Box nicht
+        sauber eingerichtet, und es bleibt beim Fehler. Gibt die Namen der gesetzten Wrapper zurueck."""
+        if self.zeigt("LoadState") != "loaded" or self.zeigt("User") != DIENST:
+            raise Abgelehnt(f"{self.unit} laeuft nicht als {DIENST}, kein Dienstmodus")
+        with self.sperre():
+            codex = self.WRAPPER_AUF_KUNDENBOXEN[0]
+            if not self.gibt_es(f"{self.WRAPPER}/{codex}"):
+                raise Gescheitert(f"{self.WRAPPER}/{codex} fehlt im Dienstmodus, zuerst `einrichten`")
+            gesetzt = []
+            for name in self.WRAPPER_AUF_KUNDENBOXEN:
+                ziel = f"{self.WRAPPER}/{name}"
+                if not self.gibt_es(ziel):
+                    continue
+                self.datei(ziel, (VORLAGEN / name).read_bytes(), 0o755)
+                gesetzt.append(name)
+            return gesetzt
+
     def _ordner_soll(self) -> List[Tuple[str, int, str, str]]:
         soll = [(self.CLI, 0o2770, "root", CLI_GRUPPE),
                 (f"{self.CLI}/arbeit", 0o2750, DIENST, CLI_GRUPPE),
@@ -394,7 +421,8 @@ class Dienstbenutzer:
         return soll
 
     def _wrapper_namen(self) -> List[str]:
-        return ["codex-als-dienst"] + (["agy-als-dienst"] if self.agy else [])
+        codex, agy = self.WRAPPER_AUF_KUNDENBOXEN
+        return [codex] + ([agy] if self.agy else [])
 
     def _fassung_der_box(self) -> str:
         """Fassung der auf der Box installierten codex-CLI; nur gelesen, nicht ausgefuehrt."""
@@ -1021,7 +1049,7 @@ class Dienstbenutzer:
 
 def _argumente(argv: Optional[List[str]]) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="api-ai als Dienstbenutzer betreiben (#6832)")
-    p.add_argument("schritt", choices=("einrichten", "umschalten", "pruefen", "zurueck"))
+    p.add_argument("schritt", choices=("einrichten", "umschalten", "pruefen", "zurueck", "wrapper"))
     p.add_argument("--unit", required=True)
     p.add_argument("--app", choices=APP_PFADE, default=APP_PFADE[1])
     p.add_argument("--konto", default="haupt", help="Name des codex-Kontos in api-ai, kein Anmeldename")
@@ -1056,6 +1084,9 @@ def main(argv: Optional[List[str]] = None) -> int:
             d.umschalten(a.anmeldung, a.codex_home)
         elif a.schritt == "zurueck":
             d.zurueck()
+        elif a.schritt == "wrapper":
+            print(f"wrapper: gesetzt {' '.join(d.wrapper_setzen())}")
+            return 0
         else:
             punkte = d.pruefen()
             for gut, name, hinweis in punkte:
@@ -1066,7 +1097,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 2
     except Exception as e:                                   # noqa: BLE001
         print(f"gescheitert: {type(e).__name__}: {e}", file=sys.stderr)
-        if a.schritt == "einrichten":
+        if a.schritt in ("einrichten", "wrapper"):
             return 3
         # Liegt der Vermerk noch, ist auch der Rueckweg nicht durchgelaufen. Unlesbar heisst nicht weg.
         try:

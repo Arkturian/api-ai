@@ -132,7 +132,16 @@ $D einrichten --unit agentos-api-ai                               # ändert am l
 $D umschalten --unit agentos-api-ai --anmeldung verschieben       # oder: --anmeldung neu
 $D pruefen    --unit agentos-api-ai                               # nur lesen, Exit 1 bei einem roten Punkt
 $D zurueck    --unit agentos-api-ai                               # Rückweg
+$D wrapper    --unit agentos-api-ai                               # nur Wrapper dieses Stands, vor jedem Neustart
 ```
+
+- **`wrapper` (#7528):** Setzt die Wrapper unter `/usr/local/libexec/api-ai` aus den Vorlagen dieses Stands neu, aber nur
+  die, die dort schon liegen (`codex-als-dienst`, `agy-als-dienst`), und nur wenn die Unit als `apiai` läuft. Sonst Exit 2
+  ohne Änderung. Fehlt im Dienstmodus der codex-Wrapper, Exit 3. Benutzer, Ordner, sudoers und Konten bleiben `einrichten`
+  vorbehalten. Der Kundenlauf ruft `wrapper` in jedem Lauf nach dem Einspielen des neuen Codes und vor dem Neustart, damit
+  Code und Wrapper zusammen passen (#151: der Code ruft `bild-entfernen`, das erst der neue Wrapper kennt). Geht der
+  Lauf zurück, bleibt der neue Wrapper stehen; er nimmt die Aufrufe des alten Codes weiter an (Test
+  `test_neuer_wrapper_nimmt_die_aufrufe_des_alten_codes`).
 
 - **`--anmeldung verschieben`** nur, wenn außer api-ai niemand die Anmeldung benutzt, auch nicht über einen Verweis. Einen
   laufenden fremden codex-Prozess mit derselben Datei erkennt die Vorprüfung, einen ruhenden Agenten nicht. Genommen wird
