@@ -106,7 +106,7 @@ def test_dienstmodus_loescht_ueber_den_wrapper(abo, monkeypatch, tmp_path):
     with pytest.raises(HTTPException):
         _auftrag()
     assert aufrufe == [["sudo", "-n", "-u", "alex", str(tmp_path / "libexec" / "codex-als-alex"),
-                        "bild-entfernen", str(abo.bilder[0])]]
+                        "bild-entfernen", str(abo.bilder[0].parent)]]   # seit #7529 der Lauf-Ordner
 
 
 # --- Wrapper: bild-entfernen ------------------------------------------------

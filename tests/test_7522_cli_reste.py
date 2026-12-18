@@ -28,6 +28,7 @@ def dienst(monkeypatch, tmp_path):
     monkeypatch.setenv("API_AI_CLI_ARBEIT", str(arbeit))
     monkeypatch.setenv("API_STATE_DIR", str(tmp_path / "staat"))
     monkeypatch.setenv("CLI_HOME", str(tmp_path / "home"))
+    monkeypatch.delenv("CODEX_RUN_AS_USER", raising=False)   # #7529: kein echter Wrapper-Aufruf im Test
     return eingang, arbeit
 
 

@@ -1,0 +1,10 @@
+[Unit]
+Description=api-ai: Kennwort-Gegenprobe der CLI-Heime, pruefen, taeglich (#7537)
+
+[Timer]
+OnCalendar=*-*-* 02:40:00 UTC
+Persistent=false
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target

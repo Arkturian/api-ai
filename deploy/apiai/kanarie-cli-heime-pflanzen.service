@@ -1,0 +1,8 @@
+[Unit]
+Description=api-ai: Kennwort-Gegenprobe der CLI-Heime, pflanzen (#7537)
+
+[Service]
+Type=oneshot
+User=root
+WorkingDirectory=/opt/api-ai/app
+ExecStart=/opt/api-ai/app/venv/bin/python /opt/api-ai/app/tools/kanarie_cli_heime.py pflanzen
