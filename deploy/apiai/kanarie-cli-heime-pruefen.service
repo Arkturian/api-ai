@@ -3,6 +3,7 @@ Description=api-ai: Kennwort-Gegenprobe der CLI-Heime, pruefen (#7537)
 
 [Service]
 Type=oneshot
+TimeoutStartSec=30min
 User=root
 WorkingDirectory=/opt/api-ai/app
 ExecStart=/opt/api-ai/app/venv/bin/python /opt/api-ai/app/tools/kanarie_cli_heime.py pruefen
