@@ -169,3 +169,53 @@ def test_wrapper_entfernt_nichts_ausserhalb(wrapper, art):
         r = _weg(p, str(ziel))
     assert r.returncode == 64, (art, r.returncode, r.stderr)
     assert ziel.exists()
+
+
+# --- Ganzer Weg fuer ein privates Konto (Abnahme N17) ------------------------
+
+from test_6701_i21_privat import INHABERIN, _verschluesselt_fuer_inhaberin, storage  # noqa: F401,E402
+
+
+def test_privater_auftrag_verschluesselt_bei_der_inhaberin_und_nichts_bleibt(storage, monkeypatch, tmp_path):
+    """REST /ai/genimage, Abo-Weg, privates Konto: codex mit --ephemeral, Ablage
+    verschluesselt im Namen der Inhaberin, danach liegt im Codex-Heim nichts mehr.
+    Am Stand mit Sperre (113e7c8) rot: 403 privat_weg_nicht_verfuegbar."""
+    from fastapi.testclient import TestClient
+    import main
+    from ai.routes import text_ai_routes as t
+    from ai.services import jwt_pruefung
+    haupt = tmp_path / "codex"
+    haupt.mkdir()
+    (haupt / "auth.json").write_text("{}")
+    monkeypatch.setenv("CODEX_HOME", str(haupt))
+    monkeypatch.delenv("CODEX_TEXT_HOME", raising=False)
+    monkeypatch.delenv("CODEX_RUN_AS_USER", raising=False)
+    monkeypatch.delenv("API_AI_CLI_WRAPPER_DIR", raising=False)
+    laeufe, homes = [], []
+
+    def fake_run(cmd, env=None, timeout=None, cwd=None, input=None, phasen=None):
+        laeufe.append(list(cmd))
+        home = Path(env["CODEX_HOME"])
+        homes.append(home)
+        d = home / "generated_images" / "01a2-thread"
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "exec-1.png").write_bytes(gross)
+        return types.SimpleNamespace(returncode=0, stdout=_antwort(d / "exec-1.png"), stderr="")
+    monkeypatch.setattr(t, "_run_cli_with_pgid", fake_run)
+    import io
+    from PIL import Image
+    puffer = io.BytesIO()
+    Image.new("RGB", (1024, 1024), "white").save(puffer, "PNG")
+    gross = puffer.getvalue()
+    tok = {"type": "agent", "sub": "agent:PrivatAgent", "agent_name": "PrivatAgent",
+           "owner_email": INHABERIN, "privat": True}
+    monkeypatch.setattr(jwt_pruefung, "pruefen", lambda a: tok if a else None)
+    monkeypatch.setattr(jwt_pruefung, "claims_oder_none", lambda a: tok if a else None)
+    r = TestClient(main.app).post("/ai/genimage", headers={"Authorization": "Bearer tok"},
+                                  json={"prompt": "ein Kreis", "route": "subscription"})
+    assert r.status_code == 200, r.text
+    assert len(laeufe) == 1 and "--ephemeral" in laeufe[0]
+    assert len(storage.uploads) == 1
+    _verschluesselt_fuer_inhaberin(storage.uploads[0])
+    reste = [p for p in homes[0].rglob("*") if p.is_file() and p.name != "auth.json"]
+    assert reste == [], reste

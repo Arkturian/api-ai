@@ -7,8 +7,8 @@ Kern: mit `--ephemeral` keine Sitzungsdatei und keine Aenderung an
 thread_history_1.sqlite, das Bild kam trotzdem; ohne die Option eine neue Datei
 unter sessions/ und rund 2 MB mehr in der Datenbank.
 
-Erst die Sperre (Schritt 1): Fuer private Konten startet der Abo-Bildweg codex
-gar nicht, 403 `privat_weg_nicht_verfuegbar`. Getestet am echten REST-Pfad, ohne
+Schritt 1 sperrte den Weg fuer private Konten (403 `privat_weg_nicht_verfuegbar`),
+bis N17 belegt war; seither ist er wieder offen. Getestet am echten REST-Pfad, ohne
 Zugangsdaten; codex und der Storage sind Attrappen.
 """
 import types
@@ -52,11 +52,12 @@ def _bild(token, **rumpf):
 
 
 @pytest.mark.parametrize("rumpf", [{"route": "subscription"}, {"model": "codex-imagegen"}, {}])
-def test_privates_konto_startet_codex_nicht(codex, rumpf):
+def test_privates_konto_nimmt_den_abo_weg_ohne_sitzung(codex, rumpf):
+    """Die Sperre aus Schritt 1 (113e7c8) ist mit N17 aufgehoben: codex startet auch
+    fuer ein privates Konto, aber immer mit --ephemeral (Ablage siehe test_7521_n17)."""
     r = _bild("tok-privat", **rumpf)
-    assert r.status_code == 403, r.text
-    assert r.json()["detail"]["error"] == "privat_weg_nicht_verfuegbar"
-    assert codex == [], "codex darf fuer ein privates Konto nicht starten"
+    assert r.status_code != 403 or r.json()["detail"].get("error") != "privat_weg_nicht_verfuegbar", r.text
+    assert len(codex) == 1 and "--ephemeral" in codex[0]
 
 
 def test_offenes_konto_nimmt_den_abo_weg_wie_bisher(codex):
