@@ -688,6 +688,15 @@ def _cli_status(name: str = "codex") -> dict:
     return status
 
 
+def _codex_auth_erwartet() -> dict:
+    """Soll codex hier angemeldet sein? `CODEX_AUTH_EXPECTED=false` heisst: Die Instanz laeuft bewusst
+    ohne Anmeldung, `ok: false` ist dort kein Befund. Gilt mit und ohne Kontowahl (#7615)."""
+    if os.getenv("CODEX_AUTH_EXPECTED", "true").strip().lower() not in ("0", "false", "no", "nein"):
+        return {"expected": True}
+    return {"expected": False,
+            "note": "codex auf dieser Instanz bewusst ohne Anmeldung, kein Konsument (CODEX_AUTH_EXPECTED)"}
+
+
 def _codex_auth_status() -> dict:
     """Anmeldezustand des codex-CLI — nur Metadaten aus auth.json, nie ein
     Token. Anlass pdrei 09.09. (Automation): Binary ok, /health gruen, aber
@@ -707,7 +716,7 @@ def _codex_auth_status() -> dict:
             u = codex_konten.uebersicht()
             aktiv = next((k for k in u["konten"] if k["name"] == u["aktiv"]), {})
             st = aktiv.get("state") or "unbekannt"
-            return {"expected": True, "konto_modus": True, "aktiv": u["aktiv"],
+            return {**_codex_auth_erwartet(), "konto_modus": True, "aktiv": u["aktiv"],
                     "ok": True if st == "ok" else (None if st in ("unbekannt", "probe_error") else False),
                     "reason": None if st == "ok" else st,
                     "refresh_abgelehnt_seit": aktiv.get("refresh_abgelehnt_seit"),
@@ -719,12 +728,7 @@ def _codex_auth_status() -> dict:
         # codex-Pfad (1 Aufruf in 30 Tagen, der war die Sonde) — dort ist
         # "keine Anmeldung" der beschlossene Zustand, kein Befund. Ein Waechter
         # liest `expected: false` und schweigt, statt taeglich dasselbe zu melden.
-        expected = (os.getenv("CODEX_AUTH_EXPECTED", "true").strip().lower()
-                    not in ("0", "false", "no", "nein"))
-        base = {"expected": expected}
-        if not expected:
-            base["note"] = ("codex auf dieser Instanz bewusst ohne Anmeldung — kein "
-                            "Konsument (Entscheid 2026-09-09, AiApi/Automation)")
+        base = _codex_auth_erwartet()
         # os.path.exists sagt bei fehlendem Leserecht still False. Als apiai
         # (#2937) ist /home/alex 0700: das ist "nicht lesbar", nicht "fehlt",
         # sonst meldet /health eine fehlende Anmeldung, die da ist.

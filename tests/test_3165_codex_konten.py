@@ -333,6 +333,23 @@ def test_health_im_kontomodus_aus_der_messung(konto):
     assert main._codex_auth_status()["ok"] is True
 
 
+def test_health_im_kontomodus_bewusst_ohne_anmeldung(konto, monkeypatch):
+    """#7615: CODEX_AUTH_EXPECTED wirkte nur ohne Kontowahl; mit ihr stand `expected` fest auf true."""
+    import main
+    monkeypatch.delenv("CODEX_AUTH_EXPECTED", raising=False)
+    assert main._codex_auth_status()["expected"] is True and "note" not in main._codex_auth_status()
+    monkeypatch.setenv("CODEX_AUTH_EXPECTED", "false")
+    leer = "\n".join(json.dumps(z) for z in (          # so antwortet codex 0.177.4 ohne Anmeldung (Container, 19.12.)
+        {"error": {"code": -32600, "message": "codex account authentication required to read rate limits"}, "id": 3},
+        {"id": 2, "result": {"account": None, "userId": None, "requiresOpenaiAuth": True, "workspaceRouting": None}}))
+    ck.runde(lauf=lambda *a, **k: subprocess.CompletedProcess(a, 0, leer, ""))
+    s = main._codex_auth_status()
+    assert (s["expected"], s["ok"], s["reason"], s["konto_modus"]) == (False, False, "logged_out", True)
+    assert "bewusst ohne Anmeldung" in s["note"]
+    # Die Variable erklaert den Zustand, sie beschoenigt ihn nicht: Der Weg bleibt unbenutzbar.
+    assert _wege()["zustand"] == "nicht_angemeldet"
+
+
 def _wege():
     import main
     from ai.services import ki_wege

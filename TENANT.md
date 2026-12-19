@@ -148,7 +148,11 @@ $D wrapper    --unit agentos-api-ai                               # nur Wrapper 
   die neuere Datei aus `/root/.codex` und `/root/.codex-text`. Kopiert wird nie: Das Refresh-Token rotiert, zwei Kopien
   entwerten sich gegenseitig.
 - **`--anmeldung neu`**, wenn Agenten sie mitbenutzen, sie fehlt oder tot ist. Das codex-Konto von api-ai braucht dann eine
-  eigene Anmeldung durch einen Menschen, bis dahin meldet `/ai/wege` `codex: nicht_angemeldet`.
+  eigene Anmeldung durch einen Menschen, bis dahin meldet `/ai/wege` `codex: nicht_angemeldet`. Soll es dabei bleiben,
+  setzt `CODEX_AUTH_EXPECTED=false` in der `.env` `/health` `clis.codex.auth.expected` auf `false` (#7615).
+- **Vorher ansehen** (im Container gemessen, 19.12.2026): Liegt `/root/.claude/.credentials.json` da und hat der Dienst kein
+  `CLAUDE_CONFIG_DIR`, lehnt die Vorprüfung ab (Exit 2). Sind `/root` oder die `.env` für andere lesbar, wird die Prüfung
+  nach dem Start rot und alles geht zurück (Exit 3). Richtig sind `/root` 0700 und `.env` 0600.
 - **`--agy`** zusätzlich bei jedem Schritt, wenn `AGY_RUN_AS_USER` gesetzt ist. `/usr/local/lib/api-ai/agy` muss da sein.
 - **Umgebung:** Die Werte für den Dienst stehen in `/etc/<unit>-dienstbenutzer.env`, nicht als `Environment=` im Drop-in.
   Die `.env` der Unit ist ein `EnvironmentFile` und hätte sonst Vorrang. `pruefen` liest am laufenden Hauptprozess nach,
@@ -179,7 +183,8 @@ $D wrapper    --unit agentos-api-ai                               # nur Wrapper 
 - **Zähler und Kostenbuch** bleiben, nur der Besitzer wechselt.
 
 Geprüft mit `tests/test_6832_dienstbenutzer.py` und mit echten Benutzern und sudo in `tools/probe_6832` (Container, ohne
-systemd). Auf einer Instanz noch nicht gefahren.
+systemd). Auf einer Instanz gefahren: `verschieben` (neoit). `neu` bisher nur im Container, auch mit drei laufenden Agenten
+an derselben Anmeldung (#7615).
 
 ## Verify-Checkliste
 
