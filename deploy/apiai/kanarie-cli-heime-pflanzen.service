@@ -1,5 +1,6 @@
 [Unit]
 Description=api-ai: Kennwort-Gegenprobe der CLI-Heime, pflanzen (#7537)
+OnFailure=dienst-gescheitert-melden@%n.service
 
 [Service]
 Type=oneshot
