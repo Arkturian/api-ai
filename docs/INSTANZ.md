@@ -191,6 +191,7 @@ Zuletzt geprobt:
   - zurück (`mv app app.zurueck; mv app.prev app; restart`) um 10:18:40Z, Health grün mit `commit` 2533ed0b… um 10:18:48Z, `/ai/tts/sprechen/stand` 200;
   - wieder vor um 10:18:54Z, Health grün mit 479a0ed3… um 10:19:01Z;
   - danach `/ai/chatgpt` über codex mit den Wrappern, die nur noch /opt freigeben: Antwort ok. Kein 502/503 und kein Traceback im Journal.
+- Code-Rückweg am Kern für #7947 (49b7c1b, Kostenbuch: Agent ohne Mandant), zuletzt geprobt am 21.12.2026 über `app.prev` in einer Lücke ohne CLI-Kinder, Verbindungen und narrate-Jobs: zurück um 21:55:21Z, Health 200 mit `commit` 6637f2b um 21:55:28Z; wieder vor um 21:55:28Z, Health 200 mit 49b7c1b um 21:55:36Z.
 - Code-Rückweg am Kern für #5694 (492eb78), zuletzt geprobt am 09.12.2026 über `app.prev`:
   - zurück auf 479a0ed um 02:37:07Z, Health grün um 02:37:14Z, `/ai/kette` mit `openai_schluessel` 422;
   - wieder vor um 02:37:19Z, Health grün mit 492eb784… um 02:37:25Z, dieselbe Probe 403 `weg_nicht_freigegeben`.
