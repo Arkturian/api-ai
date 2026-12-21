@@ -161,18 +161,20 @@ def _mandant_aus(k: dict) -> Optional[str]:
 def besitzer_mandant(claims: Optional[dict]) -> Optional[str]:
     """#7947 (Cloud 41122, AuthAPI 43003b75): Mandant fuer die BUCHUNG eines geprueften Agenten-JWT ohne `tenant`.
 
-    Traegt das Token den signierten Claim `betreiber: true` und einen Besitzer (`owner_id` oder `owner_email`),
+    Traegt das Token den signierten Claim `betreiber: true` und die Konto-ID des Besitzers (`owner_id`),
     gehoert die Leistung dem Betreiber dieser api-ai (`verarbeitung.betreiber()`, am Kern arkturian). Die auth-api
     setzt `betreiber` beim Praegen aus dem Mandanten des Agenten bzw. seines Besitzers (betreiber.agent_betreiber);
-    ohne Besitzer setzt sie ihn ebenfalls auf true (fail-closed fuer den Chat), deshalb ist der Besitzer hier Pflicht.
+    ohne gefundenes Konto setzt sie ihn ebenfalls auf true (fail-closed fuer den Chat) und laesst `owner_id` leer,
+    auch wenn `owner_email` steht; deshalb ist `owner_id` hier Pflicht.
     Sonst None: ohne Zuordnung, nie geraten. Nur fuers Kostenbuch -- `aufruf.mandant()`, `mandant_wege` und Rechte
     sehen den Wert nie (eigenes Kontextfeld `besitzer_mandant`)."""
     if not isinstance(claims, dict) or claims.get("type") != "agent":
         return None
     if str(claims.get("tenant") or "").strip() or claims.get("betreiber") is not True:
         return None
-    if not any(isinstance(claims.get(f), str) and claims[f].strip() for f in ("owner_id", "owner_email")):
-        return None
+    besitzer = claims.get("owner_id")
+    if not (isinstance(besitzer, str) and besitzer.strip()):
+        return None          # ReviewCodex 41141 M1: eine Adresse allein belegt kein Konto (owner_id=null bei Fehltreffer)
     from ai.services import verarbeitung
     m = verarbeitung.betreiber()
     return m if _MANDANT_RE.fullmatch(m) else None

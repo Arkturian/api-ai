@@ -39,7 +39,9 @@ def _stt(client, token):
 
 @pytest.mark.parametrize("claims,erwartet", [
     ({"betreiber": True, **BESITZER}, ("arkturian", "besitzer")),
-    ({"betreiber": True, "owner_email": "besitzer@example.org"}, ("arkturian", "besitzer")),
+    ({"betreiber": True, "owner_id": "u-alex"}, ("arkturian", "besitzer")),
+    # M1 (ReviewCodex 41141): Konto nicht gefunden, auth-api praegt owner_id=null, owner_email gesetzt, betreiber=true
+    ({"betreiber": True, "owner_id": None, "owner_email": "besitzer@example.org"}, (None, None)),
     ({"betreiber": True}, (None, None)),                          # ohne Besitzer: auth-api setzt dann auch true
     ({"betreiber": False, **BESITZER}, (None, None)),             # Besitzer nicht beim Betreiber
     ({**BESITZER}, (None, None)),                                 # Claim fehlt (aelteres Token)
@@ -91,7 +93,8 @@ def test_kosten_kopf_geht_vor():
 
 @pytest.mark.parametrize("claims", [None, {}, {"type": "user", "betreiber": True, **BESITZER},
                                     {"type": "agent", "betreiber": True, "owner_id": "  ", "owner_email": ""},
-                                    {"type": "agent", "betreiber": True, "owner_id": 7}])
+                                    {"type": "agent", "betreiber": True, "owner_id": 7},
+                                    {"type": "agent", "betreiber": True, "owner_email": "besitzer@example.org"}])
 def test_besitzer_mandant_ohne_zuordnung(claims):
     assert kb.besitzer_mandant(claims) is None
 
