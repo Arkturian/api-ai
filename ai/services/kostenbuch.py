@@ -108,6 +108,8 @@ def buchen(*, anbieter: str, art: str, modell: Optional[str] = None, anzahl: int
         }
         if mandant is AUS_KONTEXT and "kosten_mandant" in k:
             zeile["tenant_quelle"] = "kosten_kopf"
+        elif mandant is AUS_KONTEXT and not k.get("tenant") and zeile["tenant"]:
+            zeile["tenant_quelle"] = "besitzer"                       # #7947
         if ohne_kennung:
             zeile["adresse"] = str(k.get("aufrufer") or "?")[:64]
             zeile["ua"] = str(k.get("ua") or "")[:60]
@@ -150,8 +152,30 @@ def kosten_mandant(methode: str, pfad: str, dienst: Optional[dict], kopf: Option
 
 def _mandant_aus(k: dict) -> Optional[str]:
     """#6929: Nennt ein Dienst mit Recht der Route den Mandanten, fuer den er arbeitet, gilt der (None, wenn der Kopf
-    ungueltig war). Sonst der Mandant aus dem geprueften JWT."""
-    return k["kosten_mandant"] if "kosten_mandant" in k else k.get("tenant")
+    ungueltig war). Sonst der Mandant aus dem geprueften JWT, und erst wenn der fehlt, der des Besitzers (#7947)."""
+    if "kosten_mandant" in k:
+        return k["kosten_mandant"]
+    return k.get("tenant") or k.get("besitzer_mandant")
+
+
+def besitzer_mandant(claims: Optional[dict]) -> Optional[str]:
+    """#7947 (Cloud 41122, AuthAPI 43003b75): Mandant fuer die BUCHUNG eines geprueften Agenten-JWT ohne `tenant`.
+
+    Traegt das Token den signierten Claim `betreiber: true` und einen Besitzer (`owner_id` oder `owner_email`),
+    gehoert die Leistung dem Betreiber dieser api-ai (`verarbeitung.betreiber()`, am Kern arkturian). Die auth-api
+    setzt `betreiber` beim Praegen aus dem Mandanten des Agenten bzw. seines Besitzers (betreiber.agent_betreiber);
+    ohne Besitzer setzt sie ihn ebenfalls auf true (fail-closed fuer den Chat), deshalb ist der Besitzer hier Pflicht.
+    Sonst None: ohne Zuordnung, nie geraten. Nur fuers Kostenbuch -- `aufruf.mandant()`, `mandant_wege` und Rechte
+    sehen den Wert nie (eigenes Kontextfeld `besitzer_mandant`)."""
+    if not isinstance(claims, dict) or claims.get("type") != "agent":
+        return None
+    if str(claims.get("tenant") or "").strip() or claims.get("betreiber") is not True:
+        return None
+    if not any(isinstance(claims.get(f), str) and claims[f].strip() for f in ("owner_id", "owner_email")):
+        return None
+    from ai.services import verarbeitung
+    m = verarbeitung.betreiber()
+    return m if _MANDANT_RE.fullmatch(m) else None
 
 
 # --- Einordnung -------------------------------------------------------------

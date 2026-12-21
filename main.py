@@ -268,6 +268,10 @@ async def _aufrufer_protokoll(request, call_next):
         dienst = ((k.get("x-dienst") or "").strip()[:40] or None) if jwt_typ == "service" else None
         kontext = {"pfad": pfad, "aufrufer": caller, "quelle": quelle, "tenant": tenant,
                    "jwt_typ": jwt_typ, "ua": (k.get("user-agent") or "")[:60], "dienst": dienst}
+        # #7947: Agent ohne Mandant im Token, Besitzer beim Betreiber: nur die Buchung geht an den Betreiber.
+        bm = _kb.besitzer_mandant(claims)
+        if bm:
+            kontext["besitzer_mandant"] = bm
         # #6929: Fuer wen ein Dienst die Leistung erbringt (cloud-api: der Mensch beim Vorlesen). Gilt nur, wenn
         # ein Dienst-JWT das Recht genau dieser Route traegt (request.state.dienst), und nur fuer das Kostenbuch:
         # kein Recht, kein Weg, keine Grenze. Ungueltig heisst unbekannt, nie abweisen.
