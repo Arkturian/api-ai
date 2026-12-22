@@ -25,6 +25,12 @@ def test_datei_traegt_eine_fassung():
     assert re.fullmatch(r"\d+\.\d+\.\d+\n?", DATEI.read_text())
 
 
+def test_fassung_loest_die_familien_auf_5_6_auf():
+    """#8161: Der Dienst nennt nur Familien (sonnet, opus), welche Version laeuft, entscheidet die CLI.
+    Gemessen am 22.12.2026: 2.1.330 nimmt fuer sonnet noch 5.5, 2.1.354 nimmt 5.6. Nicht darunter zurueck."""
+    assert tuple(int(z) for z in DATEI.read_text().strip().split(".")) >= (2, 1, 354)
+
+
 def test_vorgabe_aus_der_datei():
     r = _lauf(SKRIPT)
     assert r.returncode == 0, r.stderr
