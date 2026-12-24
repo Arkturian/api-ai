@@ -31,6 +31,7 @@ from pydantic import BaseModel, Field
 import google.generativeai as genai
 from ai.clients.storage_client import storage_api_key
 from ai.services import aufruf as _aufruf  # noqa: E402  #4132
+from ai.services import dienst_jwt as _dienst_jwt  # noqa: E402  #8482
 from ai.services import privat_ablage as _pab  # noqa: E402  6701/I21
 
 logger = logging.getLogger(__name__)
@@ -133,6 +134,9 @@ class NarrationResponse(BaseModel):
     # Bindbares hinterlassen (Story/Story-Codex, 13.09.). Sichtbar statt
     # aus `audio_id: null` zu erraten.
     saved: bool = False
+    # #8482: Bereich, an den der Storage die Aufnahme gebunden HAT (aus seiner Antwort,
+    # nicht aus dem Auftrag). None: nicht gebunden.
+    grant_scope: Optional[str] = None
     request_id: Optional[str] = None
     # true: Ergebnis aus dem Auftragsbuch, kein Anbieteraufruf, keine Zeichen.
     replayed: bool = False
@@ -336,8 +340,9 @@ class NarrationService:
         # Step 3: Optional save to Storage API
         audio_id = None
         audio_url = None
+        grant_scope = None
         if speichern:
-            audio_id, audio_url = await self._save_audio(audio_bytes, request)
+            audio_id, audio_url, grant_scope = await self._save_audio(audio_bytes, request)
             logger.info(f"[Narration] Saved to storage: id={audio_id}")
 
         return NarrationResponse(
@@ -353,6 +358,7 @@ class NarrationService:
             timestamps_source="elevenlabs_alignment" if word_timestamps is not None else None,
             timestamp_granularity="word" if word_timestamps is not None else None,
             saved=audio_id is not None,
+            grant_scope=grant_scope,
             word_timestamps_dropped=verworfen if word_timestamps is not None else None,
             frame_count=frame_count,
             sample_rate=sample_rate,
@@ -527,7 +533,12 @@ class NarrationService:
         return audio_bytes, None
 
     async def _save_audio(self, audio_bytes: bytes, request: NarrationRequest) -> tuple:
-        """Save audio to Storage API. Returns (storage_id, url)."""
+        """Legt die Aufnahme im Storage ab. Liefert (storage_id, url, gebundener Bereich).
+
+        #8482: Traegt das gepruefte Dienst-JWT ein Ablage-Recht, wird eine PRIVATE Aufnahme
+        an dessen Bereich gebunden. `save_options`, `link_id` und Sammlung setzt der Aufrufer
+        frei, sie belegen nichts und waehlen deshalb auch keinen Bereich. Kein Neuversuch:
+        Der Storage bindet erst nach dem Speichern, ein zweiter Upload gaebe eine zweite Datei."""
         import httpx
 
         storage_url = os.getenv("STORAGE_API_URL", "https://api-storage.arkturian.com")
@@ -539,6 +550,10 @@ class NarrationService:
             daten["link_id"] = str(request.save_options["link_id"])
         if request.collection_id:
             daten["collection_id"] = str(request.collection_id)
+        bereich = _dienst_jwt.ablage_bereich()
+        if bereich and daten["is_public"] == "false":   # der Storage baende auch oeffentliche
+            daten["grant_scope"] = bereich
+            daten["reuse_existing"] = "false"           # nie eine vorhandene Datei binden
         koepfe = {"X-API-KEY": storage_key, **_aufruf.herkunft_kopf()}  # #4132
         privat = _pab.vorbereiten(daten, koepfe)  # 6701/I21: privates Konto -> verschluesselt
 
@@ -554,4 +569,10 @@ class NarrationService:
             result = resp.json()
             storage_id = result.get("id")
             url = f"{storage_url}/storage/media/{storage_id}"
-            return storage_id, url
+            verlangt, gebunden = daten.get("grant_scope"), result.get("grant_scope")
+            if verlangt and gebunden != verlangt:
+                # Die Aufnahme ist gesprochen, bezahlt und gespeichert: kein Fehler nach
+                # aussen, der sie verwirft. Der Aufrufer sieht grant_scope=null.
+                logger.error("[Narration] Storage hat Objekt %s nicht an %s gebunden", storage_id, verlangt)
+                verlangt = None
+            return storage_id, url, verlangt

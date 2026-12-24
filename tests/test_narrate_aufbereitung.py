@@ -36,7 +36,7 @@ def _rest(monkeypatch):
     monkeypatch.setattr(n.NarrationService, "_measure_audio_duration", staticmethod(lambda b, f: 1.0))
 
     async def fake_save(self, audio_bytes, request):
-        return 4711, "https://s/4711"
+        return 4711, "https://s/4711", None
     monkeypatch.setattr(n.NarrationService, "_save_audio", fake_save)
     monkeypatch.delenv("NARRATE_PREP_MODEL", raising=False)
 

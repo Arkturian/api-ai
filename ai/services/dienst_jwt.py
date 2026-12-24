@@ -21,6 +21,9 @@ bekommt fuer genau benannte Routen ein eigenes Recht, statt den geteilten
     GET  /ai/wege/ausfuehrbar      -> `ai:wege:lesen` (#4571, cloud-api)
     POST /ai/genimage/flow         -> `ai:bild:flow` (#4912, service:beitragswerkstatt), je Bild gezaehlt
 
+Zusatzrecht ohne eigene Route (#8482): `ai:ablage:story:film` neben `ai:tts:narrate`.
+Damit bindet /ai/tts/narrate eine private Aufnahme beim Hochladen an `story:film`.
+
 Regeln (fail-closed):
 - Geprueft wird mit agentos_jwt (JWKS der auth-api, RS256, kid, Aussteller,
   Widerruf, Typ). Nur `type=service` ohne `aud` oder mit `aud=service:api-ai` (#5190)
@@ -74,6 +77,12 @@ RECHT_DECISIONS = "ai:decisions"        # #4383 (service:storage-api, Missbrauch
 RECHT_WEGE = "ai:wege:lesen"            # #4571 (cloud-api, GET /api/dienstwege/optionen)
 RECHT_BILD_FLOW = "ai:bild:flow"        # #4912 (service:beitragswerkstatt): Titelbilder ueber Flow
 RECHT_TTS_SPRECHEN = "ai:tts:sprechen"  # #6929 (service:cloud-api): Vorlesen im Portal
+# #8482 (AuthAPI 45603): Zusatzrecht, oeffnet keine Route. Der Bereich ist hier fest
+# zugeordnet und wird NIE aus dem Namen des Rechts abgeleitet: Ein falsch eingetragenes
+# `ai:ablage:<x>` koennte sonst in jeden Bereich binden. Neuer Bereich = neue Zeile hier
+# und eine Einordnung bei AuthAPI.
+RECHT_ABLAGE_STORY_FILM = "ai:ablage:story:film"
+ABLAGE_BEREICHE = {RECHT_ABLAGE_STORY_FILM: "story:film"}
 DIENST_RECHTE = frozenset({RECHT_TRANSCRIBE, RECHT_CHATGPT, RECHT_REALTIME, RECHT_NARRATE,
                            RECHT_TEXT, RECHT_VISION, RECHT_DIALOG, RECHT_VERARBEITUNG, RECHT_JEV,
                            RECHT_DECISIONS, RECHT_WEGE, RECHT_BILD_FLOW, RECHT_TTS_SPRECHEN})
@@ -108,7 +117,7 @@ _ZAEHLER = {RECHT_CHATGPT: ("chatgpt_anfragen", None), RECHT_TEXT: ("text_anfrag
 _REALTIME_ROUTEN = ("/ai/realtime/token", "/ai/realtime/usage",
                     "/ai/realtime/session/heartbeat", "/ai/realtime/session/end")
 
-#: Geprueftes Ergebnis des laufenden Aufrufs ({"sub", "recht"}), fuer die Routen.
+#: Geprueftes Ergebnis des laufenden Aufrufs ({"sub", "recht"[, "ablage"]}), fuer die Routen.
 AKTUELL: contextvars.ContextVar[Optional[dict]] = contextvars.ContextVar("dienst_jwt", default=None)
 
 
@@ -211,7 +220,7 @@ def _abweisen(status: int, fehler: str, sub: str, pfad: str, **extra) -> HTTPExc
 
 def entscheiden(methode: str, pfad: str, authorization: Optional[str]) -> Optional[dict]:
     """None: dieser Weg ist nicht zustaendig (bisheriges Verhalten).
-    dict {"sub", "recht"}: Dienst-JWT geprueft, Route freigegeben.
+    dict {"sub", "recht"[, "ablage"]}: Dienst-JWT geprueft, Route freigegeben.
     HTTPException: 401/403/503."""
     if (methode or "").upper() == "OPTIONS" or not pfad.startswith("/ai/"):
         return None
@@ -244,7 +253,18 @@ def entscheiden(methode: str, pfad: str, authorization: Optional[str]) -> Option
         raise _abweisen(403, "dienst_mandant_nicht_freigegeben", sub, pfad)
     if not sub.startswith("service:"):
         raise _abweisen(403, "dienst_sub_ungueltig", sub, pfad)
-    return {"sub": sub, "recht": soll}
+    erg = {"sub": sub, "recht": soll}
+    if soll == RECHT_NARRATE:
+        bereiche = [bereich for recht, bereich in ABLAGE_BEREICHE.items() if recht in rechte]
+        if len(bereiche) == 1:       # mehrdeutig heisst: keine Bindung
+            erg["ablage"] = bereiche[0]
+    return erg
+
+
+def ablage_bereich() -> Optional[str]:
+    """#8482: Storage-Bereich, an den die Aufnahme dieses Aufrufs gebunden wird. Kommt nur
+    aus dem geprueften Dienst-JWT, nie aus der Anfrage. None: ohne Bindung ablegen."""
+    return (AKTUELL.get() or {}).get("ablage")
 
 
 # ---------------------------------------------------------------- Tagesgrenzen
