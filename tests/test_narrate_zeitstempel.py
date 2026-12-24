@@ -38,7 +38,7 @@ def _keine_dauer(monkeypatch):
                         staticmethod(lambda b, f: 1.25))
 
     async def fake_save(self, audio_bytes, request):
-        return 4711, "https://api-storage.arkturian.com/storage/media/4711"
+        return 4711, "https://api-storage.arkturian.com/storage/media/4711", None
 
     monkeypatch.setattr(n.NarrationService, "_save_audio", fake_save)
 
@@ -177,7 +177,7 @@ async def test_leeres_save_options_heisst_speichern(monkeypatch):
 
     async def fake_save(self, audio_bytes, request):
         gespeichert["bytes"] = audio_bytes
-        return 4711, "https://api-storage.arkturian.com/storage/media/4711"
+        return 4711, "https://api-storage.arkturian.com/storage/media/4711", None
 
     monkeypatch.setattr(tts_service, "generate_elevenlabs_tts", fake)
     monkeypatch.setattr(n.NarrationService, "_save_audio", fake_save)
