@@ -537,7 +537,8 @@ class NarrationService:
 
         #8482: Traegt das gepruefte Dienst-JWT ein Ablage-Recht, wird eine PRIVATE Aufnahme
         an dessen Bereich gebunden. `save_options`, `link_id` und Sammlung setzt der Aufrufer
-        frei, sie belegen nichts und waehlen deshalb auch keinen Bereich. Kein Neuversuch:
+        frei, sie belegen nichts und waehlen deshalb auch keinen Bereich;
+        `save_options.bind_scope=false` schaltet die Bindung nur ab. Kein Neuversuch:
         Der Storage bindet erst nach dem Speichern, ein zweiter Upload gaebe eine zweite Datei."""
         import httpx
 
@@ -551,7 +552,10 @@ class NarrationService:
         if request.collection_id:
             daten["collection_id"] = str(request.collection_id)
         bereich = _dienst_jwt.ablage_bereich()
-        if bereich and daten["is_public"] == "false":   # der Storage baende auch oeffentliche
+        # `bind_scope` kann die Bindung nur ABSCHALTEN (Stimmproben), nie einen Bereich
+        # waehlen; alles ausser einem echten true gilt als abgeschaltet.
+        gewollt = request.save_options.get("bind_scope", True) is True
+        if bereich and gewollt and daten["is_public"] == "false":   # der Storage baende auch oeffentliche
             daten["grant_scope"] = bereich
             daten["reuse_existing"] = "false"           # nie eine vorhandene Datei binden
         koepfe = {"X-API-KEY": storage_key, **_aufruf.herkunft_kopf()}  # #4132

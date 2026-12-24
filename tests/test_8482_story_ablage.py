@@ -129,6 +129,19 @@ def test_ohne_angabe_ist_die_aufnahme_oeffentlich_und_ungebunden(client, ablage)
     assert ablage.uploads[0]["data"]["is_public"] == "true"
 
 
+@pytest.mark.parametrize("wert", [False, None, "false", "true", 1, BEREICH])
+def test_stimmproben_schalten_die_bindung_ab(client, ablage, wert):  # noqa: F811
+    rumpf = {**_rumpf(bind_scope=wert), "collection_id": "story-voice-samples"}
+    _ungebunden(ablage, _senden(client, _story(), rumpf))
+    assert ablage.uploads[0]["data"]["is_public"] == "false"
+
+
+def test_der_schalter_schaltet_nie_ein(client, ablage):  # noqa: F811
+    assert _senden(client, _story(), _rumpf(bind_scope=True)).json()["grant_scope"] == BEREICH
+    _ungebunden(ablage, _senden(client, SCHLUESSEL_KOPF, _rumpf(rid="story-" + "c" * 64, bind_scope=True)))
+    _ungebunden(ablage, _senden(client, _story(permissions=[NARRATE]), _rumpf(rid="story-" + "d" * 64, bind_scope=True)))
+
+
 def test_mehrdeutige_rechte_binden_nicht(client, ablage, monkeypatch):  # noqa: F811
     monkeypatch.setitem(dj.ABLAGE_BEREICHE, "ai:ablage:probe:b", "probe:b")
     _ungebunden(ablage, _senden(client, _story(permissions=[NARRATE, ABLAGE, "ai:ablage:probe:b"])))
