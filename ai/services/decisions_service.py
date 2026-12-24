@@ -164,6 +164,10 @@ def rueckstellung() -> str:
     return (jetzt + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0).isoformat()
 
 
+# Ein Aufruf dauert hoechstens 15 s je Versuch, meist unter 3 s (#8452, gemessen).
+RESERVIERUNG_WARTEN_S = 5
+
+
 class DecisionsBudget(Exception):
     def __init__(self, requests, cost_usd, max_req, max_usd, caller: Optional[str] = None):
         super().__init__("decisions daily budget")
@@ -173,6 +177,35 @@ class DecisionsBudget(Exception):
                        "max_usd_per_day": max_usd, "resets_at": rueckstellung(),
                        "hint": "Schutz gegen Endlosschleifen; Grenzen per "
                                "DECISIONS_DAILY_MAX_REQUESTS/DECISIONS_DAILY_MAX_USD."}
+
+
+class DecisionsBelegt(DecisionsBudget):
+    """#8453: Das Budget ist nicht verbraucht, nur durch laufende Aufrufe vorab
+    belegt. Sobald sie abgerechnet sind, passt dieser Aufruf wieder: `resets_at`
+    liegt deshalb Sekunden voraus, nicht um Mitternacht."""
+
+    def __init__(self, requests, cost_usd, max_req, max_usd, caller: Optional[str] = None):
+        super().__init__(requests, cost_usd, max_req, max_usd, caller=caller)
+        self.detail.update({
+            "error": "decisions_budget_reserved",
+            "resets_at": (datetime.now().astimezone() + timedelta(seconds=RESERVIERUNG_WARTEN_S)).isoformat(),
+            "hint": "Laufende Aufrufe belegen den Rest des Tagesbudgets vorab. Gleich noch einmal "
+                    "versuchen, weniger gleichzeitig senden oder max_attempts=1 setzen."})
+
+
+def _platz_pruefen(grenzen: list, betrag: float) -> None:
+    """Passt ein Aufruf mit dieser Schaetzung in jeden Zaehler? `grenzen` nennt je Zaehler
+    (Zaehler, max. Anfragen, max. USD, Kennung oder None fuer den Host).
+
+    Erst alle Grenzen ohne Reservierungen: Passt der Aufruf schon dort nicht, hilft Warten
+    nicht, auch wenn ein anderer Zaehler nur belegt ist. Danach alle mit Reservierungen."""
+    for mit_reservierung, absage in ((False, DecisionsBudget), (True, DecisionsBelegt)):
+        for z, max_req, max_usd, caller in grenzen:
+            anfragen, usd = int(z.get("requests") or 0), float(z.get("cost_usd") or 0.0)
+            rr, ru = _reserviert(z) if mit_reservierung else (0, 0.0)
+            if (max_req > 0 and anfragen + rr + 1 > max_req) or \
+                    (max_usd > 0 and usd + ru + betrag > max_usd):
+                raise absage(anfragen, round(usd, 6), max_req, max_usd, caller=caller)
 
 
 def budget_pruefen(caller: Optional[str] = None) -> None:
@@ -212,25 +245,19 @@ def _reserviert(z: dict) -> tuple:
 
 def reservieren(caller: str, betrag: float) -> None:
     """#3693: Unter der Sperre nur aufrufen, wenn gebucht + reserviert + Schaetzung
-    die Grenze nicht ueberschreiten. Sonst DecisionsBudget (429). Eine Reservierung,
-    die ein abgestuerzter Prozess hinterlaesst, verfaellt mit dem Tag; sie sperrt
-    nur mehr, nie weniger."""
+    die Grenze nicht ueberschreiten. Sonst DecisionsBudget oder DecisionsBelegt (429).
+    Eine Reservierung, die ein abgestuerzter Prozess hinterlaesst, verfaellt mit dem
+    Tag; sie sperrt nur mehr, nie weniger."""
     max_req, max_usd = _grenzen()
     eigen = _aufrufer_grenzen("DECISIONS_CALLER_LIMITS", caller)
     with _sperre():
         d = _lesen()
-        rr, ru = _reserviert(d)
-        if (max_req > 0 and d["requests"] + rr + 1 > max_req) or \
-                (max_usd > 0 and d["cost_usd"] + ru + betrag > max_usd):
-            raise DecisionsBudget(d["requests"], round(d["cost_usd"], 6), max_req, max_usd)
         c = d["by_caller"].setdefault(caller, {"requests": 0, "questions": 0, "input_tokens": 0,
                                                "cached_tokens": 0, "cost_usd": 0.0, "errors": 0})
+        grenzen = [(d, max_req, max_usd, None)]
         if eigen:
-            cr, cu = _reserviert(c)
-            if (eigen[0] > 0 and int(c.get("requests") or 0) + cr + 1 > eigen[0]) or \
-                    (eigen[1] > 0 and float(c.get("cost_usd") or 0.0) + cu + betrag > eigen[1]):
-                raise DecisionsBudget(int(c.get("requests") or 0), round(float(c.get("cost_usd") or 0.0), 6),
-                                      eigen[0], eigen[1], caller=caller)
+            grenzen.append((c, eigen[0], eigen[1], caller))
+        _platz_pruefen(grenzen, betrag)
         for z in (d, c):
             zr, zu = _reserviert(z)
             z["reserved_requests"], z["reserved_usd"] = zr + 1, zu + betrag
