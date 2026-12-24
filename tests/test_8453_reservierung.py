@@ -85,3 +85,31 @@ def test_verbrauchte_anfragen_bleiben_bis_mitternacht(monkeypatch):
     monkeypatch.setenv("DECISIONS_CALLER_LIMITS", json.dumps({KENNUNG: {"requests": 1, "usd": 0}}))
     s.buchen(KENNUNG, 1, {"input_tokens": 0}, 0.0)
     assert not ist_gleich_wieder_frei(absage())
+
+
+@pytest.mark.parametrize("gebucht,grenze,zeichen", [
+    (0.25, {"requests": 2000, "usd": 0.25}, 1000),       # Betrag verbraucht
+    (0.24, {"requests": 2000, "usd": 0.25}, 200_000),    # Rest zu klein fuer den Aufruf
+    (0.0, {"requests": 1, "usd": 0}, 1000)])             # Anfragezahl verbraucht
+def test_belegter_host_verdeckt_die_eigene_feste_grenze_nicht(monkeypatch, gebucht, grenze, zeichen):
+    """ReviewCodex M1: Der Host ist nur belegt, die eigene Grenze aber fest zu."""
+    monkeypatch.setenv("DECISIONS_CALLER_LIMITS", json.dumps({KENNUNG: grenze}))
+    s.buchen(KENNUNG, 1, {"input_tokens": 0}, gebucht)
+    s.reservieren("andere", 2.0 - gebucht)
+    vorher = s._lesen()
+    e = absage(zeichen)
+    assert not ist_gleich_wieder_frei(e) and e.detail["error"] == "decisions_caller_budget_exceeded"
+    assert e.detail["caller"] == KENNUNG and s._lesen() == vorher
+
+
+def test_voller_host_geht_vor_belegter_kennung():
+    s.reservieren(KENNUNG, 0.25)
+    s.buchen("andere", 1, {"input_tokens": 0}, 2.0)
+    e = absage()
+    assert not ist_gleich_wieder_frei(e) and e.detail["error"] == "decisions_daily_budget_exceeded"
+
+
+def test_beide_nur_belegt_heisst_gleich_wieder():
+    s.reservieren(KENNUNG, 0.25)
+    s.reservieren("andere", 1.75)
+    assert ist_gleich_wieder_frei(absage())

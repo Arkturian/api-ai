@@ -193,20 +193,19 @@ class DecisionsBelegt(DecisionsBudget):
                     "versuchen, weniger gleichzeitig senden oder max_attempts=1 setzen."})
 
 
-def _platz_pruefen(z: dict, max_req: int, max_usd: float, betrag: float,
-                   caller: Optional[str] = None) -> None:
-    """Passt ein Aufruf mit dieser Schaetzung in Zaehler `z`? Gebuchtes und Reserviertes
-    zaehlen beide. Passt er schon ohne die Reservierungen nicht, hilft Warten nicht."""
-    anfragen, usd = int(z.get("requests") or 0), float(z.get("cost_usd") or 0.0)
-    rr, ru = _reserviert(z)
+def _platz_pruefen(grenzen: list, betrag: float) -> None:
+    """Passt ein Aufruf mit dieser Schaetzung in jeden Zaehler? `grenzen` nennt je Zaehler
+    (Zaehler, max. Anfragen, max. USD, Kennung oder None fuer den Host).
 
-    def zu_viel(n: int, u: float) -> bool:
-        return (max_req > 0 and n + 1 > max_req) or (max_usd > 0 and u + betrag > max_usd)
-
-    if zu_viel(anfragen, usd):
-        raise DecisionsBudget(anfragen, round(usd, 6), max_req, max_usd, caller=caller)
-    if zu_viel(anfragen + rr, usd + ru):
-        raise DecisionsBelegt(anfragen, round(usd, 6), max_req, max_usd, caller=caller)
+    Erst alle Grenzen ohne Reservierungen: Passt der Aufruf schon dort nicht, hilft Warten
+    nicht, auch wenn ein anderer Zaehler nur belegt ist. Danach alle mit Reservierungen."""
+    for mit_reservierung, absage in ((False, DecisionsBudget), (True, DecisionsBelegt)):
+        for z, max_req, max_usd, caller in grenzen:
+            anfragen, usd = int(z.get("requests") or 0), float(z.get("cost_usd") or 0.0)
+            rr, ru = _reserviert(z) if mit_reservierung else (0, 0.0)
+            if (max_req > 0 and anfragen + rr + 1 > max_req) or \
+                    (max_usd > 0 and usd + ru + betrag > max_usd):
+                raise absage(anfragen, round(usd, 6), max_req, max_usd, caller=caller)
 
 
 def budget_pruefen(caller: Optional[str] = None) -> None:
@@ -246,18 +245,19 @@ def _reserviert(z: dict) -> tuple:
 
 def reservieren(caller: str, betrag: float) -> None:
     """#3693: Unter der Sperre nur aufrufen, wenn gebucht + reserviert + Schaetzung
-    die Grenze nicht ueberschreiten. Sonst DecisionsBudget oder DecisionsBelegt (429). Eine Reservierung,
-    die ein abgestuerzter Prozess hinterlaesst, verfaellt mit dem Tag; sie sperrt
-    nur mehr, nie weniger."""
+    die Grenze nicht ueberschreiten. Sonst DecisionsBudget oder DecisionsBelegt (429).
+    Eine Reservierung, die ein abgestuerzter Prozess hinterlaesst, verfaellt mit dem
+    Tag; sie sperrt nur mehr, nie weniger."""
     max_req, max_usd = _grenzen()
     eigen = _aufrufer_grenzen("DECISIONS_CALLER_LIMITS", caller)
     with _sperre():
         d = _lesen()
-        _platz_pruefen(d, max_req, max_usd, betrag)
         c = d["by_caller"].setdefault(caller, {"requests": 0, "questions": 0, "input_tokens": 0,
                                                "cached_tokens": 0, "cost_usd": 0.0, "errors": 0})
+        grenzen = [(d, max_req, max_usd, None)]
         if eigen:
-            _platz_pruefen(c, eigen[0], eigen[1], betrag, caller=caller)
+            grenzen.append((c, eigen[0], eigen[1], caller))
+        _platz_pruefen(grenzen, betrag)
         for z in (d, c):
             zr, zu = _reserviert(z)
             z["reserved_requests"], z["reserved_usd"] = zr + 1, zu + betrag
