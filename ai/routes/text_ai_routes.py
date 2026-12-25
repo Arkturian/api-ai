@@ -127,6 +127,10 @@ def _codex_abgelehnt_pruefen(status: int, result, antwort: Optional[str] = None)
         raise e
 
 
+# Exit-Codes von `env` und der Shell: Datei da, aber nicht ausfuehrbar (126), Datei fehlt (127).
+_NICHT_STARTBAR = (126, 127)
+
+
 def _cli_nicht_installiert(weg: str, text: str) -> HTTPException:
     from ai.services import ki_wege
     return ki_wege.nicht_installiert(weg, text)
@@ -3400,6 +3404,9 @@ async def _gemini_einmal(
             if result.returncode != 0:
                 error_msg = result.stderr or "Unknown error from gemini CLI (empty response)"
                 logger.error("Gemini CLI error (empty stdout): %s", _ohne_inhalt.beschreiben(error_msg))
+                if result.returncode in _NICHT_STARTBAR:   # #8538: Installation kaputt, kein Aussetzer bei Google
+                    logger.error("agy nicht startbar (returncode=%s)", result.returncode)
+                    raise _cli_nicht_installiert("agy", f"Gemini CLI nicht startbar (Code {result.returncode})")
                 raise _cli_fehler("agy", 500, f"Gemini CLI error: {error_msg}")
             raise HTTPException(status_code=500, detail="Gemini CLI returned empty response")
 

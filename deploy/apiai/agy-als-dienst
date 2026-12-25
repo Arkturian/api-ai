@@ -6,6 +6,11 @@ umask 027
 fehler() { echo "agy-als-dienst: $*" >&2; exit 64; }
 WURZEL=/var/lib/api-ai-cli
 BIN=/usr/local/lib/api-ai/agy
+KONTO=apiai-agy
+
+# agy tauscht sich beim Aufruf selbst aus, wenn es seinen Ordner beschreiben darf (#8538). Als root tat es das am
+# 24.12.2026: Mit umask 027 lag die neue Datei als root:root 0750 da, und das Dienstkonto bekam 17 h lang Code 126.
+[[ "$(/usr/bin/id -un)" == "$KONTO" ]] || fehler "nur als $KONTO (sudo -u $KONTO $0 ...)"
 
 args=("$@"); n=${#args[@]}
 if [[ $n -eq 1 && ( "${args[0]}" == "--version" || "${args[0]}" == models ) ]]; then
@@ -30,4 +35,4 @@ fi
 
 cd /var/lib/apiai-agy/arbeit
 exec env -i HOME=/var/lib/apiai-agy PATH=/usr/local/bin:/usr/bin:/bin \
-  NO_COLOR=1 LANG=C.UTF-8 "$BIN" "${args[@]}"
+  NO_COLOR=1 LANG=C.UTF-8 AGY_CLI_DISABLE_AUTO_UPDATE=1 "$BIN" "${args[@]}"

@@ -143,6 +143,7 @@ def _wrapper(tmp_path, name):
     """Kopie des Wrappers, deren exec nur ausgibt, was gestartet wuerde."""
     s = (REPO / "deploy" / "apiai" / name).read_text()
     s = s.replace("exec env -i", "echo START env -i").replace("cd /var/lib/apiai-agy/arbeit", ":")
+    s = s.replace("KONTO=apiai-agy", f"KONTO={pwd.getpwuid(os.geteuid()).pw_name}")   # #8538
     if name == "codex-als-alex":
         # #7521 (ReviewCodex): Haupt- und Text-Home auf getrennte Wegwerf-Wurzeln
         # legen, statt den Aufruf von Heilen/Aufraeumen wegzuersetzen. Jede
