@@ -59,11 +59,10 @@ class ImageGenRequest(BaseModel):
     link_id: Optional[str] = Field(default=None, description="Link ID for related objects")
     # MiniMax API-billed (pay-as-you-go). The MiniMax dispatch branch
     # enforces this via `_check_minimax_billing_gate` — default deny.
-    # Subscription / free-tier providers (Higgsfield, Gemini-CLI) ignore
-    # this flag.
+    # Higgsfield spends account credits and needs it too (#8575).
     confirm_api_billing: Optional[bool] = Field(default=False, description=(
         "Required true for EVERY paid image: OpenAI gpt-image via the API (route=api, large sizes, "
-        "references under route=auto, route=auto without a ChatGPT subscription on this instance) and MiniMax. "
+        "references under route=auto, route=auto without a ChatGPT subscription on this instance), MiniMax and Higgsfield. "
         "Without it: 403 api_billing_confirmation_required. Not needed on the subscription path (#5127)."))
     # Weiche zwischen Abo (codex image_gen, keine Rechnung) und bezahltem
     # Pfad. auto (Vorgabe): kleine Groessen (<= 1536 Kante, <= 1024x1536
@@ -1280,6 +1279,8 @@ async def _generate_image_einmal(
 
         # Route to appropriate provider
         if is_higgsfield_model(actual_model):
+            from ai.routes.text_ai_routes import _check_api_billing_gate
+            _check_api_billing_gate(request.confirm_api_billing, endpoint="higgsfield-image")  # #8575
             result = await generate_with_higgsfield(
                 prompt=request.prompt,
                 model=actual_model,

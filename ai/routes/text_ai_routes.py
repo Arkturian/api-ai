@@ -410,6 +410,8 @@ _BILLING_ACCOUNTS = {
     "transcribe-gemini": "the Google/GCP account (Gemini API)",
     "kling-video": "the Kling prepaid unit balance",
     "hunyuan-3d": "the Tencent Cloud account (Hunyuan 3D)",
+    "higgsfield-video": "the Higgsfield credit balance",
+    "higgsfield-image": "the Higgsfield credit balance",
 }
 
 

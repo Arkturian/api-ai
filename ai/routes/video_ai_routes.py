@@ -43,9 +43,10 @@ class VideoGenRequest(BaseModel):
     )
     collection_id: Optional[str] = Field(default="ai-generated-videos", description="Storage collection")
     link_id: Optional[str] = Field(default=None, description="Link ID for related objects")
-    # MiniMax pay-as-you-go gate (Hailuo). Subscription / free-tier
-    # providers (Higgsfield, Kling, Seedance) ignore this flag.
-    confirm_api_billing: Optional[bool] = Field(default=False, description="Required true for MiniMax Hailuo models (pay-as-you-go)")
+    # Every model here costs money: MiniMax pay-as-you-go, all others credits
+    # of the Higgsfield account (#8575).
+    confirm_api_billing: Optional[bool] = Field(
+        default=False, description="Required true. Every model on this route is billed (MiniMax or Higgsfield credits)")
 
 
 class VideoGenResponse(BaseModel):
@@ -298,7 +299,8 @@ async def generate_video_endpoint(
         "image_url": "https://example.com/photo.jpg",
         "prompt": "camera slowly zooms in, gentle wind moves the hair",
         "duration": 5,
-        "model": "higgsfield-ai/dop/standard"
+        "model": "higgsfield-ai/dop/standard",
+        "confirm_api_billing": true
     }
     ```
     """
@@ -327,6 +329,10 @@ async def generate_video_endpoint(
                 duration=request.duration,
                 message=result.get("message"),
             )
+
+        # Everything else runs on Higgsfield and spends its credits (#8575).
+        from ai.routes.text_ai_routes import _check_api_billing_gate
+        _check_api_billing_gate(request.confirm_api_billing, endpoint="higgsfield-video")
 
         client = get_client()
 
