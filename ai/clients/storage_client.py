@@ -39,6 +39,25 @@ class StorageObject(BaseModel):
     grant_scope: Optional[str] = None
 
 
+def zurueckgehalten(antwort: dict) -> dict:
+    """Felder fuer den Aufrufer, wenn eine oeffentlich hochgeladene Datei nicht oeffentlich wurde (#8578).
+
+    Der Storage prueft Bilder und Videos beim Hochladen auf Missbrauch. Haelt er eine Datei
+    zurueck, antwortet er trotzdem mit 200, und der Link gibt danach 403. Kategorie und Wert
+    der Pruefung bleiben beim Storage. Nur fuer Uploads mit is_public=true aufrufen. Es ist der
+    Stand beim Ablegen, eine spaetere Freigabe steht nur im Storage."""
+    if antwort.get("is_public") is not False:
+        return {}
+    stand = antwort.get("abuse_status")
+    if stand in ("held", "hit"):
+        hinweis = ("Der Storage hat die Datei nach der Missbrauchspruefung zurueckgehalten, der Link antwortet mit "
+                   "einem Fehler. Freigeben kann sie nur ein Admin des Storage. Nicht neu hochladen.")
+    else:
+        hinweis = ("Die Datei ist noch nicht oeffentlich, die Pruefung im Storage steht aus. "
+                   "Den Link spaeter erneut abrufen.")
+    return {"public": False, "abuse_status": stand, "hint": hinweis}
+
+
 class GrantNichtGebunden(Exception):
     """Der Storage hat das Objekt gespeichert, aber NICHT an den verlangten
     Scope gebunden. Traegt die Objekt-ID, damit der Aufrufer sie nennen kann."""

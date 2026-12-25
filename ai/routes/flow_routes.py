@@ -455,7 +455,7 @@ async def _datei_sichern(url: Optional[str], inhalt: Optional[bytes], mime: str,
     `media_id`: mediaGenerationId; scheitert der Link mit einem HTTP-Status, holt
     AiApi einmal eine frische Adresse ueber /assets (#6724)."""
     from ai.services import aufruf
-    from ai.clients.storage_client import storage_api_key
+    from ai.clients.storage_client import storage_api_key, zurueckgehalten
     storage_url = os.getenv("STORAGE_API_URL", "https://api-storage.arkturian.com")
     grenze = int(os.getenv("FLOW_MAX_VIDEO_MB", "500")) * 1024 * 1024
     try:
@@ -511,6 +511,8 @@ async def _datei_sichern(url: Optional[str], inhalt: Optional[bytes], mime: str,
                 if not antwort.get("grant_scope"):
                     out["hint"] = ("Privat abgelegt, aber an keinen Agenten gebunden (kein JWT): "
                                    "lesen nur Besitzer und Admins.")
+            elif not konto_privat:
+                out.update(zurueckgehalten(antwort))
             return out
     except Exception as e:
         out = {"storage_object_id": None, "save_error": type(e).__name__}
@@ -577,7 +579,7 @@ def _antwort(job_id: str, job: Dict[str, Any], extra: Optional[dict] = None) -> 
                 "storage_url": g.get("storage_url"),
                 "flow_url": m.get("videoUrl"),
                 "save_error": g.get("save_error")}
-        for k in ("private", "grant_scope", "hint"):
+        for k in ("private", "grant_scope", "public", "abuse_status", "hint"):
             if k in g:
                 clip[k] = g[k]
         clips.append(clip)
@@ -913,7 +915,7 @@ async def flow_image(request: FlowImageRequest,
                    "media_generation_id": g.get("mediaGenerationId"),
                    "model_name_type": g.get("modelNameType"),  # Rohwert von Flow: welches Modell wirklich lief
                    "seed": g.get("seed"), "save_error": gesichert.get("save_error")}
-        for k in ("private", "grant_scope", "hint", "save_status", "save_host"):
+        for k in ("private", "grant_scope", "public", "abuse_status", "hint", "save_status", "save_host"):
             if k in gesichert:
                 eintrag[k] = gesichert[k]
         if hoch and g.get("mediaGenerationId"):
@@ -932,6 +934,11 @@ async def flow_image(request: FlowImageRequest,
                                     "original_url": eintrag["image_url"],
                                     "storage_object_id": g2["storage_object_id"],
                                     "image_url": g2["storage_url"], "upscaled": hoch})
+                    # Die Angaben gehoeren zur Datei, auf die der Link jetzt zeigt.
+                    for k in ("public", "abuse_status", "hint"):
+                        eintrag.pop(k, None)
+                        if k in g2:
+                            eintrag[k] = g2[k]
                 else:
                     eintrag["upscale_error"] = g2.get("save_error")
             except HTTPException as e:

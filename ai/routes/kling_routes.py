@@ -29,7 +29,7 @@ import os
 import time
 import uuid
 
-from ai.clients.storage_client import storage_api_key
+from ai.clients.storage_client import storage_api_key, zurueckgehalten
 from ai import auth_guard as _ag
 from ai.services import aufruf as _aufruf  # noqa: E402  #4132
 from ai.services import privat_ablage as _pab  # noqa: E402  6701/I21
@@ -224,12 +224,14 @@ async def _save_video_to_storage(url: str, collection_id: Optional[str],
             )
             _pab.antwort_pruefen(up, privat)
             up.raise_for_status()
-            sid = up.json().get("id")
+            antwort = up.json()
+            sid = antwort.get("id")
             logger.info(f"kling: saved video ({total} bytes) -> media/{sid}")
             return {
                 "storage_object_id": sid,
                 "storage_url": f"{storage_url}/storage/media/{sid}" if sid else None,
                 "kling_url": url,
+                **({} if privat else zurueckgehalten(antwort)),
             }
     except Exception as e:
         logger.warning(f"kling: persist failed for {url[:80]}: {e}")
