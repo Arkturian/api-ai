@@ -1,0 +1,11 @@
+[Unit]
+Description=api-ai: agy-Kopie alle 10 Minuten pruefen (#8538)
+
+[Timer]
+# Feste Zeiten: OnUnitActiveSec zaehlt nach einem gescheiterten Lauf nicht weiter.
+OnCalendar=*:3/10
+Persistent=false
+AccuracySec=30s
+
+[Install]
+WantedBy=timers.target
