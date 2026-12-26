@@ -1223,6 +1223,9 @@ def _claude_konto_pruefen(meldung) -> None:
         # #4794: Lag ein Token aus `setup-token`, ist es abgelaufen oder widerrufen.
         from ai.services import claude_anmeldung
         claude_anmeldung.token_ungueltig_melden()
+        # #8682: ohne diese Buchung blieb /ai/wege auf dem letzten Erfolg stehen.
+        from ai.services import ki_wege
+        ki_wege.ausgang("claude", "nicht_angemeldet")
     reset = _CLAUDE_RESET.search(text) if grund == "limit" else None
     raise HTTPException(status_code=503, headers={"Retry-After": "1800"}, detail={
         "error": "claude_account_unavailable",

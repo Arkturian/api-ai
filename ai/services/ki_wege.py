@@ -584,7 +584,10 @@ def _mit_ausgang(weg: str, basis: dict) -> dict:
             laeuft = alter < _KONTINGENT_OHNE_BIS_GILT_S
         # Ein Kontingentfehler belegt auch: Die Anmeldung gilt.
         return setzen("kontingent", bis=bis) if laeuft else setzen("angemeldet")
-    if art in ("fehlt", "nicht_angemeldet", "fehler") and alter < _FEHLER_GILT_S:
+    # #8682: Die Ablehnung der Claude-Anmeldung gilt bis zu einer neuen Anmeldung oder einem Erfolg.
+    # Die Datei allein sieht weiter gueltig aus, denn einen toten Refresh-Token erkennt man ihr nicht an.
+    dauerhaft = weg == "claude" and art == "nicht_angemeldet"
+    if art in ("fehlt", "nicht_angemeldet", "fehler") and (dauerhaft or alter < _FEHLER_GILT_S):
         # Die Platte zeigt die CLI samt Anmeldung: Das gebuchte „fehlt“ ist ueberholt.
         if art == "fehlt" and z == "angemeldet":
             return aus
