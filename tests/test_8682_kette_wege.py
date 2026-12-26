@@ -1,6 +1,7 @@
 """#8682: Ein abgemeldeter Ersatzweg der Kette faellt auf, bevor ihn jemand braucht.
 
-Am 26.12. gab der Claude-Weg am Kern 503, `/ai/wege` zeigte ihn trotzdem als ok vom 19.12.
+Am 26.12. gab der Claude-Weg am Kern 503, gemeldet hatte es niemand. Gebucht war weiter ok vom 19.12.;
+sieht die Anmeldedatei noch gueltig aus, zeigt auch `/ai/wege` ohne die Buchung den alten Stand.
 """
 import importlib.util
 import json
@@ -161,3 +162,9 @@ def test_unit_ruft_die_probe_und_meldet():
     assert "OnFailure=dienst-gescheitert-melden@%n.service" in kopf
     schritte = [z for z in rest.splitlines() if z.startswith("ExecStart=")]
     assert schritte[-1].endswith("/opt/api-ai/app/tools/kette_wege_pruefen.py") and len(schritte) == 2
+
+
+def test_einrichten_laesst_den_datenordner_des_dienstes_in_ruhe():
+    # Am 26.12. machte install.sh ihn zu root:root 0755, /ai/jev antwortete mit 500.
+    zeilen = (REPO / ".devops/systemd/install.sh").read_text().splitlines()
+    assert not [z for z in zeilen if "/var/lib/api-ai" in z and not z.startswith("#")]

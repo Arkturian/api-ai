@@ -23,7 +23,8 @@ echo "→ installing alert"
 install -o root -g root -m 0755 "$SCRIPTS_DIR/api-ai-models-diff-alert.py" /usr/local/bin/api-ai-models-diff-alert.py
 install -o root -g root -m 0644 "$SRC_DIR/api-ai-maintenance-alert.service" /etc/systemd/system/api-ai-maintenance-alert.service
 install -o root -g root -m 0644 "$SRC_DIR/api-ai-maintenance-alert.timer"   /etc/systemd/system/api-ai-maintenance-alert.timer
-install -o root -g root -m 0755 -d /var/lib/api-ai
+# /var/lib/api-ai gehoert dem Dienst (apiai). Hier nie anlegen oder umstellen: Als root:root kann
+# api-ai dort nicht mehr buchen und antwortet mit 500 (#8682, 26.12.2026).
 
 systemctl daemon-reload
 systemctl enable --now api-ai-maintenance-alert.timer
